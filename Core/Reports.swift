@@ -53,6 +53,7 @@ struct LensCapabilities: Codable {
     let advertisedRAW: [PixelFormat]
     let bayerDNGFormats: [PixelFormat]
     let videoProbe: VideoProbe
+    var controls: LensControlLimits?
 }
 
 struct CapabilityReport: Encodable {
@@ -66,7 +67,7 @@ struct CapabilityReport: Encodable {
 }
 
 struct CaptureMetadata: Encodable {
-    let schemaVersion = 1
+    let schemaVersion = 2
     let captureID: UUID
     let requestID: Int64
     let requestedAt: Date
@@ -81,4 +82,5 @@ struct CaptureMetadata: Encodable {
     let fNumber: Double?
     let focalLengthMM: Double?
     let orientation: Int?
+    var deviceAtRequest: CameraReadings?
 }

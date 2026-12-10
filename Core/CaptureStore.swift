@@ -2,7 +2,7 @@ import Foundation
 
 struct SavedCapture {
     let dng: URL
-    let metadata: URL
+    let metadata: URL?
 }
 
 struct CaptureStore {
@@ -25,7 +25,7 @@ struct CaptureStore {
         return directory
     }
 
-    func save(dng: Data, metadata: CaptureMetadata) throws -> SavedCapture {
+    func save(dng: Data, metadata: CaptureMetadata, logJSON: Bool = true) throws -> SavedCapture {
         let fm = FileManager.default
         let captures = try localDirectory("Captures")
         let name = metadata.captureID.uuidString
@@ -37,11 +37,18 @@ struct CaptureStore {
         let dngName = name + ".dng"
         let metadataName = name + ".json"
         try dng.write(to: staging.appendingPathComponent(dngName))
-        try encode(metadata).write(to: staging.appendingPathComponent(metadataName))
+        if logJSON { try encode(metadata).write(to: staging.appendingPathComponent(metadataName)) }
         // tmp and Documents are on the same app data volume. Publish the pair in one rename.
         try fm.moveItem(at: staging, to: folder)
         return SavedCapture(dng: folder.appendingPathComponent(dngName),
-                            metadata: folder.appendingPathComponent(metadataName))
+                            metadata: logJSON ? folder.appendingPathComponent(metadataName) : nil)
+    }
+
+    func export(_ metadata: CaptureMetadata) throws -> URL {
+        let directory = try localDirectory("Reports")
+        let url = directory.appendingPathComponent("\(metadata.captureID.uuidString).json")
+        try encode(metadata).write(to: url, options: .atomic)
+        return url
     }
 
     func save(report: CapabilityReport) throws -> URL {

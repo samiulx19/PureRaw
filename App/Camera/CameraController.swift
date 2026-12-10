@@ -1,5 +1,7 @@
 import AVFoundation
 import Combine
+import Photos
+import UIKit
 
 enum CameraPhase: Equatable {
     case checking, needsPermission, denied, restricted, configuring, running, interrupted, paused
@@ -13,16 +15,21 @@ struct CameraState {
     var selected: LensCapabilities?
     var capturing = false
     var exporting = false
-    var lastCapture: SavedCapture?
+    var lastCapture: SavedShot?
+    var thumbnail: UIImage?
+    var saving = false
+    var adjusting = false
+    var photosAllowed = false
+    var histogram: HistogramFeed?
     var lastReport: URL?
     var message: String?
 
     var canCapture: Bool {
-        phase == .running && !capturing && selected?.bayerDNGFormats.isEmpty == false
+        phase == .running && !capturing && !saving && !adjusting && selected?.bayerDNGFormats.isEmpty == false
     }
 
     var canSelectLens: Bool {
-        guard !capturing else { return false }
+        guard !capturing && !adjusting else { return false }
         switch phase {
         case .running, .failed: return true
         default: return false
@@ -32,6 +39,7 @@ struct CameraState {
 
 final class CameraController: ObservableObject {
     let session = AVCaptureSession()
+    let readout = Readout()
     @Published private(set) var state = CameraState()
 
     private let queue = DispatchQueue(label: "org.pureraw.camera.session", qos: .userInitiated)
@@ -47,6 +55,9 @@ final class CameraController: ObservableObject {
     private var foreground = false
     private var requestingPermission = false
     private var observers: [NSObjectProtocol] = []
+    private var meter: DispatchSourceTimer?
+    private var adjustmentID: UUID?
+    private var wantsHistogram = false
 
     init() {
         let fm = FileManager.default
@@ -74,6 +85,15 @@ final class CameraController: ObservableObject {
                 camera.setPhase(.failed(error?.localizedDescription ?? "The camera session stopped unexpectedly."))
             }
         })
+        fileQueue.async { [weak self] in
+            let cached = ThumbnailCache.load()
+            self?.enqueue { camera in
+                if camera.current.lastCapture == nil {
+                    camera.current.thumbnail = cached
+                    camera.publish()
+                }
+            }
+        }
     }
 
     deinit {
@@ -91,13 +111,35 @@ final class CameraController: ObservableObject {
 
     private func setPhase(_ phase: CameraPhase) {
         current.phase = phase
+        if phase == .running {
+            if meter == nil {
+                let timer = DispatchSource.makeTimerSource(queue: queue)
+                timer.schedule(deadline: .now(), repeating: .milliseconds(350), leeway: .milliseconds(60))
+                timer.setEventHandler { [weak self] in self?.sampleControls() }
+                meter = timer
+                timer.resume()
+            }
+        } else {
+            meter?.cancel()
+            meter = nil
+            current.adjusting = false
+            adjustmentID = nil
+            DispatchQueue.main.async { self.readout.show(nil) }
+        }
         publish()
+    }
+
+    private func sampleControls() {
+        guard let device = input?.device, current.phase == .running else { return }
+        let values = DeviceControls.read(device)
+        DispatchQueue.main.async { self.readout.show(values) }
     }
 
     func setActive(_ active: Bool) {
         enqueue { camera in
             camera.foreground = active
             if active {
+                camera.current.photosAllowed = CaptureWriter.photosAllowed
                 camera.resume()
             } else {
                 if camera.session.isRunning { camera.session.stopRunning() }
@@ -184,6 +226,7 @@ final class CameraController: ObservableObject {
         guard let device = devices[lens.id] else { return }
         setPhase(.configuring)
         do {
+            detachHistogram()
             try configure(device)
             if !session.isRunning { session.startRunning() }
             if session.isInterrupted {
@@ -194,8 +237,9 @@ final class CameraController: ObservableObject {
                 throw CameraFailure("The camera could not establish a live photo connection. Retry after closing other camera apps.")
             }
             let probe = CapabilityReader.probeVideo(session: session, device: device)
-            refresh(lens, device: device, probe: probe)
             current.message = nil
+            if wantsHistogram { attachHistogram(device) }
+            refresh(lens, device: device, probe: probe)
             setPhase(.running)
         } catch {
             // configure restores the old input when a switch fails. Keep that lens usable.
@@ -244,20 +288,27 @@ final class CameraController: ObservableObject {
     }
 
     private func refresh(_ lens: Lens, device: AVCaptureDevice, probe: VideoProbe) {
-        let measurement = CapabilityReader.measure(device: device, lens: lens, output: photos, videoProbe: probe)
+        var measurement = CapabilityReader.measure(device: device, lens: lens, output: photos, videoProbe: probe)
+        measurement.controls = DeviceControls.limits(device)
         current.selected = measurement
         history[lens.id] = measurement
     }
 
-    func capture(lensID: String) {
-        enqueue { camera in camera.takePhoto(lensID: lensID) }
+    func capture(lensID: String, options: SaveOptions) {
+        enqueue { camera in camera.takePhoto(lensID: lensID, options: options) }
     }
 
-    private func takePhoto(lensID: String) {
-        guard foreground, current.phase == .running, pending == nil, session.isRunning, !session.isInterrupted,
+    private func takePhoto(lensID: String, options: SaveOptions) {
+        guard foreground, current.canCapture, pending == nil, session.isRunning, !session.isInterrupted,
               let selected = current.selected, selected.lens.id == lensID, let device = input?.device else { return }
-        refresh(selected.lens, device: device, probe: selected.videoProbe)
-        guard let type = current.selected?.bayerDNGFormats.first?.code else {
+        if options.destination.includesPhotos && !CaptureWriter.photosAllowed {
+            current.photosAllowed = false
+            current.message = "Allow adding photos in Settings, or select Files."
+            publish()
+            return
+        }
+        guard let type = CapabilityReader.candidates(photos).first else {
+            refresh(selected.lens, device: device, probe: selected.videoProbe)
             current.message = "Bayer DNG is unavailable on this lens."
             publish()
             return
@@ -270,7 +321,7 @@ final class CameraController: ObservableObject {
                                               processedFormat: nil, processedFileType: nil)
         settings.photoQualityPrioritization = .speed
         let delegate = RAWPhotoDelegate(requestID: settings.uniqueID, format: type, lens: selected.lens,
-                                        store: store, workQueue: fileQueue) { [weak self] result in
+                                        readings: DeviceControls.read(device), workQueue: fileQueue) { [weak self] result in
             self?.enqueue { camera in
                 camera.pending = nil
                 camera.current.capturing = false
@@ -278,9 +329,19 @@ final class CameraController: ObservableObject {
                     camera.resume()
                 }
                 switch result {
-                case .success(let files):
-                    camera.current.lastCapture = files
-                    camera.current.message = "Saved DNG and metadata to Files."
+                case .success(let raw):
+                    camera.current.saving = true
+                    camera.fileQueue.async {
+                        let shot = CaptureWriter.save(raw, options: options, store: camera.store)
+                        let thumbnail = autoreleasepool { ThumbnailCache.update(from: raw.data) }
+                        camera.enqueue { controller in
+                            controller.current.saving = false
+                            controller.current.lastCapture = shot
+                            controller.current.thumbnail = thumbnail
+                            controller.current.message = shot.message
+                            controller.publish()
+                        }
+                    }
                 case .failure(let error):
                     camera.current.message = "Capture failed. \(error.localizedDescription)"
                 }
@@ -292,6 +353,96 @@ final class CameraController: ObservableObject {
         current.message = nil
         publish()
         photos.capturePhoto(with: settings, delegate: delegate)
+    }
+
+    func adjust(_ change: Adjustment, lensID: String) {
+        enqueue { camera in
+            guard camera.foreground, camera.current.phase == .running, !camera.current.adjusting,
+                  camera.pending == nil, camera.current.selected?.lens.id == lensID,
+                  let limits = camera.current.selected?.controls, let device = camera.input?.device else { return }
+            let token = UUID()
+            camera.adjustmentID = token
+            camera.current.adjusting = true
+            camera.publish()
+            do {
+                try DeviceControls.apply(change, device: device, limits: limits) {
+                    camera.enqueue { controller in
+                        guard controller.adjustmentID == token else { return }
+                        controller.adjustmentID = nil
+                        controller.current.adjusting = false
+                        controller.sampleControls()
+                        controller.publish()
+                    }
+                }
+                camera.queue.asyncAfter(deadline: .now() + max(5, device.exposureDuration.seconds + 3)) {
+                    guard camera.adjustmentID == token else { return }
+                    camera.setPhase(.failed("The lens did not confirm its settings. Retry camera before capturing."))
+                }
+            } catch {
+                camera.adjustmentID = nil
+                camera.current.adjusting = false
+                camera.current.message = error.localizedDescription
+                camera.publish()
+            }
+        }
+    }
+
+    private func detachHistogram() {
+        current.histogram?.detach(from: session)
+        current.histogram = nil
+    }
+
+    private func attachHistogram(_ device: AVCaptureDevice) {
+        do {
+            let feed = HistogramFeed()
+            try feed.attach(to: session, device: device, photos: photos)
+            current.histogram = feed
+        } catch {
+            wantsHistogram = false
+            current.message = error.localizedDescription
+        }
+    }
+
+    func toggleHistogram(lensID: String) {
+        enqueue { camera in
+            guard camera.current.phase == .running, camera.current.canSelectLens,
+                  let selected = camera.current.selected, selected.lens.id == lensID,
+                  let device = camera.input?.device else { return }
+            camera.current.message = nil
+            camera.wantsHistogram = camera.current.histogram == nil
+            if camera.wantsHistogram { camera.attachHistogram(device) } else { camera.detachHistogram() }
+            camera.refresh(selected.lens, device: device, probe: selected.videoProbe)
+            camera.publish()
+        }
+    }
+
+    func requestPhotosAccess() {
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] _ in
+            self?.enqueue { camera in
+                camera.current.photosAllowed = CaptureWriter.photosAllowed
+                if !camera.current.photosAllowed {
+                    camera.current.message = "Photos access is unavailable. Choose Files or allow adding photos in Settings."
+                }
+                camera.publish()
+            }
+        }
+    }
+
+    func exportLastMetadata() {
+        enqueue { camera in
+            guard let shot = camera.current.lastCapture else { return }
+            camera.fileQueue.async {
+                let result = Result { try camera.store.export(shot.record) }
+                camera.enqueue { controller in
+                    guard controller.current.lastCapture?.record.captureID == shot.record.captureID else { return }
+                    switch result {
+                    case .success(let url): controller.current.lastCapture?.sidecar = url
+                    case .failure(let error): controller.current.message = error.localizedDescription
+                    }
+                    controller.publish()
+                }
+            }
+        }
     }
 
     func exportCapabilities() {

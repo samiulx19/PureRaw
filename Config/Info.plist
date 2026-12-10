@@ -14,6 +14,7 @@
     <key>LSRequiresIPhoneOS</key><true/>
     <key>NSCameraUsageDescription</key><string>PureRAW uses the rear camera for the viewfinder and saves the Bayer RAW photos you take on this iPhone.</string>
     <key>UIFileSharingEnabled</key><true/>
+    <key>NSPhotoLibraryAddUsageDescription</key><string>Save your original Bayer DNG to Photos when you select Photos or Both.</string>
     <key>LSSupportsOpeningDocumentsInPlace</key><true/>
     <key>UIApplicationSceneManifest</key>
     <dict>

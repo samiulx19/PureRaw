@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import CoreVideo
 
 enum CameraStyle {
     static let accent = Color(red: 0.98, green: 0.74, blue: 0.34)
@@ -23,98 +24,132 @@ struct CameraView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     @State private var showDetails = false
+    @AppStorage("storageDestination") private var destination: StorageDestination = .files
+    @AppStorage("logCaptureJSON") private var logJSON = true
+    @AppStorage("viewfinderGrid") private var grid = false
     private var state: CameraState { camera.state }
+    private var canShoot: Bool {
+        state.canCapture && (!destination.includesPhotos || state.photosAllowed)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("PureRAW").font(.title2.weight(.semibold))
+            HStack(spacing: 14) {
+                Text("PureRAW").font(.headline.weight(.semibold))
                 Spacer()
-                Button { showDetails = true } label: {
-                    Label("Camera details", systemImage: "list.bullet.rectangle")
-                        .font(.subheadline.weight(.medium))
-                }
-                .frame(minHeight: 44)
+                Button { grid.toggle() } label: { Image(systemName: "grid") }
+                    .foregroundStyle(grid ? CameraStyle.accent : .white)
+                    .accessibilityLabel(grid ? "Hide grid" : "Show grid")
+                Button {
+                    if let id = state.selected?.lens.id { camera.toggleHistogram(lensID: id) }
+                } label: { Image(systemName: "chart.bar.xaxis") }
+                .foregroundStyle(state.histogram != nil ? CameraStyle.accent : .white)
+                .disabled(!histogramAvailable || !state.canSelectLens || state.phase != .running)
+                .accessibilityLabel(state.histogram == nil ? "Show histogram" : "Hide histogram")
+                Button { showDetails = true } label: { Image(systemName: "slider.horizontal.3") }
+                    .accessibilityLabel("Camera settings and diagnostics")
             }
-            .padding(.horizontal, 20)
-            ZStack {
-                CameraPreview(session: camera.session)
+            .buttonStyle(.plain).padding(.horizontal, 18).frame(height: 44)
+
+            ZStack(alignment: .topTrailing) {
+                CameraPreview(session: camera.session, showsGrid: grid && state.phase == .running,
+                              focusPoint: tapAction)
                     .accessibilityLabel("Live camera preview")
+                if let feed = state.histogram, state.phase == .running {
+                    HistogramView(feed: feed).padding(10)
+                }
                 if state.phase != .running {
-                    Color.black
-                    statusView.padding(24)
+                    ZStack {
+                        Color.black
+                        statusView.padding(24)
+                    }
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
-            controls
+            .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+
+            VStack(spacing: 4) {
+                HStack(spacing: 8) {
+                    ForEach(state.lenses) { lens in
+                        let active = state.selected?.lens.id == lens.id
+                        Button(lens.name) {
+                            UISelectionFeedbackGenerator().selectionChanged()
+                            camera.select(lens)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(active ? CameraStyle.accent : .white)
+                        .padding(.horizontal, 12).frame(minHeight: 36)
+                        .background(active ? Color.white.opacity(0.10) : .clear, in: Capsule())
+                        .accessibilityAddTraits(active ? .isSelected : [])
+                    }
+                }
+                .buttonStyle(.plain).disabled(!state.canSelectLens)
+
+                if let caps = state.selected, let limits = caps.controls, state.phase == .running {
+                    ControlStrip(readout: camera.readout, limits: limits) { camera.adjust($0, lensID: caps.lens.id) }
+                        .id(caps.lens.id)
+                        .disabled(state.adjusting || state.capturing)
+                }
+                if let note = statusMessage {
+                    Text(note).font(.caption).multilineTextAlignment(.center)
+                }
+                ZStack {
+                    HStack {
+                        Button { showDetails = true } label: {
+                            if let image = state.thumbnail {
+                                Image(uiImage: image).resizable().scaledToFill()
+                                    .frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 7))
+                            } else {
+                                Image(systemName: "photo").frame(width: 44, height: 44)
+                            }
+                        }
+                        .accessibilityLabel("Latest capture and export")
+                        Spacer()
+                        Button(destination.rawValue) { showDetails = true }
+                            .font(.caption.weight(.semibold))
+                            .accessibilityLabel("Storage destination, \(destination.rawValue)")
+                    }
+                    Button {
+                        guard let id = state.selected?.lens.id else { return }
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        camera.capture(lensID: id, options: SaveOptions(destination: destination, logJSON: logJSON))
+                    } label: {
+                        ZStack {
+                            Circle().strokeBorder(Color.white.opacity(canShoot ? 1 : 0.4), lineWidth: 2)
+                            if state.capturing || state.saving { ProgressView() }
+                            else { Circle().fill(canShoot ? Color.white : .gray).padding(6) }
+                        }
+                        .frame(width: 66, height: 66)
+                    }
+                    .disabled(!canShoot).accessibilityLabel("Capture Bayer DNG")
+                }
+                .buttonStyle(.plain).padding(.vertical, 4)
+            }
+            .padding(.horizontal, 16).padding(.bottom, 4)
         }
-        .background(CameraStyle.panel.ignoresSafeArea())
-        .tint(CameraStyle.accent)
+        .background(CameraStyle.panel.ignoresSafeArea()).tint(CameraStyle.accent)
         .onAppear { camera.setActive(scenePhase == .active) }
         .onChange(of: scenePhase) { camera.setActive($0 == .active) }
         .sheet(isPresented: $showDetails) { CameraDetails(camera: camera) }
     }
 
-    private var controls: some View {
-        VStack(spacing: 12) {
-            if let caps = state.selected, state.phase == .running {
-                HStack {
-                    metric("ISO RANGE", "\(CameraStyle.iso(caps.minISO)) – \(CameraStyle.iso(caps.maxISO))")
-                    Spacer()
-                    metric("EXPOSURE RANGE", "\(CameraStyle.exposure(caps.minExposureSeconds)) – \(CameraStyle.exposure(caps.maxExposureSeconds)) s")
-                }
-            }
-            if !state.lenses.isEmpty {
-                HStack(spacing: 6) {
-                    ForEach(state.lenses) { lens in
-                        let selected = state.selected?.lens.id == lens.id
-                        Button { camera.select(lens) } label: {
-                            Text(lens.name)
-                                .font(.subheadline.weight(.medium))
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                                .foregroundStyle(selected ? Color.black : Color.white)
-                                .background(selected ? CameraStyle.accent : Color.white.opacity(0.08), in: Capsule())
-                        }
-                        .accessibilityAddTraits(selected ? .isSelected : [])
-                    }
-                }
-                .disabled(!state.canSelectLens)
-            }
-            if let text = state.message {
-                Text(text).font(.footnote).multilineTextAlignment(.center)
-                    .accessibilityLabel(text)
-            }
-            if state.phase == .running, state.selected?.bayerDNGFormats.isEmpty == true {
-                Text("Bayer DNG unavailable on this lens.").font(.footnote).foregroundStyle(CameraStyle.accent)
-            }
-            Button {
-                if let id = state.selected?.lens.id { camera.capture(lensID: id) }
-            } label: {
-                ZStack {
-                    Circle().strokeBorder(Color.white.opacity(state.canCapture ? 0.95 : 0.35), lineWidth: 2)
-                    if state.capturing {
-                        ProgressView()
-                    } else {
-                        Circle().fill(state.canCapture ? Color.white : Color.gray.opacity(0.35)).padding(6)
-                    }
-                }
-                .frame(width: 70, height: 70)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(state.capturing ? "Saving photo" : "Capture Bayer DNG")
-            .disabled(!state.canCapture)
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 14)
+    private var histogramAvailable: Bool {
+        state.selected?.videoProbe.pixelFormats.contains(where: {
+            $0.code == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || $0.code == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        }) == true
     }
-
-    private func metric(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-            Text(value).font(.system(.footnote, design: .monospaced)).monospacedDigit()
+    private var tapAction: ((CGPoint) -> Void)? {
+        guard state.phase == .running, state.canSelectLens,
+              let caps = state.selected, caps.controls?.tapFocus == true else { return nil }
+        return { camera.adjust(.focusPoint($0), lensID: caps.lens.id) }
+    }
+    private var statusMessage: String? {
+        if destination.includesPhotos && !state.photosAllowed {
+            return "Photos needs access. Tap \(destination.rawValue) to choose a destination."
         }
-        .accessibilityElement(children: .combine)
+        if state.phase == .running && state.selected?.bayerDNGFormats.isEmpty == true {
+            return "Bayer DNG unavailable on this lens."
+        }
+        return state.message
     }
 
     @ViewBuilder private var statusView: some View {
