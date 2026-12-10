@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 import tifffile
-from PIL import Image, ImageCms
+from PIL import Image, ImageCms, ImageDraw, ImageFont
 
 from . import ENGINE_VERSION, RECIPE_SCHEMA_VERSION, __version__
 from .color import apply_creative_color_linear, linear_to_srgb, srgb_to_linear
@@ -143,6 +143,64 @@ def export_v2_render_diagnostics(
     )
     output_path.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False), encoding="utf-8")
     return output_path
+
+
+def build_labelled_contact_sheet(
+    panels: list[tuple[np.ndarray, str]],
+    *,
+    cols: int = 3,
+    tile_max_edge: int = 960,
+    title: str = "PureRAW Lab Comparison Contact Sheet",
+) -> np.ndarray:
+    """Assemble a clean dark-theme labelled contact sheet (sRGB float32 [0, 1]) for visual evaluation."""
+    if not panels:
+        raise ValueError("Contact sheet requires at least one (image, label) panel.")
+
+    cols = max(1, min(int(cols), len(panels)))
+    rows = (len(panels) + cols - 1) // cols
+
+    pil_tiles: list[tuple[Image.Image, str]] = []
+    max_w, max_h = 0, 0
+    for arr, label in panels:
+        im = Image.fromarray(srgb_float_to_uint8(arr), mode="RGB")
+        im.thumbnail((tile_max_edge, tile_max_edge), Image.Resampling.LANCZOS)
+        max_w = max(max_w, im.width)
+        max_h = max(max_h, im.height)
+        pil_tiles.append((im, str(label)))
+
+    pad = 16
+    caption_h = 34
+    header_h = 46 if title else 0
+    cell_w = max_w
+    cell_h = max_h + caption_h
+    canvas_w = pad + cols * (cell_w + pad)
+    canvas_h = header_h + pad + rows * (cell_h + pad)
+
+    canvas = Image.new("RGB", (canvas_w, canvas_h), color=(14, 15, 18))
+    draw = ImageDraw.Draw(canvas)
+    try:
+        font_header = ImageFont.truetype("arial.ttf", 20)
+        font_caption = ImageFont.truetype("arial.ttf", 16)
+    except Exception:
+        font_header = ImageFont.load_default()
+        font_caption = ImageFont.load_default()
+
+    if title:
+        draw.rectangle([0, 0, canvas_w, header_h], fill=(22, 24, 28))
+        draw.text((pad, 12), title, fill=(224, 184, 112), font=font_header)
+
+    for idx, (im, label) in enumerate(pil_tiles):
+        r, c = divmod(idx, cols)
+        x0 = pad + c * (cell_w + pad)
+        y0 = header_h + pad + r * (cell_h + pad)
+        # Center image inside cell if aspect differs slightly
+        ox = x0 + (cell_w - im.width) // 2
+        oy = y0 + (max_h - im.height) // 2
+        canvas.paste(im, (ox, oy))
+        draw.rectangle([x0, y0 + max_h, x0 + cell_w, y0 + cell_h], fill=(24, 26, 30))
+        draw.text((x0 + 8, y0 + max_h + 8), label, fill=(240, 242, 245), font=font_caption)
+
+    return np.asarray(canvas, dtype=np.float32) / 255.0
 
 
 def generate_portable_test_vectors() -> dict[str, Any]:

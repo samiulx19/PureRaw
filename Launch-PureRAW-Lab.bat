@@ -1,5 +1,7 @@
 @echo off
 setlocal
+chcp 65001 >nul
+set PYTHONUTF8=1
 cd /d "%~dp0lab"
 
 if not exist ".venv\Scripts\python.exe" (
@@ -21,7 +23,8 @@ set STREAMLIT_SERVER_PORT=8501
 
 echo.
 echo ============================================================
-echo   PureRAW Lab V0.6 — Starting Local Imaging Laboratory
+echo   PureRAW Lab V0.7.1 - Local Desktop Imaging Laboratory
+echo   Engines: Imaging Engine 2.0 (2.0-r1) + Legacy V0.6
 echo   URL: http://127.0.0.1:8501  (localhost only, offline)
 echo   Close this window or press Ctrl+C to stop the server.
 echo ============================================================

@@ -678,6 +678,117 @@ def apply_optional_v2_texture(srgb: np.ndarray, params: OptionalTextureV2Params)
     return img
 
 
+ORIENTATION_OVERRIDE_OPTIONS: tuple[str, ...] = (
+    "Auto (EXIF)",
+    "0° (Sensor / Orient 1)",
+    "90° CW (Orient 6)",
+    "180° (Orient 3)",
+    "90° CCW (Orient 8)",
+)
+
+
+def resolve_effective_orientation(exif_orientation: int | None, override: str = "Auto (EXIF)") -> int:
+    """Resolve final EXIF orientation code (1..8) from file metadata or non-destructive manual override."""
+    mapping = {
+        "0° (Sensor / Orient 1)": 1,
+        "90° CW (Orient 6)": 6,
+        "180° (Orient 3)": 3,
+        "90° CCW (Orient 8)": 8,
+    }
+    if override in mapping:
+        return mapping[override]
+    return int(exif_orientation) if exif_orientation in range(1, 9) else 1
+
+
+@dataclass
+class LinearExposureStats:
+    percentiles_y: dict[str, float]
+    mean_y: float
+    shadow_le_001_pct: float
+    shadow_le_002_pct: float
+    shadow_le_005_pct: float
+    headroom_stops_p99: float
+    headroom_stops_p999: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ExposureRecommendation:
+    recommended_ev: float
+    bounded_range_ev: tuple[float, float]
+    baseline_exposure_ev: float | None
+    stats: LinearExposureStats
+    rationale: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def analyze_linear_rec2020_exposure(linear_rec2020: np.ndarray) -> LinearExposureStats:
+    """Measure luminance percentiles, shadow density, and highlight headroom on decoded Rec.2020 RGB."""
+    arr = np.asarray(linear_rec2020, dtype=np.float32)
+    y = arr @ REC_XYZ_64[1].astype(np.float32)
+    pct_keys = [0, 1, 5, 10, 25, 50, 75, 90, 95, 99, 99.9, 100]
+    vals = np.percentile(y, pct_keys)
+    pct_map = {f"p{k}": round(float(v), 6) for k, v in zip(pct_keys, vals)}
+    p99 = max(float(vals[9]), 1e-6)
+    p999 = max(float(vals[10]), 1e-6)
+    return LinearExposureStats(
+        percentiles_y=pct_map,
+        mean_y=round(float(np.mean(y)), 6),
+        shadow_le_001_pct=round(float(np.mean(y <= 0.01) * 100.0), 3),
+        shadow_le_002_pct=round(float(np.mean(y <= 0.02) * 100.0), 3),
+        shadow_le_005_pct=round(float(np.mean(y <= 0.05) * 100.0), 3),
+        headroom_stops_p99=round(float(np.log2(1.0 / p99)), 3),
+        headroom_stops_p999=round(float(np.log2(1.0 / p999)), 3),
+    )
+
+
+def recommend_global_exposure_ev(
+    linear_rec2020: np.ndarray,
+    baseline_exposure_ev: float | None = None,
+    *,
+    target_median_y: float = 0.11,
+    min_ev: float = -1.5,
+    max_ev: float = 2.0,
+) -> ExposureRecommendation:
+    """Optional experimental global exposure recommendation with bounded EV and highlight protection.
+
+    Does NOT modify the fixed reference path and is never auto-applied without user action.
+    LibRaw (no_auto_bright=True, adjust_maximum_thr=0.0) does not apply DNG BaselineExposure
+    and scales channels down by max(cam_mul) under highlight_mode=1. This estimator suggests
+    a conservative global EV lift that raises underexposed midtones toward `target_median_y`
+    while respecting p99 highlight headroom (+0.5 EV shoulder allowance).
+    """
+    stats = analyze_linear_rec2020_exposure(linear_rec2020)
+    p50 = max(stats.percentiles_y["p50"], 1e-4)
+    p99 = max(stats.percentiles_y["p99"], 1e-4)
+
+    midtone_candidate = float(np.log2(target_median_y / p50))
+    # Protect upper highlights: allow V2 C^1 shoulder up to ~0.5 EV above 0.95 at p99
+    highlight_ceiling = float(np.log2(0.95 / p99)) + 0.50
+
+    raw_ev = min(midtone_candidate, highlight_ceiling)
+    bounded = float(np.clip(raw_ev, min_ev, max_ev))
+    rounded = round(bounded * 20.0) / 20.0  # 0.05 EV steps
+
+    rationale = (
+        f"Experimental global EV suggestion (not auto-applied): median Y={p50:.4f} suggests "
+        f"{midtone_candidate:+.2f} EV toward Y={target_median_y:.2f}; p99 Y={p99:.4f} caps "
+        f"highlight-safe lift at {highlight_ceiling:+.2f} EV -> bounded {rounded:+.2f} EV"
+        + (f" (DNG BaselineExposure tag={baseline_exposure_ev:+.3f} EV, unapplied by LibRaw)." if baseline_exposure_ev is not None else ".")
+    )
+    return ExposureRecommendation(
+        recommended_ev=rounded,
+        bounded_range_ev=(min_ev, max_ev),
+        baseline_exposure_ev=baseline_exposure_ev,
+        stats=stats,
+        rationale=rationale,
+    )
+
+
 def apply_exif_orientation(arr: np.ndarray, orientation: int | None) -> np.ndarray:
     """Apply EXIF orientation (1..8) ONCE on the completed rendered pixel array."""
     if orientation is None or orientation == 1:

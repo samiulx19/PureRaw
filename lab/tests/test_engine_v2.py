@@ -32,16 +32,25 @@ from pureraw_lab.engine_v2 import (
     ExposureAnchorConfig,
     OptionalTextureV2Params,
     V2ValidationError,
+    analyze_linear_rec2020_exposure,
+    apply_exif_orientation,
     display_linear_v2,
     gamut_v2,
     load_v2_experimental_profiles,
+    recommend_global_exposure_ev,
     render_v2_rec2020,
+    resolve_effective_orientation,
     srgb_encode_v2,
     tone_v2,
     validate_exposure_anchor,
     validate_residual_matrix,
 )
-from pureraw_lab.export import export_jpeg, export_tiff_16bit, export_v2_render_diagnostics
+from pureraw_lab.export import (
+    build_labelled_contact_sheet,
+    export_jpeg,
+    export_tiff_16bit,
+    export_v2_render_diagnostics,
+)
 from pureraw_lab.fitting_v2 import (
     DatasetPairEntry,
     ReferenceDatasetManifest,
@@ -441,3 +450,60 @@ def test_stage_f_residual_calibration_split_and_fit_pairs_v2() -> None:
     assert rep_tone.mean_oklab_after < rep_tone.mean_oklab_before
     assert rep_full.mean_oklab_after < rep_tone.mean_oklab_after
     assert rep_full.mean_oklab_after < 0.001
+
+
+def test_all_eight_exif_orientations_match_pil_exif_transpose() -> None:
+    """Verify every EXIF orientation 1..8 against PIL.ImageOps.exif_transpose on an asymmetric fixture."""
+    from PIL import ImageOps
+
+    # Asymmetric 24x40 image with unique corner/quadrant RGB markers so every flip/rotation is distinguishable
+    rng = np.random.default_rng(9001)
+    base_u8 = rng.integers(0, 256, size=(24, 40, 3), dtype=np.uint8)
+    base_f = base_u8.astype(np.float32) / 255.0
+
+    for ori in range(1, 9):
+        ours = apply_exif_orientation(base_f, ori)
+        ours_u8 = np.round(ours * 255.0).astype(np.uint8)
+
+        im = Image.fromarray(base_u8, mode="RGB")
+        exif = im.getexif()
+        exif[0x0112] = ori
+        im.info["exif"] = exif.tobytes()
+        pil_transposed = np.asarray(ImageOps.exif_transpose(im))
+
+        assert ours_u8.shape == pil_transposed.shape, f"Shape mismatch for EXIF orientation {ori}"
+        np.testing.assert_array_equal(ours_u8, pil_transposed)
+
+    assert resolve_effective_orientation(6, "Auto (EXIF)") == 6
+    assert resolve_effective_orientation(6, "180° (Orient 3)") == 3
+    assert resolve_effective_orientation(6, "0° (Sensor / Orient 1)") == 1
+    assert resolve_effective_orientation(1, "90° CCW (Orient 8)") == 8
+
+
+def test_experimental_exposure_recommendation_and_contact_sheet(tmp_path: Path) -> None:
+    # Dark underexposed indoor-like linear Rec.2020 distribution (p50 ~ 0.04, p99 ~ 0.45)
+    dark = np.full((64, 64, 3), 0.04, dtype=np.float32)
+    dark[:4, :4, :] = 0.45
+    rec_dark = recommend_global_exposure_ev(dark, baseline_exposure_ev=0.457)
+    assert 0.5 <= rec_dark.recommended_ev <= 2.0
+    assert rec_dark.baseline_exposure_ev == pytest.approx(0.457)
+    assert rec_dark.stats.percentiles_y["p50"] == pytest.approx(0.04, abs=1e-3)
+
+    # Already bright / high-key scene must not push highlights excessively
+    bright = np.full((64, 64, 3), 0.50, dtype=np.float32)
+    bright[:10, :, :] = 0.95
+    rec_bright = recommend_global_exposure_ev(bright)
+    assert rec_bright.recommended_ev <= 0.0
+    assert rec_bright.recommended_ev >= -1.5
+
+    # Contact sheet builds & exports cleanly without touching original DNG
+    panels = [
+        (np.full((48, 64, 3), 0.2, dtype=np.float32), "0.0 EV"),
+        (np.full((48, 64, 3), 0.5, dtype=np.float32), "+1.0 EV"),
+        (np.full((48, 64, 3), 0.8, dtype=np.float32), "+2.0 EV"),
+    ]
+    sheet = build_labelled_contact_sheet(panels, cols=3, tile_max_edge=128, title="Test Contact Sheet")
+    assert sheet.dtype == np.float32 and sheet.ndim == 3 and sheet.shape[2] == 3
+    assert float(sheet.min()) >= 0.0 and float(sheet.max()) <= 1.0
+    out_jpg = export_jpeg(sheet, tmp_path / "sheet.jpg", quality=95)
+    assert out_jpg.is_file() and out_jpg.stat().st_size > 1000

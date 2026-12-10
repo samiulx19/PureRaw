@@ -26,13 +26,14 @@ PureRAW is a local Bayer RAW still camera, professional viewfinder instrument, b
   - `CIRAWFilter` with explicit pre-RAW-9 decoder policy, `kCGColorSpaceExtendedLinearSRGB` (`RGBAh`), experimental uncalibrated profiles (`Authentic`, `Neutral`, `Monochrome`), tunable versioned recipes, DNG import & render, and recovery DNG preservation on render failure.
 - **Performance Diagnostics:** Measured preview FPS, overlay analysis time, capture latency, last JPEG render time, queue depth, dropped analysis frames, thermal state, available storage, and failure count under **Settings → Diagnostics**.
 
-## Desktop Imaging Laboratory (PureRAW Lab V0.6)
+## Desktop Imaging Laboratory (PureRAW Lab V0.7.1)
 
-The `lab/` directory contains a local, offline Python 3.12 desktop RAW research laboratory and portable imaging architecture for inspecting Bayer DNGs from PureRAW iOS and Android Open Camera, designing tone curves and colour recipes, comparing demosaicing/texture at 100%, running randomized blind A/B evaluations, and preparing CIE Lab / CIEDE2000 scientific calibration.
+The `lab/` directory contains a local, offline Python 3.12 desktop RAW research laboratory and portable imaging architecture for inspecting Bayer DNGs from PureRAW iOS and Android Open Camera, comparing **Imaging Engine 2.0 (`PureRAW-engine-2.0-r1`)** against **Legacy V0.6**, running exposure brackets and synchronized 100% crops, exporting labelled comparison contact sheets, running randomized blind A/B evaluations, and preparing Rec.2020 residual calibration & paired reference fitting.
 
-- **One-click Windows launcher:** Double-click `Launch-PureRAW-Lab.bat` in the repository root (binds to `127.0.0.1:8501` only, telemetry disabled).
+- **One-click Windows launcher:** Double-click `Launch-PureRAW-Lab.bat` in the repository root (binds to `127.0.0.1:8501` only, UTF-8 console, telemetry disabled).
 - **Beginner guide:** [lab/LAB_GUIDE.md](lab/LAB_GUIDE.md)
 - **Architecture & contracts:** [lab/docs/ARCHITECTURE.md](lab/docs/ARCHITECTURE.md) · [lab/docs/PIPELINE.md](lab/docs/PIPELINE.md) · [lab/docs/DATASET_GUIDE.md](lab/docs/DATASET_GUIDE.md)
+- **Engine 2.0 research & reference sources:** [research/engine-v2/ENGINE_SPEC.md](research/engine-v2/ENGINE_SPEC.md) · [research/engine-v2/REFERENCE_SOURCES.md](research/engine-v2/REFERENCE_SOURCES.md)
 - **Privacy:** Private RAW photographs, reference JPEGs, experimental outputs, calibration files, and `.venv` are excluded from Git via `.gitignore`.
 
 ## Roadmap
@@ -42,8 +43,9 @@ The `lab/` directory contains a local, offline Python 3.12 desktop RAW research 
 - **V0.4:** Minimalist camera UX, tactile horizontal adjustment wheels, self-timer, AE/AF lock, persistent settings, last-capture review, 5-section Settings. *(Completed)*
 - **V0.5:** Shared preview-analysis engine (focus peaking, zebras, Luma/RGB histograms), electronic level, composition guides, Highlight Priority auto exposure, landscape layout, public hardware shutter, intervalometer, persistent gallery & capture index, performance diagnostics. *(Completed)*
 - **V0.6:** Desktop Imaging Laboratory (`lab/`) with rawpy/LibRaw reference pipeline, modular portable stage contracts, interactive Colour/Tone/Texture/Comparison/Calibration/Export workspace, versioned JSON recipes & portable test vectors, one-click Windows launcher, and independent Python CI. *(Completed)*
-- **V0.7:** Imaging Engine 2.0 (`PureRAW-engine-2.0-r1`) implemented inside PureRAW Lab alongside selectable Legacy V0.6: Rec.2020/D65 reference decoder, `C¹` global luminance tone curve, Oklab 5-lobe chroma selection + neutral-ray gamut compression, 256-row float32 tiled rendering, strict production-boundary validation & anchor-quality policy, separated train/held-out Rec.2020 residual calibration & `fit_pairs` infrastructure, and 200k-pixel stress verification. *(Current milestone)*
-- **Future milestones:** Real-camera calibration cohort acquisition (iPhone 12 Pro & OPPO Find X8 Pro), portable C++ / Metal / Vulkan mobile engine port, RAW video research.
+- **V0.7:** Imaging Engine 2.0 (`PureRAW-engine-2.0-r1`) implemented inside PureRAW Lab alongside selectable Legacy V0.6: Rec.2020/D65 reference decoder, `C¹` global luminance tone curve, Oklab 5-lobe chroma selection + neutral-ray gamut compression, 256-row float32 tiled rendering, strict production-boundary validation & anchor-quality policy, separated train/held-out Rec.2020 residual calibration & `fit_pairs` infrastructure, and 200k-pixel stress verification. *(Completed)*
+- **V0.7.1:** Real-RAW qualification & photographic research preparation: EXIF orientation root-cause investigation & non-destructive manual rotation override, LibRaw `BaselineExposure` & exposure-headroom forensic analysis, opt-in bounded experimental global EV recommendation, exposure-bracket & profile contact-sheet export, synchronized 100% crop comparison, UTF-8 launcher fix, and `REFERENCE_SOURCES.md` research manifest. *(Current milestone)*
+- **Future milestones:** Daylight matched RAW+JPEG sample collection, real-camera calibration cohort acquisition (iPhone 12 Pro & OPPO Find X8 Pro), portable C++ / Metal / Vulkan mobile engine port, RAW video research.
 
 ## Build & Sideload from Windows
 

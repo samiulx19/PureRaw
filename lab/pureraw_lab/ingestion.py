@@ -59,6 +59,7 @@ class RawInspectionReport:
     color_matrix_1: list[float] | None = None
     color_matrix_2: list[float] | None = None
     dng_version: str | None = None
+    baseline_exposure_ev: float | None = None
     as_shot_neutral: list[float] | None = None
     raw_clipping_per_channel_pct: dict[str, float] = field(default_factory=dict)
     raw_min_max_counts: tuple[int, int] | None = None
@@ -165,6 +166,8 @@ def _read_tiff_dng_tags(path: Path) -> dict[str, Any]:
                     info["dng_version"] = ".".join(str(int(x)) for x in dv)
                 else:
                     info["dng_version"] = str(dv)
+            if "BaselineExposure" in tags_merged:
+                info["baseline_exposure_ev"] = _safe_rational(tags_merged["BaselineExposure"])
             if "ColorMatrix1" in tags_merged:
                 info["color_matrix_1"] = _parse_rational_list(tags_merged["ColorMatrix1"])
             if "ColorMatrix2" in tags_merged:
@@ -249,6 +252,7 @@ def inspect_raw_file(path: Path, sidecar_json_path: Path | None = None) -> RawIn
     report.f_number = tiff_info.get("f_number")
     report.focal_length_mm = tiff_info.get("focal_length_mm")
     report.dng_version = tiff_info.get("dng_version")
+    report.baseline_exposure_ev = tiff_info.get("baseline_exposure_ev")
     report.color_matrix_1 = tiff_info.get("color_matrix_1")
     report.color_matrix_2 = tiff_info.get("color_matrix_2")
     report.as_shot_neutral = tiff_info.get("as_shot_neutral")

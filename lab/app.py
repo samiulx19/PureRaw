@@ -44,6 +44,7 @@ from pureraw_lab.engine_v2 import (
     KNEE_BOUNDS,
     LOBE_BOUNDS,
     LOBE_CENTERS_DEG,
+    ORIENTATION_OVERRIDE_OPTIONS,
     REC_XYZ_64,
     SAT_BOUNDS_COLOR,
     SHADOW_FADE_BOUNDS,
@@ -51,12 +52,17 @@ from pureraw_lab.engine_v2 import (
     TONE_BOUNDS,
     EngineV2Recipe,
     V2ValidationError,
+    analyze_linear_rec2020_exposure,
+    apply_exif_orientation,
     load_v2_experimental_profiles,
+    recommend_global_exposure_ev,
     render_v2_rec2020,
+    resolve_effective_orientation,
     srgb_encode_v2,
     tone_v2,
 )
 from pureraw_lab.export import (
+    build_labelled_contact_sheet,
     export_jpeg,
     export_png,
     export_render_diagnostics,
@@ -283,6 +289,12 @@ def main() -> None:
             options=[800, 1200, 1600, 2048],
             value=1200,
         )
+        orientation_override = st.selectbox(
+            "Orientation override (non-destructive)",
+            list(ORIENTATION_OVERRIDE_OPTIONS),
+            index=0,
+            help="Use when a source DNG carries an incorrect EXIF orientation tag (e.g. portrait-locked capture). Never modifies the original DNG.",
+        )
 
         st.divider()
         if is_v2:
@@ -330,6 +342,11 @@ def main() -> None:
             st.error(f"Could not inspect/decode {active_dng.name}: {exc}")
             return
 
+    effective_orientation = resolve_effective_orientation(
+        decoded_v2.exif_orientation if decoded_v2 is not None else (inspection.orientation if inspection else 1),
+        orientation_override,
+    )
+
     def render_active_v2(rec: EngineV2Recipe, *, full_res: bool = False) -> Any:
         if decoded_v2 is not None:
             src_arr = decoded_v2.linear_rec2020 if full_res else downsample_linear(decoded_v2.linear_rec2020, preview_res)
@@ -338,7 +355,7 @@ def main() -> None:
                 rec,
                 tile_rows=256,
                 dtype=np.float32,
-                orientation=decoded_v2.exif_orientation,
+                orientation=effective_orientation,
                 decoder_info=decoded_v2.diagnostics_dict(),
             )
         return render_v2_rec2020(
@@ -346,19 +363,38 @@ def main() -> None:
             rec,
             tile_rows=256,
             dtype=np.float32,
-            orientation=1,
+            orientation=effective_orientation if orientation_override != "Auto (EXIF)" else 1,
             decoder_info={"decoder_version": "synthetic-rec2020-chart (no DNG loaded)"},
         )
+
+    def _orient_legacy_if_overridden(arr: np.ndarray) -> np.ndarray:
+        if orientation_override == "Auto (EXIF)" or inspection is None:
+            return arr
+        # Legacy LibRaw auto-flipped by inspection.orientation; undo standard 6 (90 CW -> 90 CCW) before applying override
+        base = arr
+        file_ori = inspection.orientation or 1
+        if file_ori == 6:
+            base = np.rot90(base, 1).copy()
+        elif file_ori == 8:
+            base = np.rot90(base, -1).copy()
+        elif file_ori == 3:
+            base = np.rot90(base, 2).copy()
+        return apply_exif_orientation(base, effective_orientation)
 
     def render_active_legacy(rec: LabRecipe, *, full_res: bool = False) -> Any:
         if active_dng is not None:
             dec = decoded_legacy or legacy_pipeline.get_decoded(active_dng, assumptions=rec.decoder, half_size=False)
-            return legacy_pipeline.process_linear_array(
+            res = legacy_pipeline.process_linear_array(
                 dec.linear_rgb,
                 recipe=rec,
                 decoder_info=dec.diagnostics_dict(),
                 preview_max_edge=None if full_res else preview_res,
             )
+            if orientation_override != "Auto (EXIF)":
+                res.srgb = _orient_legacy_if_overridden(res.srgb)
+                res.reference_srgb = _orient_legacy_if_overridden(res.reference_srgb)
+                res.output_height, res.output_width = res.srgb.shape[:2]
+            return res
         return legacy_pipeline.process_linear_array(
             _make_synthetic_test_linear_srgb(),
             recipe=rec,
@@ -401,12 +437,29 @@ def main() -> None:
                 if is_v2 and decoded_v2 is not None:
                     neut_res = render_active_v2(v2_profiles["PureRAW Neutral"])
                     st.subheader("V2 Neutral Reference (Linear Rec.2020/D65 Decode)")
-                    st.image(srgb_float_to_uint8(neut_res.srgb), caption=f"V2 Neutral · Decode {decoded_v2.decode_duration_ms:.1f} ms · Render {neut_res.render_time_ms:.1f} ms", width="stretch")
-                    st.markdown("**Separated Clipping Diagnostics**")
+                    st.image(srgb_float_to_uint8(neut_res.srgb), caption=f"V2 Neutral (0.0 EV) · Orient {effective_orientation} · Decode {decoded_v2.decode_duration_ms:.1f} ms", width="stretch")
+
+                    exp_rec = recommend_global_exposure_ev(
+                        decoded_v2.linear_rec2020,
+                        baseline_exposure_ev=inspection.baseline_exposure_ev,
+                    )
+                    st.info(exp_rec.rationale)
+                    e1, e2, e3 = st.columns(3)
+                    e1.metric("Median Linear Y (p50)", f"{exp_rec.stats.percentiles_y['p50']:.4f}")
+                    e2.metric("Highlight Headroom (p99)", f"{exp_rec.stats.headroom_stops_p99:+.2f} EV")
+                    e3.metric("DNG BaselineExposure", f"{inspection.baseline_exposure_ev:+.3f} EV" if inspection.baseline_exposure_ev is not None else "—")
+                    if st.button(f"Apply Experimental EV Suggestion ({exp_rec.recommended_ev:+.2f} EV)"):
+                        v2_recipe.exposure.ev = exp_rec.recommended_ev
+                        v2_recipe.exposure.provenance = f"experimental_global_ev ({exp_rec.recommended_ev:+.2f} EV)"
+                        st.rerun()
+
+                    st.markdown("**Separated Clipping & Exposure Distribution Diagnostics**")
                     st.json({
                         "sensor_domain_cfa_clipping_pct": decoded_v2.sensor_clipping_pct,
                         "decoder_rgb_rails_rec2020_pct": decoded_v2.decoder_rails.to_dict(),
-                        "orientation_applied_once": decoded_v2.exif_orientation,
+                        "linear_rec2020_exposure_stats": exp_rec.stats.to_dict(),
+                        "file_exif_orientation": decoded_v2.exif_orientation,
+                        "effective_orientation_applied": effective_orientation,
                     })
                 else:
                     leg_res = render_active_legacy(legacy_recipe)
@@ -419,6 +472,7 @@ def main() -> None:
                     "sha256": inspection.sha256,
                     "lens_model": inspection.lens_model,
                     "dng_version": inspection.dng_version,
+                    "baseline_exposure_ev": round(inspection.baseline_exposure_ev, 4) if inspection.baseline_exposure_ev is not None else None,
                     "orientation": inspection.orientation,
                     "black_levels_per_channel": inspection.black_levels_per_channel,
                     "white_level": inspection.white_level,
@@ -656,9 +710,18 @@ def main() -> None:
                 if st.session_state.blind_revealed:
                     st.info(f"A = **{actual_a}** · B = **{actual_b}**")
             else:
+                sync_crop = st.checkbox("Synchronized 100% crop inspection", value=False, key="cmp_sync_crop")
+                disp_left, disp_right = img_left, img_right
+                if sync_crop:
+                    sc1, sc2, sc3 = st.columns(3)
+                    scx = sc1.slider("Crop X", 0.0, 1.0, 0.5, 0.02, key="cmp_cx")
+                    scy = sc2.slider("Crop Y", 0.0, 1.0, 0.5, 0.02, key="cmp_cy")
+                    scsz = sc3.select_slider("Crop px", [256, 384, 512], value=384, key="cmp_csz")
+                    disp_left, _ = extract_100_percent_crop(img_left, scx, scy, crop_size=scsz)
+                    disp_right, _ = extract_100_percent_crop(img_right, scx, scy, crop_size=scsz)
                 ca, cb = st.columns(2)
-                ca.image(srgb_float_to_uint8(img_left), caption=lbl_left, width="stretch")
-                cb.image(srgb_float_to_uint8(img_right), caption=lbl_right, width="stretch")
+                ca.image(srgb_float_to_uint8(disp_left), caption=lbl_left, width="stretch")
+                cb.image(srgb_float_to_uint8(disp_right), caption=lbl_right, width="stretch")
                 align = compare_aligned_images(img_left, img_right)
                 if align.comparable:
                     st.caption(f"Aligned numeric difference — MAE: {align.mae} · RMSE: {align.rmse} · Max |Δ|: {align.max_abs_diff}")
@@ -667,6 +730,50 @@ def main() -> None:
                         st.warning(w)
         else:
             st.info("Upload a camera JPEG reference to compare against Engine 2.0 or Legacy V0.6.")
+
+        st.divider()
+        with st.expander("Exposure Bracket Comparison & Labelled Contact Sheets"):
+            br_profile = st.selectbox("Profile for exposure bracket", list(v2_profiles.keys()), index=0, key="br_prof")
+            ev_stops = [0.0, 0.457, 0.5, 1.0, 1.5, 2.0]
+            b_col1, b_col2 = st.columns(2)
+            if b_col1.button("Export Exposure Bracket Contact Sheet (0 to +2.0 EV)"):
+                OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+                ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                stem = active_dng.stem if active_dng else "synthetic_chart"
+                panels = []
+                for ev_val in ev_stops:
+                    r_tmp = copy.deepcopy(v2_profiles[br_profile])
+                    r_tmp.exposure.ev = ev_val
+                    out_tmp = render_active_v2(r_tmp, full_res=False)
+                    lbl = f"{br_profile} | {ev_val:+.3g} EV" + (" (BaselineExp)" if abs(ev_val - 0.457) < 0.01 else "")
+                    panels.append((out_tmp.srgb, lbl))
+                sheet = build_labelled_contact_sheet(
+                    panels, cols=3, tile_max_edge=800,
+                    title=f"PureRAW V2 Exposure Bracket - {stem} - Orient {effective_orientation}",
+                )
+                out_p = export_jpeg(sheet, OUTPUTS_DIR / f"{stem}-exposure-bracket-{ts}.jpg", quality=95, protected_source=active_dng)
+                st.image(srgb_float_to_uint8(sheet), caption=f"Saved {out_p.name}", width="stretch")
+                st.success(f"Exported contact sheet: `{out_p}`")
+            if b_col2.button("Export Profile Comparison Sheet (V2 Neutral / Signature / Mono / Legacy)"):
+                OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+                ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                stem = active_dng.stem if active_dng else "synthetic_chart"
+                ev_cur = float(v2_recipe.exposure.ev)
+                panels = []
+                for pname in ("PureRAW Neutral", "PureRAW Signature", "PureRAW Monochrome"):
+                    r_tmp = copy.deepcopy(v2_profiles[pname])
+                    r_tmp.exposure.ev = ev_cur
+                    panels.append((render_active_v2(r_tmp, full_res=False).srgb, f"V2 {pname} ({ev_cur:+.2f} EV)"))
+                leg_tmp = copy.deepcopy(legacy_recipe)
+                leg_tmp.exposure.exposure_ev = ev_cur
+                panels.append((render_active_legacy(leg_tmp, full_res=False).srgb, f"Legacy V0.6 ({ev_cur:+.2f} EV)"))
+                sheet = build_labelled_contact_sheet(
+                    panels, cols=2, tile_max_edge=900,
+                    title=f"PureRAW Profile Comparison - {stem} - {ev_cur:+.2f} EV",
+                )
+                out_p = export_jpeg(sheet, OUTPUTS_DIR / f"{stem}-profile-comparison-{ts}.jpg", quality=95, protected_source=active_dng)
+                st.image(srgb_float_to_uint8(sheet), caption=f"Saved {out_p.name}", width="stretch")
+                st.success(f"Exported profile comparison sheet: `{out_p}`")
 
     # =========================================================================
     # TAB 6: CALIBRATION & REFERENCE FITTING (ENGINE_SPEC §2 + REFERENCE_FITTING.md)
