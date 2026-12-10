@@ -288,4 +288,133 @@ final class CoreTests: XCTestCase {
             XCTAssertNotNil(imported.diagnostics)
         }
     }
+
+    func testCameraPreferencesPersistenceClampingAndLensRestoration() throws {
+        var prefs = CameraPreferences()
+        prefs.lastLensDeviceType = "AVCaptureDeviceTypeBuiltInTelephotoCamera"
+        prefs.mode = .manual
+        prefs.captureFormat = .rawAndJPEG
+        prefs.colorProfile = .authentic
+        prefs.storageDestination = .both
+        prefs.timer = .five
+        prefs.showGrid = true
+        prefs.showHistogram = true
+        prefs.hapticsEnabled = false
+        prefs.persistedManualISO = 99999
+        prefs.persistedManualSeconds = 0.00001
+        prefs.persistedManualKelvin = 1500
+
+        let encoded = try JSONEncoder().encode(prefs)
+        let decoded = try JSONDecoder().decode(CameraPreferences.self, from: encoded)
+        XCTAssertEqual(decoded, prefs)
+
+        let limits = LensControlLimits(
+            iso: AdjustmentRange(34, 3072),
+            seconds: AdjustmentRange(0.0001, 1.0),
+            autoExposure: true,
+            bias: AdjustmentRange(-8, 8),
+            manualFocus: false,
+            autoFocus: false,
+            tapFocus: false,
+            autoWB: true,
+            kelvin: AdjustmentRange(2200, 10000)
+        )
+        let fallback = CameraReadings(
+            iso: 100, seconds: 0.01, bias: 0, position: 0.5, kelvin: 5200,
+            aperture: 2.4, customExposure: false, automaticExposure: true,
+            lockedFocus: false, lockedWB: false
+        )
+        let clamped = decoded.clampedManualTargets(for: limits, fallback: fallback)
+        XCTAssertEqual(clamped.iso, 3072)
+        XCTAssertEqual(clamped.seconds, 0.0001)
+        XCTAssertNil(clamped.focus)
+        XCTAssertEqual(clamped.kelvin, 2200)
+
+        let lenses = [
+            Lens(id: "lens-1", name: "Ultra Wide", deviceType: "AVCaptureDeviceTypeBuiltInUltraWideCamera"),
+            Lens(id: "lens-2", name: "Wide", deviceType: "AVCaptureDeviceTypeBuiltInWideAngleCamera"),
+            Lens(id: "lens-3", name: "Telephoto", deviceType: "AVCaptureDeviceTypeBuiltInTelephotoCamera")
+        ]
+        XCTAssertEqual(lenses.map(\.focalLengthLabel), ["13mm", "26mm", "52mm"])
+        XCTAssertEqual(decoded.preferredLens(from: lenses, wideDeviceType: lenses[1].deviceType)?.id, "lens-3")
+        prefs.lastLensDeviceType = "NonExistentCamera"
+        XCTAssertEqual(prefs.preferredLens(from: lenses, wideDeviceType: lenses[1].deviceType)?.id, "lens-2")
+    }
+
+    func testSelfTimerStateTransitions() {
+        XCTAssertEqual(SelfTimerOption.off.next, .three)
+        XCTAssertEqual(SelfTimerOption.three.next, .five)
+        XCTAssertEqual(SelfTimerOption.five.next, .ten)
+        XCTAssertEqual(SelfTimerOption.ten.next, .off)
+
+        var state = TimerState.idle
+        XCTAssertFalse(state.start(.off))
+        XCTAssertFalse(state.isCounting)
+
+        XCTAssertTrue(state.start(.three))
+        XCTAssertEqual(state, .counting(remaining: 3))
+        XCTAssertFalse(state.tick())
+        XCTAssertEqual(state, .counting(remaining: 2))
+        XCTAssertFalse(state.tick())
+        XCTAssertEqual(state, .counting(remaining: 1))
+        XCTAssertTrue(state.tick())
+        XCTAssertEqual(state, .idle)
+
+        XCTAssertTrue(state.start(.five))
+        state.cancel()
+        XCTAssertEqual(state, .idle)
+        XCTAssertFalse(state.tick())
+    }
+
+    func testShutterSpeedScaleSnappingAndFormatting() throws {
+        let range = try XCTUnwrap(AdjustmentRange(1.0 / 8000, 1.0))
+        let near125 = ShutterSpeedScale.snapIfClose(1.0 / 127.0, in: range)
+        XCTAssertEqual(near125, 1.0 / 125.0, accuracy: 1e-9)
+        XCTAssertEqual(ShutterSpeedScale.format(1.0 / 125.0), "1/125")
+        XCTAssertEqual(ShutterSpeedScale.format(1.0), "1.0\"")
+        XCTAssertEqual(ShutterSpeedScale.format(0.5), "0.50\"")
+        XCTAssertEqual(ShutterSpeedScale.format(nil), "—")
+    }
+
+    func testAEAFCoalescingAndCaptureQueueGate() {
+        var batch = PendingAdjustments()
+        batch.merge(.lockAEAF(x: 0.4, y: 0.6))
+        XCTAssertEqual(batch.lockAEAFPoint?.x, 0.4)
+        XCTAssertFalse(batch.unlockAEAF)
+        batch.merge(.unlockAEAF)
+        XCTAssertNil(batch.lockAEAFPoint)
+        XCTAssertTrue(batch.unlockAEAF)
+
+        var gate = CaptureQueueGate()
+        XCTAssertTrue(gate.canAccept(thermalConstrained: false))
+        gate.begin()
+        XCTAssertTrue(gate.canAccept(thermalConstrained: false))
+        XCTAssertFalse(gate.canAccept(thermalConstrained: true))
+        gate.begin()
+        XCTAssertFalse(gate.canAccept(thermalConstrained: false))
+        gate.end()
+        XCTAssertTrue(gate.canAccept(thermalConstrained: false))
+        gate.end()
+        gate.end()
+        XCTAssertEqual(gate.inFlight, 0)
+    }
+
+    func testFrozenV03RecipeDefaultsPreserved() {
+        let auth = ProcessingRecipe.defaultRecipe(for: .authentic)
+        XCTAssertEqual(auth.contrast, 0.10, accuracy: 1e-9)
+        XCTAssertEqual(auth.saturation, -0.08, accuracy: 1e-9)
+        XCTAssertEqual(auth.shadows, -0.05, accuracy: 1e-9)
+        XCTAssertEqual(auth.highlights, 0.35, accuracy: 1e-9)
+        XCTAssertEqual(auth.warmth, 0.06, accuracy: 1e-9)
+
+        let neutral = ProcessingRecipe.defaultRecipe(for: .neutral)
+        XCTAssertEqual(neutral.contrast, 0.02, accuracy: 1e-9)
+        XCTAssertEqual(neutral.saturation, 0.0, accuracy: 1e-9)
+        XCTAssertEqual(neutral.grain, 0.0, accuracy: 1e-9)
+
+        let mono = ProcessingRecipe.defaultRecipe(for: .monochrome)
+        XCTAssertEqual(mono.saturation, -1.0, accuracy: 1e-9)
+        XCTAssertEqual(mono.contrast, 0.18, accuracy: 1e-9)
+        XCTAssertEqual(mono.grain, 0.18, accuracy: 1e-9)
+    }
 }

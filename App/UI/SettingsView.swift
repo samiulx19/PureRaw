@@ -2,15 +2,20 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-struct CameraDetails: View {
+struct SettingsView: View {
     @ObservedObject var camera: CameraController
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+
     @AppStorage("storageDestination") private var destination: StorageDestination = .files
     @AppStorage("captureFormat") private var captureFormat: CaptureFormat = .raw
     @AppStorage("colorProfile") private var colorProfile: ColorProfile = .authentic
     @AppStorage("customRecipeJSON") private var customRecipeJSON = ""
     @AppStorage("logCaptureJSON") private var logJSON = true
+    @AppStorage("viewfinderGrid") private var grid = false
+    @AppStorage("selfTimer") private var selfTimer: SelfTimerOption = .off
+    @AppStorage("hapticsEnabled") private var hapticsEnabled = true
+
     @State private var recipe: ProcessingRecipe = ProcessingRecipe.defaultRecipe(for: .authentic)
     @State private var showRecipeTuning = false
     @State private var showDNGImporter = false
@@ -22,15 +27,68 @@ struct CameraDetails: View {
         return types
     }
 
+    private var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.4.0"
+    }
+
+    private var buildNumber: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "4"
+    }
+
+    private var histogramBinding: Binding<Bool> {
+        Binding(
+            get: { camera.state.histogram != nil },
+            set: { enabled in
+                camera.setHistogramEnabled(enabled, lensID: camera.state.selected?.lens.id)
+            }
+        )
+    }
+
     var body: some View {
         NavigationStack {
             List {
+                // 1. CAPTURE
                 Section {
                     Picker("Capture format", selection: $captureFormat) {
                         ForEach(CaptureFormat.allCases) { fmt in Text(fmt.rawValue).tag(fmt) }
                     }
                     .pickerStyle(.segmented)
 
+                    Picker("Storage", selection: $destination) {
+                        ForEach(StorageDestination.allCases) { place in Text(place.rawValue).tag(place) }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: destination) { place in
+                        if place.includesPhotos { camera.requestPhotosAccess() }
+                    }
+
+                    Picker("Self-timer", selection: $selfTimer) {
+                        ForEach(SelfTimerOption.allCases) { opt in Text(opt.label).tag(opt) }
+                    }
+
+                    if destination.includesPhotos && !camera.state.photosAllowed {
+                        Text("Allow PureRAW to add photos in Settings, or select Files.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        Button("Open Settings") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                        }
+                    }
+                } header: {
+                    Text("Capture")
+                } footer: {
+                    Text("JPEG and RAW+JPEG always capture genuine Bayer DNG and render through PureRAW’s pipeline. Original DNGs are retained for recovery if JPEG rendering fails.")
+                }
+
+                // 2. DISPLAY
+                Section("Display") {
+                    Toggle("Composition grid (rule of thirds)", isOn: $grid)
+                    Toggle("Live luminance histogram", isOn: histogramBinding)
+                        .disabled(camera.state.phase != .running || !camera.state.canSelectLens)
+                    Toggle("Haptic feedback", isOn: $hapticsEnabled)
+                }
+
+                // 3. PROCESSING
+                Section {
                     Picker("Colour profile", selection: $colorProfile) {
                         ForEach(ColorProfile.allCases) { profile in Text(profile.rawValue).tag(profile) }
                     }
@@ -41,7 +99,7 @@ struct CameraDetails: View {
                         customRecipeJSON = RecipePersistence.encode(defaults)
                     }
 
-                    DisclosureGroup("Tune recipe parameters", isExpanded: $showRecipeTuning) {
+                    DisclosureGroup("Recipe customization", isExpanded: $showRecipeTuning) {
                         recipeSlider("Exposure", value: $recipe.exposure, range: -2.0...2.0, format: "%+.2f EV")
                         recipeSlider("Contrast", value: $recipe.contrast, range: -0.5...0.5, format: "%+.2f")
                         if !recipe.profile.isMonochrome {
@@ -58,13 +116,7 @@ struct CameraDetails: View {
                             customRecipeJSON = RecipePersistence.encode(recipe)
                         }
                     }
-                } header: {
-                    Text("Capture format & Imaging Engine")
-                } footer: {
-                    Text("JPEG and RAW+JPEG always capture Bayer DNG and develop it through PureRAW’s Core Image pipeline using an explicit pre-RAW-9 decoder. Profiles are experimental and uncalibrated.")
-                }
 
-                Section {
                     Button {
                         showDNGImporter = true
                     } label: {
@@ -92,92 +144,70 @@ struct CameraDetails: View {
                         }
                     }
                 } header: {
-                    Text("DNG import & test render")
+                    Text("Processing")
                 } footer: {
-                    Text("Develops an existing DNG using the currently selected profile and recipe without taking a new photo. Output is saved under Files → PureRAW → Rendered.")
+                    Text("The viewfinder shows a standard camera preview. Colour profiles apply to rendered JPEG output only and are experimental, uncalibrated starting points.")
                 }
 
-                Section("Storage") {
-                    Picker("Save to", selection: $destination) {
-                        ForEach(StorageDestination.allCases) { place in Text(place.rawValue).tag(place) }
-                    }
-                    .pickerStyle(.segmented)
-                    .onChange(of: destination) { place in
-                        if place.includesPhotos { camera.requestPhotosAccess() }
-                    }
-                    Toggle("Log capture JSON", isOn: $logJSON)
-                    if destination.includesPhotos && !camera.state.photosAllowed {
-                        Text("Allow PureRAW to add photos, or select Files.")
-                        Button("Open Settings") {
-                            if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
-                        }
-                    }
-                }
+                // 4. DIAGNOSTICS
+                Section {
+                    Toggle("Log capture JSON diagnostics", isOn: $logJSON)
+                    LabeledContent("RAW decoder policy", value: "CIRAWFilter (pre-RAW-9)")
+                    LabeledContent("Working space", value: "Extended Linear sRGB")
 
-                if let capture = camera.state.lastCapture {
-                    Section("Latest capture") {
-                        if let image = camera.state.thumbnail {
-                            Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 130)
-                        }
-                        Text(capture.message)
+                    if let capture = camera.state.lastCapture {
                         if let diag = capture.record.renderDiagnostics {
-                            LabeledContent("Decoder", value: diag.decoderVersion)
-                            LabeledContent("Render time", value: "\(Int((diag.renderDurationSeconds * 1000).rounded())) ms")
-                            LabeledContent("JPEG size", value: "\(diag.outputWidth) × \(diag.outputHeight)")
-                        }
-                        if let dng = capture.shareableDNG {
-                            ShareLink(item: dng) { Label("Export original DNG", systemImage: "square.and.arrow.up") }
-                        }
-                        if let jpg = capture.shareableJPEG {
-                            ShareLink(item: jpg) { Label("Export rendered JPEG", systemImage: "square.and.arrow.up") }
-                        }
-                        if let url = capture.sidecar {
-                            ShareLink(item: url) { Label("Share capture JSON", systemImage: "square.and.arrow.up") }
+                            LabeledContent("Last decoder", value: "RAW \(diag.decoderVersion)")
+                            LabeledContent("Last render time", value: "\(Int((diag.renderDurationSeconds * 1000).rounded())) ms")
+                            LabeledContent("Last JPEG size", value: "\(diag.outputWidth) × \(diag.outputHeight)")
                         } else {
-                            Button("Export capture JSON to Files") { camera.exportLastMetadata() }
+                            LabeledContent("Last capture", value: "\(capture.record.rawWidth) × \(capture.record.rawHeight) DNG")
                         }
                     }
-                }
 
-                if let caps = camera.state.selected {
-                    Section("Still photo · \(caps.lens.name)") {
-                        LabeledContent("Active format", value: "\(caps.activeFormat.width) × \(caps.activeFormat.height)")
-                        LabeledContent("ISO range", value: "\(CameraStyle.iso(caps.minISO)) – \(CameraStyle.iso(caps.maxISO))")
-                        LabeledContent("Exposure range", value: "\(CameraStyle.exposure(caps.minExposureSeconds)) – \(CameraStyle.exposure(caps.maxExposureSeconds)) s")
-                        if caps.bayerDNGFormats.isEmpty {
-                            Text("This configuration advertises no Bayer DNG format.")
-                        } else {
-                            ForEach(caps.bayerDNGFormats, id: \.code) { type in
-                                LabeledContent("Bayer DNG", value: type.displayName)
+                    if let caps = camera.state.selected {
+                        DisclosureGroup("Lens capabilities · \(caps.lens.name)") {
+                            LabeledContent("Active format", value: "\(caps.activeFormat.width) × \(caps.activeFormat.height)")
+                            LabeledContent("ISO range", value: "\(CameraStyle.iso(caps.minISO)) – \(CameraStyle.iso(caps.maxISO))")
+                            LabeledContent("Exposure range", value: "\(CameraStyle.exposure(caps.minExposureSeconds)) – \(CameraStyle.exposure(caps.maxExposureSeconds))")
+                            if caps.bayerDNGFormats.isEmpty {
+                                Text("No Bayer DNG format advertised.")
+                            } else {
+                                ForEach(caps.bayerDNGFormats, id: \.code) { type in
+                                    LabeledContent("Bayer DNG", value: type.displayName)
+                                }
+                            }
+                            if let reason = caps.videoProbe.unavailableReason {
+                                Text(reason).font(.footnote).foregroundStyle(.secondary)
                             }
                         }
                     }
-                    Section {
-                        if let reason = caps.videoProbe.unavailableReason { Text(reason) }
-                        ForEach(caps.videoProbe.pixelFormats, id: \.code) { type in
-                            Text(type.displayName).font(.system(.body, design: .monospaced))
-                        }
-                    } header: {
-                        Text("Video output pixel formats")
-                    } footer: {
-                        Text("AVFoundation advertises these formats for the probed configuration. Continuous RAW recording requires separate device tests.")
-                    }
-                }
 
-                Section {
-                    Button("Save capabilities JSON") { camera.exportCapabilities() }
+                    Button("Export capabilities report") { camera.exportCapabilities() }
                         .disabled(!camera.state.completedDiscovery || camera.state.exporting)
                     if let url = camera.state.lastReport {
                         ShareLink(item: url) { Label("Share capabilities JSON", systemImage: "square.and.arrow.up") }
                     }
                 } header: {
-                    Text("Capabilities")
+                    Text("Diagnostics")
                 } footer: {
-                    Text("Select each lens to include its measurements. Reports are saved in Files → On My iPhone → PureRAW → Reports.")
+                    Text("Visit each physical lens to record its measurements before exporting. Reports are saved under Files → PureRAW → Reports.")
                 }
-                if let message = camera.state.message { Text(message).font(.footnote) }
+
+                // 5. ABOUT
+                Section("About") {
+                    LabeledContent("PureRAW", value: "v\(appVersion) (\(buildNumber))")
+                    LabeledContent("Imaging Engine", value: "1.0 (CIRAWFilter)")
+                    LabeledContent("Physical rear lenses", value: "\(camera.state.lenses.count)")
+                    if let repoURL = URL(string: "https://github.com/samiulx19/PureRaw") {
+                        Link(destination: repoURL) {
+                            Label("Project repository", systemImage: "arrow.up.right.square")
+                        }
+                    }
+                }
             }
-            .navigationTitle("Camera details")
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }

@@ -143,7 +143,12 @@ struct CameraView: View {
         .onAppear { camera.setActive(scenePhase == .active) }
         .onChange(of: scenePhase) { camera.setActive($0 == .active) }
         .onChange(of: state.shutterFlashID) { _ in triggerShutterBlink() }
-        .sheet(isPresented: $showSettings) { CameraDetails(camera: camera) }
+        .sheet(isPresented: $showSettings) { SettingsView(camera: camera) }
+        .fullScreenCover(isPresented: $showReview) {
+            if let shot = state.lastCapture {
+                CaptureReviewView(camera: camera, shot: shot)
+            }
+        }
     }
 
     private var topToolbar: some View {
