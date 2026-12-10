@@ -1,0 +1,47 @@
+name: PureRAW Lab Python tests
+
+on:
+  push:
+    branches: [main, milestone/v0.6]
+    paths:
+      - 'lab/**'
+      - '.github/workflows/lab-python.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'lab/**'
+      - '.github/workflows/lab-python.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-lab:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned PureRAW Lab dependencies
+        working-directory: lab
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run deterministic synthetic tests
+        working-directory: lab
+        run: |
+          pytest -v tests/
+
+      - name: Verify portable test vector generation
+        working-directory: lab
+        run: |
+          python -c "from pureraw_lab.export import generate_portable_test_vectors; v = generate_portable_test_vectors(); assert v['schema_version'] == 1; print('Portable test vectors OK:', list(v['preset_outputs_before_detail'].keys()))"

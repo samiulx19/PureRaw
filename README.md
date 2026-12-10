@@ -26,13 +26,24 @@ PureRAW is a local Bayer RAW still camera, professional viewfinder instrument, b
   - `CIRAWFilter` with explicit pre-RAW-9 decoder policy, `kCGColorSpaceExtendedLinearSRGB` (`RGBAh`), experimental uncalibrated profiles (`Authentic`, `Neutral`, `Monochrome`), tunable versioned recipes, DNG import & render, and recovery DNG preservation on render failure.
 - **Performance Diagnostics:** Measured preview FPS, overlay analysis time, capture latency, last JPEG render time, queue depth, dropped analysis frames, thermal state, available storage, and failure count under **Settings → Diagnostics**.
 
+## Desktop Imaging Laboratory (PureRAW Lab V0.6)
+
+The `lab/` directory contains a local, offline Python 3.12 desktop RAW research laboratory and portable imaging architecture for inspecting Bayer DNGs from PureRAW iOS and Android Open Camera, designing tone curves and colour recipes, comparing demosaicing/texture at 100%, running randomized blind A/B evaluations, and preparing CIE Lab / CIEDE2000 scientific calibration.
+
+- **One-click Windows launcher:** Double-click `Launch-PureRAW-Lab.bat` in the repository root (binds to `127.0.0.1:8501` only, telemetry disabled).
+- **Beginner guide:** [lab/LAB_GUIDE.md](lab/LAB_GUIDE.md)
+- **Architecture & contracts:** [lab/docs/ARCHITECTURE.md](lab/docs/ARCHITECTURE.md) · [lab/docs/PIPELINE.md](lab/docs/PIPELINE.md) · [lab/docs/DATASET_GUIDE.md](lab/docs/DATASET_GUIDE.md)
+- **Privacy:** Private RAW photographs, reference JPEGs, experimental outputs, calibration files, and `.venv` are excluded from Git via `.gitignore`.
+
 ## Roadmap
 
 - **V0.1 – V0.2:** Genuine physical-lens Bayer DNG capture, capability reporting, PhotoKit integration, manual exposure/focus/WB, basic histogram & grid. *(Completed)*
 - **V0.3:** Auto/Manual camera modes, RAW / JPEG / RAW+JPEG formats, PureRAW Imaging Engine 1.0 (pre-RAW-9 decoder policy), experimental Authentic / Neutral / Monochrome profiles, DNG import & render. *(Completed)*
 - **V0.4:** Minimalist camera UX, tactile horizontal adjustment wheels, self-timer, AE/AF lock, persistent settings, last-capture review, 5-section Settings. *(Completed)*
-- **V0.5:** Shared preview-analysis engine (focus peaking, zebras, Luma/RGB histograms), electronic level, composition guides, Highlight Priority auto exposure, landscape layout, public hardware shutter, intervalometer, persistent gallery & capture index, performance diagnostics. *(Current milestone)*
-- **Future milestones:** Controlled photographic colour calibration, independent RAW demosaicing/engine 2.0, RAW video research.
+- **V0.5:** Shared preview-analysis engine (focus peaking, zebras, Luma/RGB histograms), electronic level, composition guides, Highlight Priority auto exposure, landscape layout, public hardware shutter, intervalometer, persistent gallery & capture index, performance diagnostics. *(Completed)*
+- **V0.6:** Desktop Imaging Laboratory (`lab/`) with rawpy/LibRaw reference pipeline, modular portable stage contracts, interactive Colour/Tone/Texture/Comparison/Calibration/Export workspace, versioned JSON recipes & portable test vectors, one-click Windows launcher, and independent Python CI. *(Current milestone)*
+- **V0.7 (Next):** Dual-illuminant scientific colour calibration with physical colour-chart captures (iPhone 12 Pro & OPPO Find X8 Pro) and validated sensor profiles.
+- **Future milestones:** Portable C++ / Metal / Vulkan imaging engine 2.0, RAW video research.
 
 ## Build & Sideload from Windows
 

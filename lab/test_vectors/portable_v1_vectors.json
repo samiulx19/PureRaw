@@ -1,0 +1,598 @@
+{
+  "deterministic_grain_4x4_seed1337_amt020": [
+    [
+      0.00024500000290572643,
+      0.0030330000445246696,
+      -0.0008820000221021473,
+      -0.0088919997215271
+    ],
+    [
+      0.01612900011241436,
+      -0.0064409999176859856,
+      0.011884000152349472,
+      -0.016015000641345978
+    ],
+    [
+      0.0009490000084042549,
+      -0.0005510000046342611,
+      0.013577999547123909,
+      0.003295999951660633
+    ],
+    [
+      -0.0034099998883903027,
+      0.007922000251710415,
+      0.0013139999937266111,
+      0.01160299964249134
+    ]
+  ],
+  "engine_version": "lab-1.0",
+  "input_linear_rgb_2x4": [
+    [
+      [
+        0.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.009999999776482582,
+        0.019999999552965164,
+        0.029999999329447746
+      ],
+      [
+        0.18000000715255737,
+        0.18000000715255737,
+        0.18000000715255737
+      ],
+      [
+        0.5,
+        0.25,
+        0.10000000149011612
+      ]
+    ],
+    [
+      [
+        0.10000000149011612,
+        0.44999998807907104,
+        0.20000000298023224
+      ],
+      [
+        0.15000000596046448,
+        0.25,
+        0.6499999761581421
+      ],
+      [
+        0.8500000238418579,
+        0.8500000238418579,
+        0.8500000238418579
+      ],
+      [
+        1.399999976158142,
+        1.100000023841858,
+        0.8999999761581421
+      ]
+    ]
+  ],
+  "matrix_convention": "row_major_right_multiply_transpose (RGB_out = RGB_in @ M.T)",
+  "preset_outputs_before_detail": {
+    "authentic_inspired": {
+      "output_srgb_2x4": [
+        [
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.09224700182676315,
+            0.13221800327301025,
+            0.16256000101566315
+          ],
+          [
+            0.45962899923324585,
+            0.45687800645828247,
+            0.4539250135421753
+          ],
+          [
+            0.712647020816803,
+            0.5398589968681335,
+            0.37152099609375
+          ]
+        ],
+        [
+          [
+            0.38398098945617676,
+            0.680296003818512,
+            0.5004259943962097
+          ],
+          [
+            0.4398840069770813,
+            0.5409820079803467,
+            0.770721971988678
+          ],
+          [
+            0.8430169820785522,
+            0.8411629796028137,
+            0.8391410112380981
+          ],
+          [
+            0.9019619822502136,
+            0.8778219819068909,
+            0.8533260226249695
+          ]
+        ]
+      ],
+      "recipe": {
+        "calibration_ref": {
+          "calibration_id": null,
+          "camera_model": null,
+          "illuminant": "D65",
+          "notes": "Uncalibrated laboratory starting point"
+        },
+        "color": {
+          "creative_matrix": [
+            [
+              0.96,
+              0.03,
+              0.01
+            ],
+            [
+              0.02,
+              0.96,
+              0.02
+            ],
+            [
+              0.01,
+              0.04,
+              0.95
+            ]
+          ],
+          "monochrome": false,
+          "monochrome_weights": [
+            0.3,
+            0.59,
+            0.11
+          ],
+          "rgb_gains": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "saturation": -0.08,
+          "selective_hsl": {
+            "blue": {
+              "hue_shift_deg": 0.0,
+              "luminance": 0.0,
+              "saturation": 0.0
+            },
+            "green": {
+              "hue_shift_deg": 0.0,
+              "luminance": 0.0,
+              "saturation": 0.0
+            },
+            "orange": {
+              "hue_shift_deg": 0.0,
+              "luminance": 0.0,
+              "saturation": 0.0
+            },
+            "purple": {
+              "hue_shift_deg": 0.0,
+              "luminance": 0.0,
+              "saturation": 0.0
+            },
+            "red": {
+              "hue_shift_deg": 0.0,
+              "luminance": 0.0,
+              "saturation": 0.0
+            },
+            "yellow": {
+              "hue_shift_deg": 0.0,
+              "luminance": 0.0,
+              "saturation": 0.0
+            }
+          },
+          "temperature_shift": 0.06,
+          "tint_shift": 0.0,
+          "vibrance": 0.05
+        },
+        "decoder": {
+          "backend": "rawpy/LibRaw",
+          "demosaic_algorithm": "AHD",
+          "disable_libraw_nr": true,
+          "highlight_mode": 0,
+          "no_auto_bright": true,
+          "output_bps": 16,
+          "output_color_space": "linear_srgb",
+          "white_balance_mode": "camera"
+        },
+        "description": "Experimental laboratory starting point inspired by traditional photographic rendering (not calibrated; not a reproduction of proprietary Leica profiles).",
+        "detail": {
+          "chroma_nr": 0.08,
+          "grain_amount": 0.1,
+          "grain_seed": 1337,
+          "luminance_nr": 0.0,
+          "sharpening_amount": 0.1,
+          "sharpening_radius": 1.0
+        },
+        "engine_version": "lab-1.0",
+        "exposure": {
+          "exposure_ev": 0.0
+        },
+        "profile_name": "Authentic-Inspired (Lab)",
+        "schema_version": 1,
+        "tone": {
+          "black_point": 0.0,
+          "highlight_compression": 0.35,
+          "highlight_shoulder": 0.76,
+          "midtone_contrast": 0.1,
+          "s_curve_strength": 0.08,
+          "shadows": -0.05,
+          "white_point": 1.0
+        },
+        "working_color_space": "linear_srgb_float32"
+      }
+    },
+    "monochrome": {
+      "output_srgb_2x4": [
+        [
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.11210499703884125,
+            0.11210499703884125,
+            0.11210499703884125
+          ],
+          [
+            0.45322200655937195,
+            0.45322200655937195,
+            0.45322200655937195
+          ],
+          [
+            0.5942000150680542,
+            0.5942000150680542,
+            0.5942000150680542
+          ]
+        ],
+        [
+          [
+            0.6023409962654114,
+            0.6023409962654114,
+            0.6023409962654114
+          ],
+          [
+            0.5513460040092468,
+            0.5513460040092468,
+            0.5513460040092468
+          ],
+          [
+            0.8642699718475342,
+            0.8642699718475342,
+            0.8642699718475342
+          ],
+          [
+            0.9042559862136841,
+            0.9042559862136841,
+            0.9042559862136841
+          ]
+        ]
+      ],
+      "recipe": {
+        "calibration_ref": {
+          "calibration_id": null,
+          "camera_model": null,
+          "illuminant": "D65",
+          "notes": "Uncalibrated laboratory starting point"
+        },
+        "color": {
+          "creative_matrix": [
+            [
+              1.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              1.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              1.0
+            ]
+          ],
+          "monochrome": true,
+          "monochrome_weights": [
+            0.3,
+            0.59,
+            0.11
+          ],
+          "rgb_gains": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "saturation": -1.0,
+          "selective_hsl": {
+            "blue": {
+              "hue_shift_deg": 0.0,
+              "luminance": 0.0,
+              "saturation": 0.0
+            },
+            "green": {
+              "hue_shift_deg": 0.0,
+              "luminance": 0.0,
+              "saturation": 0.0
+            },
+            "orange": {
+              "hue_shift_deg": 0.0,
+              "luminance": 0.0,
+              "saturation": 0.0
+            },
+            "purple": {
+              "hue_shift_deg": 0.0,
+              "luminance": 0.0,
+              "saturation": 0.0
+            },
+            "red": {
+              "hue_shift_deg": 0.0,
+              "luminance": 0.0,
+              "saturation": 0.0
+            },
+            "yellow": {
+              "hue_shift_deg": 0.0,
+              "luminance": 0.0,
+              "saturation": 0.0
+            }
+          },
+          "temperature_shift": 0.0,
+          "tint_shift": 0.0,
+          "vibrance": 0.0
+        },
+        "decoder": {
+          "backend": "rawpy/LibRaw",
+          "demosaic_algorithm": "AHD",
+          "disable_libraw_nr": true,
+          "highlight_mode": 0,
+          "no_auto_bright": true,
+          "output_bps": 16,
+          "output_color_space": "linear_srgb",
+          "white_balance_mode": "camera"
+        },
+        "description": "Experimental laboratory panchromatic black-and-white starting point with photographic contrast and subtle deterministic grain.",
+        "detail": {
+          "chroma_nr": 0.0,
+          "grain_amount": 0.16,
+          "grain_seed": 1337,
+          "luminance_nr": 0.0,
+          "sharpening_amount": 0.12,
+          "sharpening_radius": 1.0
+        },
+        "engine_version": "lab-1.0",
+        "exposure": {
+          "exposure_ev": 0.0
+        },
+        "profile_name": "Monochrome (Lab)",
+        "schema_version": 1,
+        "tone": {
+          "black_point": 0.0,
+          "highlight_compression": 0.3,
+          "highlight_shoulder": 0.78,
+          "midtone_contrast": 0.18,
+          "s_curve_strength": 0.14,
+          "shadows": -0.08,
+          "white_point": 1.0
+        },
+        "working_color_space": "linear_srgb_float32"
+      }
+    },
+    "neutral": {
+      "output_srgb_2x4": [
+        [
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.09985300153493881,
+            0.15170399844646454,
+            0.18974800407886505
+          ],
+          [
+            0.4619489908218384,
+            0.4619489908218384,
+            0.4619489908218384
+          ],
+          [
+            0.725009024143219,
+            0.5359200239181519,
+            0.3496989905834198
+          ]
+        ],
+        [
+          [
+            0.3496989905834198,
+            0.6919429898262024,
+            0.48482099175453186
+          ],
+          [
+            0.42437300086021423,
+            0.5359200239181519,
+            0.8140479922294617
+          ],
+          [
+            0.8757240176200867,
+            0.8757240176200867,
+            0.8757240176200867
+          ],
+          [
+            0.9342880249023438,
+            0.9117590188980103,
+            0.8851590156555176
+          ]
+        ]
+      ],
+      "recipe": {
+        "calibration_ref": {
+          "calibration_id": null,
+          "camera_model": null,
+          "illuminant": "D65",
+          "notes": "Uncalibrated laboratory starting point"
+        },
+        "color": {
+          "creative_matrix": [
+            [
+              1.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              1.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              1.0
+            ]
+          ],
+          "monochrome": false,
+          "monochrome_weights": [
+            0.3,
+            0.59,
+            0.11
+          ],
+          "rgb_gains": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "saturation": 0.0,
+          "selective_hsl": {
+            "blue": {
+              "hue_shift_deg": 0.0,
+              "luminance": 0.0,
+              "saturation": 0.0
+            },
+            "green": {
+              "hue_shift_deg": 0.0,
+              "luminance": 0.0,
+              "saturation": 0.0
+            },
+            "orange": {
+              "hue_shift_deg": 0.0,
+              "luminance": 0.0,
+              "saturation": 0.0
+            },
+            "purple": {
+              "hue_shift_deg": 0.0,
+              "luminance": 0.0,
+              "saturation": 0.0
+            },
+            "red": {
+              "hue_shift_deg": 0.0,
+              "luminance": 0.0,
+              "saturation": 0.0
+            },
+            "yellow": {
+              "hue_shift_deg": 0.0,
+              "luminance": 0.0,
+              "saturation": 0.0
+            }
+          },
+          "temperature_shift": 0.0,
+          "tint_shift": 0.0,
+          "vibrance": 0.0
+        },
+        "decoder": {
+          "backend": "rawpy/LibRaw",
+          "demosaic_algorithm": "AHD",
+          "disable_libraw_nr": true,
+          "highlight_mode": 0,
+          "no_auto_bright": true,
+          "output_bps": 16,
+          "output_color_space": "linear_srgb",
+          "white_balance_mode": "camera"
+        },
+        "description": "Experimental laboratory neutral starting point \u2014 identity matrix, gentle highlight roll-off, no sharpening or grain.",
+        "detail": {
+          "chroma_nr": 0.0,
+          "grain_amount": 0.0,
+          "grain_seed": 1337,
+          "luminance_nr": 0.0,
+          "sharpening_amount": 0.0,
+          "sharpening_radius": 1.0
+        },
+        "engine_version": "lab-1.0",
+        "exposure": {
+          "exposure_ev": 0.0
+        },
+        "profile_name": "Neutral (Lab)",
+        "schema_version": 1,
+        "tone": {
+          "black_point": 0.0,
+          "highlight_compression": 0.15,
+          "highlight_shoulder": 0.82,
+          "midtone_contrast": 0.0,
+          "s_curve_strength": 0.0,
+          "shadows": 0.0,
+          "white_point": 1.0
+        },
+        "working_color_space": "linear_srgb_float32"
+      }
+    }
+  },
+  "schema_version": 1,
+  "srgb_oetf_reference": [
+    [
+      [
+        0.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.09985300153493881,
+        0.15170399844646454,
+        0.18974800407886505
+      ],
+      [
+        0.4613560140132904,
+        0.4613560140132904,
+        0.4613560140132904
+      ],
+      [
+        0.7353569865226746,
+        0.5370990037918091,
+        0.34918999671936035
+      ]
+    ],
+    [
+      [
+        0.34918999671936035,
+        0.7014110088348389,
+        0.4845289885997772
+      ],
+      [
+        0.4235830008983612,
+        0.5370990037918091,
+        0.8266569972038269
+      ],
+      [
+        0.9309250116348267,
+        0.9309250116348267,
+        0.9309250116348267
+      ],
+      [
+        1.0,
+        1.0,
+        0.9546869993209839
+      ]
+    ]
+  ],
+  "srgb_roundtrip_error_max": 1.7881393432617188e-07,
+  "working_color_space": "linear_srgb_float32"
+}

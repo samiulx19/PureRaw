@@ -4,3 +4,26 @@ build/
 DerivedData/
 .DS_Store
 *.ipa
+
+# PureRAW Lab Python environment, caches, and private photo datasets
+lab/.venv/
+lab/**/__pycache__/
+lab/.pytest_cache/
+lab/.mypy_cache/
+lab/*.egg-info/
+lab/workspace/originals/*
+!lab/workspace/originals/.gitkeep
+lab/workspace/reference_jpegs/*
+!lab/workspace/reference_jpegs/.gitkeep
+lab/workspace/outputs/*
+!lab/workspace/outputs/.gitkeep
+lab/workspace/calibration/*
+!lab/workspace/calibration/.gitkeep
+lab/workspace/recipes/*
+!lab/workspace/recipes/.gitkeep
+lab/workspace/notes/*
+!lab/workspace/notes/.gitkeep
+*.dng
+*.DNG
+*.heic
+*.HEIC

@@ -1,27 +1,33 @@
-# PureRAW V0.5 Handoff
+# PureRAW V0.6 Handoff
 
 ## Current Status
-- **Branch:** `milestone/v0.5` (not merged to `main`; V0.4 tagged `v0.4` at `8e4de05`)
-- **Final V0.5 CI Verified Commit:** `8a451d6` (GitHub Actions run `48616347834` → `completed / success`)
-- **Stage:** V0.5 implementation, 23 macOS unit tests, unsigned iOS Release `arm64` build, and local IPA download complete. Ready for physical-device acceptance testing on iPhone 12 Pro (iOS 27.0.1).
+- **Branch:** `milestone/v0.6` (branched from `milestone/v0.5` at `31499ce`; V0.5 tagged `v0.5` at `8a451d6`)
+- **Stage:** PureRAW Lab V0.6 implemented, locally tested (16 deterministic pytest tests + Streamlit AppTest across all 7 tabs + live `127.0.0.1:8501` HTTP health verification), and pushing to `milestone/v0.6` to verify independent Python CI workflow.
+- **iOS Preservation:** The iOS application (`App/`, `Core/`, `Tests/`, `project.yml`, `Config/Info.plist`, `.github/workflows/ios.yml`) and Imaging Engine 1.0 were NOT modified.
 
 ## Completed Work
-1. **Version management:** Tagged `v0.4` (`8e4de05`), branched `milestone/v0.5`, bumped `project.yml` to `0.5.0` (build `5`, unchanged bundle ID `org.pureraw.camera`), enabled Landscape Left/Right in `Config/Info.plist`, and configured `.github/workflows/ios.yml` for `PureRAW-V0.5-unsigned.ipa`.
-2. **Shared Preview Analysis & Pro Viewfinder Overlays:** Replaced `HistogramFeed` with single shared `App/Camera/PreviewAnalyzer.swift` (`160×120` reused RGBA overlay buffer, thermal-adaptive cadence, dropped-frame tracking) driving Focus Peaking (Off/Red/Yellow/White + sensitivity + low-light noise floor), Exposure Zebras (Off/70/90/95/100% + Shadow Warning), Luma & RGB Histograms (full & video range), and Highlight Priority preview metering. Added Core Motion `App/Camera/LevelMonitor.swift` and Composition Guides (`Rule of Thirds`, `Crosshair`, `Golden Ratio`).
-3. **Advanced Exposure & Manual Controls:** Added `Standard Auto` and experimental preview-guided `Highlight Priority` (`HighlightPriorityController` with specular rejection, hysteresis, smoothing, and user EV preservation), vertical viewfinder EV pan gesture in Auto mode, extended `ShutterSpeedScale` up to 30s filtered by active hardware bounds, and vertical fine-adjustment damping on `AdjustmentWheel`.
-4. **Landscape Operation, Physical Shutter & Intervalometer:** Adaptive portrait/landscape `CameraView` layouts, `videoRotationAngle` (iOS 17+) / `videoOrientation` fallback for preview/photo/analysis connections, public `AVCaptureEventInteraction` (`App/Camera/HardwareShutter.swift`, iOS 17.2+), optional hidden status bar, and non-overlapping Intervalometer with effective-interval tracking, safety stops (thermal critical, `< 200 MB` storage, backgrounding, interruption), session JSON export, and astrophotography guidance.
-5. **Persistent Built-In Gallery & Advanced Review:** Versioned `Captures/index.json` (`Core/CaptureIndex.swift` + `Core/CaptureStore.swift`) with legacy folder discovery/migration, `RAW+JPEG` grouping, bounded `GalleryThumbnailCache`, `App/UI/GalleryView.swift` (grid, badges, multi-select export & local delete), and upgraded `App/UI/CaptureReviewView.swift` (RAW/JPEG variant toggle, embedded RAW preview label, JSON viewer, metadata, unmodified export).
-6. **Quick Tools, Performance Diagnostics & Tests:** Added `App/UI/QuickToolsPanel.swift`, measured Performance Diagnostics in `SettingsView.swift`, 23 passing deterministic unit tests in `Tests/CoreTests.swift`, and updated `README.md`.
-7. **Imaging Engine Preservation:** `Core/Imaging.swift` and `App/Imaging/RawEngine.swift` remained completely frozen and untouched.
-
-## Build Status
-- **GitHub Actions Run (Final V0.5):** https://github.com/samiulx19/PureRaw/actions/runs/48616347834 (`completed / success`)
-- **Artifact:** `PureRAW-V0.5-unsigned-arm64` (ID `16438897367`)
-- **Local IPA:** `C:\Users\Samiul\Documents\Codex\2026-12-10\act-as-a-senior-ios-camera-2\outputs\PureRAW\build\PureRAW-V0.5-unsigned.ipa`
-- **IPA Size:** `761,482` bytes
-- **IPA SHA-256:** `664E16204DD50F90506F448E88E1FF5BDEB709CDA2EC126F5D7D0BA0C601A7ED`
+1. **Version management & privacy:** Tagged `v0.5` (`8a451d6`), branched `milestone/v0.6`, updated `.gitignore` to exclude `lab/.venv/`, caches, and all private datasets in `lab/workspace/`.
+2. **Python 3.12 reproducible environment:** Installed Python 3.12.10 via Python Install Manager, created `lab/.venv`, installed verified Windows cp312 wheels, and pinned versions in `lab/requirements.txt` (`rawpy==0.28.0`, `numpy==2.5.5`, `scipy==1.18.1`, `colour-science==0.4.7`, `opencv-python-headless==5.1.0.95`, `Pillow==13.0.0`, `tifffile==2026.11.26`, `pillow-heif==1.9.0`, `streamlit==1.68.0`, `matplotlib==3.11.2`, `pytest==9.2.0`).
+3. **Modular portable imaging engine (`lab/pureraw_lab/`):**
+   - `contracts.py`: Explicit 7-stage processing contracts (colour space, transfer function, numeric range, precision, matrix convention, clipping behavior) ready for future C++ / Metal / Vulkan porting.
+   - `ingestion.py`: Read-only DNG/EXIF/TIFF/CFA inspection, SHA-256, container bit-depth vs sensor precision note, untouched Bayer mosaic clipping per channel, companion JSON & optional JPEG/HEIC reference loading.
+   - `decoder.py`: Explicit repeatable `rawpy`/LibRaw reference decoder (`AHD`/`DCB`/`DHT`/`PPG`/`VNG`/`LINEAR`, `gamma=(1,1)`, `output_bps=16`, `no_auto_bright=True`, LibRaw NR disabled, decoder clipping measured).
+   - `color.py`: Exact IEC 61966-2-1 linear↔sRGB transfer functions, luminance-preserving linear WB shift & RGB gains, row-major 3×3 creative matrix, monochrome panchromatic conversion, saturation, luminance-aware vibrance, and smooth 6-band selective HSL.
+   - `tone.py`: Linear EV exposure, `C¹` analytical highlight shoulder, monotonic PCHIP spline tone curve, clipping statistics & clipping overlay visualization.
+   - `detail.py`: YCbCr-separated chroma NR, bilateral luminance NR, minimal halo-limited luminance sharpening, and deterministic seeded photographic grain.
+   - `pipeline.py`: Bounded LRU decode cache (`max_entries=3`), downsampled interactive previews, full-resolution export path, per-stage millisecond timing diagnostics.
+   - `comparison.py`: Aligned MAE/RMSE/max-diff (guarded against mismatched resolutions/exposures), RGB & luma histograms, 100% native crop, pixel sampler, ROI mean/std, randomized blind A/B & preference notes.
+   - `calibration.py`: D65 CIE Lab & CIEDE2000 evaluation (`colour-science`), known reference chart JSON import, grid patch sampling, neutral WB evaluation, neutral-preserving least-squares 3×3 CCM fitting, and calibration report export.
+   - `recipes.py` & `export.py`: Versioned portable JSON recipe schema (`v1`) with Neutral, Authentic-Inspired, and Monochrome lab starting points, advisory Swift `ProcessingRecipe` correspondence, colour-managed sRGB JPEG / 16-bit TIFF / PNG export (embedded sRGB ICC, `Orientation=1`, read-only DNG guard), and generated `lab/test_vectors/portable_v1_vectors.json`.
+4. **Local 7-tab Streamlit UI & Launcher:** `lab/app.py`, `lab/.streamlit/config.toml` (bound to `127.0.0.1:8501`, telemetry disabled), and `Launch-PureRAW-Lab.bat` at repo root.
+5. **Tests, CI & Documentation:** `lab/tests/test_lab_core.py` (16 deterministic tests including Streamlit 7-tab smoke test), `.github/workflows/lab-python.yml`, `lab/LAB_GUIDE.md`, `lab/docs/ARCHITECTURE.md`, `lab/docs/PIPELINE.md`, `lab/docs/DATASET_GUIDE.md`, `lab/docs/LICENSES.md`, and updated `README.md`.
 
 ## Remaining Tasks
-- Sideload `build/PureRAW-V0.5-unsigned.ipa` onto iPhone 12 Pro (iOS 27.0.1) via Sideloadly.
-- Complete physical-device acceptance testing.
-- Do not merge into `main` or begin V0.6 until physical-device validation passes.
+- Verify `.github/workflows/lab-python.yml` passes on GitHub Actions for `milestone/v0.6`.
+- Import real iPhone 12 Pro & OPPO Find X8 Pro DNG samples locally into `lab/workspace/originals/` for real-camera evaluation (no real DNG files were present in the repository during V0.6 automated verification).
+- Do not merge into `main` or begin V0.7 automatically.
+
+## Build & Test Status
+- Local `pytest -v tests/`: 15/15 core tests passed (+ 1 Streamlit smoke test added; re-verifying before push).
+- Local Streamlit server (`127.0.0.1:8501`): `AppTest OK: tabs= 7 exceptions=0`, `HTTP health: 200 ok`.
+- GitHub Actions Python CI: pending push.
