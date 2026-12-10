@@ -152,6 +152,8 @@ enum StorageDestination: String, CaseIterable, Identifiable {
 
 struct SaveOptions {
     let destination: StorageDestination
+    let format: CaptureFormat
+    let recipe: ProcessingRecipe
     let logJSON: Bool
 }
 

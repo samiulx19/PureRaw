@@ -8,6 +8,15 @@ enum CameraPhase: Equatable {
     case failed(String)
 }
 
+struct ImportedRender {
+    let sourceName: String
+    let jpegURL: URL?
+    let diagnosticsURL: URL?
+    let diagnostics: RenderDiagnostics?
+    let preview: UIImage?
+    let message: String
+}
+
 struct CameraState {
     var phase: CameraPhase = .checking
     var mode: CameraMode = .auto
@@ -15,18 +24,22 @@ struct CameraState {
     var completedDiscovery = false
     var selected: LensCapabilities?
     var capturing = false
+    var processingCount = 0
+    var importingDNG = false
+    var lastImport: ImportedRender?
     var exporting = false
     var lastCapture: SavedShot?
     var thumbnail: UIImage?
-    var saving = false
     var adjusting = false
     var photosAllowed = false
     var histogram: HistogramFeed?
     var lastReport: URL?
     var message: String?
 
+    var isProcessing: Bool { processingCount > 0 || importingDNG }
+
     var canCapture: Bool {
-        phase == .running && !capturing && !saving && selected?.bayerDNGFormats.isEmpty == false
+        phase == .running && !capturing && processingCount < 2 && selected?.bayerDNGFormats.isEmpty == false
     }
 
     var canSelectLens: Bool {
@@ -45,7 +58,9 @@ final class CameraController: ObservableObject {
 
     private let queue = DispatchQueue(label: "org.pureraw.camera.session", qos: .userInitiated)
     private let fileQueue = DispatchQueue(label: "org.pureraw.camera.files", qos: .userInitiated)
+    private let processingQueue = DispatchQueue(label: "org.pureraw.camera.processing", qos: .userInitiated)
     private let photos = AVCapturePhotoOutput()
+    private let engine = RawEngine()
     private let store: CaptureStore
     // Only the session queue may mutate the fields below after initialization.
     private var current = CameraState()
@@ -362,15 +377,14 @@ final class CameraController: ObservableObject {
                 }
                 switch result {
                 case .success(let raw):
-                    camera.current.saving = true
-                    camera.fileQueue.async {
-                        let shot = CaptureWriter.save(raw, options: options, store: camera.store)
-                        let thumbnail = autoreleasepool { ThumbnailCache.update(from: raw.data) }
+                    camera.current.processingCount += 1
+                    camera.processingQueue.async {
+                        let outcome = CaptureWriter.processAndSave(raw, options: options, engine: camera.engine, store: camera.store)
                         camera.enqueue { controller in
-                            controller.current.saving = false
-                            controller.current.lastCapture = shot
-                            controller.current.thumbnail = thumbnail
-                            controller.current.message = shot.message
+                            controller.current.processingCount = max(0, controller.current.processingCount - 1)
+                            controller.current.lastCapture = outcome.shot
+                            controller.current.thumbnail = outcome.thumbnail
+                            controller.current.message = outcome.shot.message
                             controller.publish()
                         }
                     }
@@ -388,7 +402,7 @@ final class CameraController: ObservableObject {
     }
 
     private var phaseReadyForCapture: Bool {
-        current.phase == .running && !current.saving && current.selected?.bayerDNGFormats.isEmpty == false
+        current.phase == .running && current.processingCount < 2 && current.selected?.bayerDNGFormats.isEmpty == false
     }
 
     func setMode(_ mode: CameraMode, lensID: String) {
@@ -550,6 +564,56 @@ final class CameraController: ObservableObject {
                     case .success(let url): controller.current.lastCapture?.sidecar = url
                     case .failure(let error): controller.current.message = error.localizedDescription
                     }
+                    controller.publish()
+                }
+            }
+        }
+    }
+
+    func renderImportedDNG(url: URL, recipe: ProcessingRecipe, logJSON: Bool) {
+        enqueue { camera in
+            guard !camera.current.importingDNG else { return }
+            camera.current.importingDNG = true
+            camera.current.lastImport = nil
+            camera.publish()
+
+            camera.processingQueue.async {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                let sourceName = url.lastPathComponent
+                let stem = url.deletingPathExtension().lastPathComponent
+                let outcome: ImportedRender
+                do {
+                    let data = try Data(contentsOf: url)
+                    let rendered = try camera.engine.render(dngData: data, recipe: recipe)
+                    let saved = try camera.store.saveRenderedImport(
+                        jpeg: rendered.data,
+                        stem: stem,
+                        diagnostics: rendered.diagnostics,
+                        logJSON: logJSON
+                    )
+                    let ms = Int((rendered.diagnostics.renderDurationSeconds * 1000).rounded())
+                    outcome = ImportedRender(
+                        sourceName: sourceName,
+                        jpegURL: saved.jpeg,
+                        diagnosticsURL: saved.diagnostics,
+                        diagnostics: rendered.diagnostics,
+                        preview: rendered.preview,
+                        message: "Rendered \(rendered.diagnostics.outputWidth)×\(rendered.diagnostics.outputHeight) JPEG in \(ms) ms (decoder \(rendered.diagnostics.decoderVersion)). Saved to Files → Rendered."
+                    )
+                } catch {
+                    outcome = ImportedRender(
+                        sourceName: sourceName,
+                        jpegURL: nil,
+                        diagnosticsURL: nil,
+                        diagnostics: nil,
+                        preview: nil,
+                        message: "Import render failed. \(error.localizedDescription)"
+                    )
+                }
+                camera.enqueue { controller in
+                    controller.current.importingDNG = false
+                    controller.current.lastImport = outcome
                     controller.publish()
                 }
             }

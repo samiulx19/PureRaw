@@ -41,14 +41,15 @@ final class CoreTests: XCTestCase {
             let bytes = Data([0, 255, 1, 2])
             let record = metadata(count: bytes.count)
             let saved = try store.save(dng: bytes, metadata: record)
-            XCTAssertEqual(try Data(contentsOf: saved.dng), bytes)
+            let dngURL = try XCTUnwrap(saved.dng)
+            XCTAssertEqual(try Data(contentsOf: dngURL), bytes)
             let sidecar = try XCTUnwrap(saved.metadata)
             let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: sidecar)) as? [String: Any])
             XCTAssertEqual(json["captureID"] as? String, record.captureID.uuidString)
             XCTAssertEqual(json["byteCount"] as? Int, bytes.count)
             XCTAssertNil(json["exposureSeconds"])
             XCTAssertThrowsError(try store.save(dng: Data([3]), metadata: record))
-            XCTAssertEqual(try Data(contentsOf: saved.dng), bytes)
+            XCTAssertEqual(try Data(contentsOf: dngURL), bytes)
         }
     }
 
@@ -125,16 +126,17 @@ final class CoreTests: XCTestCase {
                 lockedFocus: true, lockedWB: true
             )
             let saved = try store.save(dng: bytes, metadata: record, logJSON: false)
-            XCTAssertEqual(try Data(contentsOf: saved.dng), bytes)
+            let dngURL = try XCTUnwrap(saved.dng)
+            XCTAssertEqual(try Data(contentsOf: dngURL), bytes)
             XCTAssertNil(saved.metadata)
             let folderContents = try FileManager.default.contentsOfDirectory(
-                atPath: saved.dng.deletingLastPathComponent().path
+                atPath: dngURL.deletingLastPathComponent().path
             )
             XCTAssertEqual(folderContents, [record.captureID.uuidString + ".dng"])
 
             let exported = try store.export(record)
             let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: exported)) as? [String: Any])
-            XCTAssertEqual(json["schemaVersion"] as? Int, 2)
+            XCTAssertEqual(json["schemaVersion"] as? Int, 3)
             let device = try XCTUnwrap(json["deviceAtRequest"] as? [String: Any])
             XCTAssertEqual(device["iso"] as? Double, 100)
             XCTAssertEqual(device["kelvin"] as? Double, 5200)
@@ -181,5 +183,109 @@ final class CoreTests: XCTestCase {
         XCTAssertNil(batch.iso)
         XCTAssertNil(batch.seconds)
         XCTAssertFalse(batch.autofocus)
+    }
+
+    func testRawDecoderPolicyAvoidsRAW9() {
+        XCTAssertEqual(RawDecoderPolicy.selectPreVersion9(from: ["9", "9.dng", "8", "8.dng", "7"]), "8")
+        XCTAssertEqual(RawDecoderPolicy.selectPreVersion9(from: ["10", "9", "7.dng", "7", "6"]), "7")
+        XCTAssertEqual(RawDecoderPolicy.selectPreVersion9(from: ["9", "8.dng"]), "8.dng")
+        XCTAssertNil(RawDecoderPolicy.selectPreVersion9(from: ["9", "9.dng", "10"]))
+        XCTAssertNil(RawDecoderPolicy.selectPreVersion9(from: []))
+    }
+
+    func testProcessingRecipeDefaultsClampingAndCodable() throws {
+        for profile in ColorProfile.allCases {
+            let recipe = ProcessingRecipe.defaultRecipe(for: profile)
+            XCTAssertEqual(recipe.schemaVersion, 1)
+            XCTAssertEqual(recipe.profile, profile)
+            XCTAssertEqual(recipe, recipe.clamped())
+            let data = try JSONEncoder().encode(recipe)
+            let decoded = try JSONDecoder().decode(ProcessingRecipe.self, from: data)
+            XCTAssertEqual(decoded, recipe)
+        }
+
+        let extreme = ProcessingRecipe(
+            profile: .monochrome,
+            exposure: 9.0, contrast: -5.0, saturation: 0.4,
+            shadows: .nan, highlights: 4.0, sharpness: -1.0,
+            noiseReduction: 2.0, grain: 3.0, warmth: -2.0
+        ).clamped()
+        XCTAssertEqual(extreme.exposure, 2.0)
+        XCTAssertEqual(extreme.contrast, -0.5)
+        XCTAssertEqual(extreme.saturation, -1.0)
+        XCTAssertEqual(extreme.shadows, 0.0)
+        XCTAssertEqual(extreme.highlights, 1.0)
+        XCTAssertEqual(extreme.sharpness, 0.0)
+        XCTAssertEqual(extreme.noiseReduction, 1.0)
+        XCTAssertEqual(extreme.grain, 1.0)
+        XCTAssertEqual(extreme.warmth, -0.5)
+    }
+
+    func testToneCurveRemainsMonotonicAndAvoidsClipping() {
+        for profile in ColorProfile.allCases {
+            let defaults = ToneCurve.points(for: ProcessingRecipe.defaultRecipe(for: profile))
+            XCTAssertTrue(ToneCurve.isValidMonotonic(defaults))
+            XCTAssertEqual(defaults.first?.y, 0.0)
+            XCTAssertLessThanOrEqual(defaults.last?.y ?? 2.0, 1.0)
+        }
+        for contrast in [-0.5, 0.0, 0.5] {
+            for shadows in [-0.5, 0.0, 0.5] {
+                for highlights in [0.0, 0.5, 1.0] {
+                    var r = ProcessingRecipe.defaultRecipe(for: .authentic)
+                    r.contrast = contrast
+                    r.shadows = shadows
+                    r.highlights = highlights
+                    let pts = ToneCurve.points(for: r)
+                    XCTAssertTrue(ToneCurve.isValidMonotonic(pts),
+                                  "Non-monotonic curve for c=\(contrast), s=\(shadows), h=\(highlights)")
+                }
+            }
+        }
+    }
+
+    func testCaptureFormatRoutingAndStorePersistence() throws {
+        XCTAssertTrue(CaptureFormat.raw.savesDNG)
+        XCTAssertFalse(CaptureFormat.raw.rendersJPEG)
+        XCTAssertFalse(CaptureFormat.jpeg.savesDNG)
+        XCTAssertTrue(CaptureFormat.jpeg.rendersJPEG)
+        XCTAssertTrue(CaptureFormat.rawAndJPEG.savesDNG)
+        XCTAssertTrue(CaptureFormat.rawAndJPEG.rendersJPEG)
+
+        try withStore { store in
+            let dngBytes = Data([0x49, 0x49, 0x2A, 0x00])
+            let jpgBytes = Data([0xFF, 0xD8, 0xFF, 0xE0])
+            let diag = RenderDiagnostics(
+                decoderVersion: "8",
+                workingColorSpace: "kCGColorSpaceExtendedLinearSRGB (RGBAh)",
+                renderDurationSeconds: 0.42,
+                outputWidth: 4032,
+                outputHeight: 3024,
+                jpegByteCount: jpgBytes.count,
+                recipe: ProcessingRecipe.defaultRecipe(for: .authentic)
+            )
+            var record = metadata(count: dngBytes.count)
+            record.captureFormat = .rawAndJPEG
+            record.renderDiagnostics = diag
+
+            let both = try store.save(dng: dngBytes, jpeg: jpgBytes, metadata: record, logJSON: true)
+            XCTAssertEqual(try Data(contentsOf: try XCTUnwrap(both.dng)), dngBytes)
+            XCTAssertEqual(try Data(contentsOf: try XCTUnwrap(both.jpeg)), jpgBytes)
+            let sidecar = try XCTUnwrap(both.metadata)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: sidecar)) as? [String: Any])
+            XCTAssertEqual(json["captureFormat"] as? String, "RAW+JPEG")
+            let render = try XCTUnwrap(json["renderDiagnostics"] as? [String: Any])
+            XCTAssertEqual(render["decoderVersion"] as? String, "8")
+            XCTAssertEqual(render["outputWidth"] as? Int, 4032)
+
+            let jpegOnlyRecord = metadata(count: dngBytes.count)
+            let jpegOnly = try store.save(dng: nil, jpeg: jpgBytes, metadata: jpegOnlyRecord, logJSON: false)
+            XCTAssertNil(jpegOnly.dng)
+            XCTAssertNil(jpegOnly.metadata)
+            XCTAssertEqual(try Data(contentsOf: try XCTUnwrap(jpegOnly.jpeg)), jpgBytes)
+
+            let imported = try store.saveRenderedImport(jpeg: jpgBytes, stem: "sample", diagnostics: diag, logJSON: true)
+            XCTAssertEqual(try Data(contentsOf: imported.jpeg), jpgBytes)
+            XCTAssertNotNil(imported.diagnostics)
+        }
     }
 }

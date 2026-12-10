@@ -19,24 +19,72 @@ enum CameraStyle {
     }
 }
 
+enum RecipePersistence {
+    static func load(profile: ColorProfile, rawJSON: String) -> ProcessingRecipe {
+        if !rawJSON.isEmpty,
+           let data = rawJSON.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(ProcessingRecipe.self, from: data),
+           decoded.profile == profile {
+            return decoded.clamped()
+        }
+        return ProcessingRecipe.defaultRecipe(for: profile)
+    }
+
+    static func encode(_ recipe: ProcessingRecipe) -> String {
+        guard let data = try? JSONEncoder().encode(recipe.clamped()),
+              let text = String(data: data, encoding: .utf8) else { return "" }
+        return text
+    }
+}
+
 struct CameraView: View {
     @ObservedObject var camera: CameraController
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     @State private var showDetails = false
     @AppStorage("storageDestination") private var destination: StorageDestination = .files
+    @AppStorage("captureFormat") private var captureFormat: CaptureFormat = .raw
+    @AppStorage("colorProfile") private var colorProfile: ColorProfile = .authentic
+    @AppStorage("customRecipeJSON") private var customRecipeJSON = ""
     @AppStorage("logCaptureJSON") private var logJSON = true
     @AppStorage("viewfinderGrid") private var grid = false
+
     private var state: CameraState { camera.state }
     private var canShoot: Bool {
         state.canCapture && (!destination.includesPhotos || state.photosAllowed)
     }
+    private var activeRecipe: ProcessingRecipe {
+        RecipePersistence.load(profile: colorProfile, rawJSON: customRecipeJSON)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 14) {
+            HStack(spacing: 12) {
                 Text("PureRAW").font(.headline.weight(.semibold))
+                if state.isProcessing {
+                    HStack(spacing: 5) {
+                        ProgressView().scaleEffect(0.75)
+                        Text("Developing").font(.caption2.weight(.semibold)).foregroundStyle(CameraStyle.accent)
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(Color.white.opacity(0.08), in: Capsule())
+                }
                 Spacer()
+                Button {
+                    let all = CaptureFormat.allCases
+                    if let idx = all.firstIndex(of: captureFormat) {
+                        captureFormat = all[(idx + 1) % all.count]
+                        UISelectionFeedbackGenerator().selectionChanged()
+                    }
+                } label: {
+                    Text(captureFormat.rawValue)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(CameraStyle.accent)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(Color.white.opacity(0.10), in: Capsule())
+                }
+                .accessibilityLabel("Capture format, \(captureFormat.rawValue)")
+
                 Button { grid.toggle() } label: { Image(systemName: "grid") }
                     .foregroundStyle(grid ? CameraStyle.accent : .white)
                     .accessibilityLabel(grid ? "Hide grid" : "Show grid")
@@ -49,7 +97,7 @@ struct CameraView: View {
                 Button { showDetails = true } label: { Image(systemName: "slider.horizontal.3") }
                     .accessibilityLabel("Camera settings and diagnostics")
             }
-            .buttonStyle(.plain).padding(.horizontal, 18).frame(height: 44)
+            .buttonStyle(.plain).padding(.horizontal, 16).frame(height: 44)
 
             ZStack(alignment: .topTrailing) {
                 CameraPreview(session: camera.session, showsGrid: grid && state.phase == .running,
@@ -77,7 +125,7 @@ struct CameraView: View {
                         }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(active ? CameraStyle.accent : .white)
-                        .padding(.horizontal, 12).frame(minHeight: 36)
+                        .padding(.horizontal, 12).frame(minHeight: 34)
                         .background(active ? Color.white.opacity(0.10) : .clear, in: Capsule())
                         .accessibilityAddTraits(active ? .isSelected : [])
                     }
@@ -110,23 +158,38 @@ struct CameraView: View {
                         }
                         .accessibilityLabel("Latest capture and export")
                         Spacer()
-                        Button(destination.rawValue) { showDetails = true }
-                            .font(.caption.weight(.semibold))
-                            .accessibilityLabel("Storage destination, \(destination.rawValue)")
+                        VStack(alignment: .trailing, spacing: 2) {
+                            if captureFormat.rendersJPEG {
+                                Button(colorProfile.rawValue) { showDetails = true }
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(CameraStyle.accent)
+                            }
+                            Button(destination.rawValue) { showDetails = true }
+                                .font(.caption.weight(.semibold))
+                                .accessibilityLabel("Storage destination, \(destination.rawValue)")
+                        }
                     }
                     Button {
                         guard let id = state.selected?.lens.id else { return }
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        camera.capture(lensID: id, options: SaveOptions(destination: destination, logJSON: logJSON))
+                        camera.capture(
+                            lensID: id,
+                            options: SaveOptions(
+                                destination: destination,
+                                format: captureFormat,
+                                recipe: activeRecipe,
+                                logJSON: logJSON
+                            )
+                        )
                     } label: {
                         ZStack {
                             Circle().strokeBorder(Color.white.opacity(canShoot ? 1 : 0.4), lineWidth: 2)
-                            if state.capturing || state.saving { ProgressView() }
+                            if state.capturing { ProgressView() }
                             else { Circle().fill(canShoot ? Color.white : .gray).padding(6) }
                         }
                         .frame(width: 66, height: 66)
                     }
-                    .disabled(!canShoot).accessibilityLabel("Capture Bayer DNG")
+                    .disabled(!canShoot).accessibilityLabel("Capture \(captureFormat.rawValue)")
                 }
                 .buttonStyle(.plain).padding(.vertical, 4)
             }
