@@ -332,5 +332,7 @@ def test_streamlit_app_smoke_all_seven_tabs() -> None:
     at = AppTest.from_file(str(app_path))
     at.run(timeout=30)
     assert not at.exception
-    assert len(at.tabs) == 7
+    labels = [t.label for t in at.tabs]
+    for expected in ("1. RAW Inspector", "2. Colour Lab", "3. Tone Lab", "4. Texture Lab", "5. Comparison", "6. Calibration & Fitting", "7. Recipes & Export"):
+        assert expected in labels
 

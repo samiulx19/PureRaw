@@ -126,6 +126,25 @@ def export_render_diagnostics(
     return output_path
 
 
+def export_v2_render_diagnostics(
+    result: Any,
+    recipe: Any,
+    source_sha256: str | None,
+    output_path: Path,
+    sensor_clipping: dict[str, float] | None = None,
+) -> Path:
+    """Write full PureRAW-engine-2.0-r1 provenance & render diagnostics JSON."""
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = result.diagnostics_dict(
+        source_sha256=source_sha256,
+        recipe=recipe,
+        sensor_clipping=sensor_clipping,
+    )
+    output_path.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False), encoding="utf-8")
+    return output_path
+
+
 def generate_portable_test_vectors() -> dict[str, Any]:
     """Generate deterministic numeric reference vectors for future Swift and C++ engine parity."""
     sample_linear = np.array(

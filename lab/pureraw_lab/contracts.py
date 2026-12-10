@@ -101,3 +101,57 @@ STAGE_CONTRACTS: list[StageContract] = [
         clipping_behavior="Rounding + saturation to output integer bounds; embeds sRGB ICC profile.",
     ),
 ]
+
+
+ENGINE_V2_STAGE_CONTRACTS: list[StageContract] = [
+    StageContract(
+        stage_name="v2_1_inspect_original",
+        input_color_space="Sensor Native 2x2 Bayer CFA Mosaic (1B, 2G, 1R)",
+        output_color_space="Read-only CFA Mosaic & Sensor Diagnostics",
+        transfer_function="Linear sensor counts",
+        numeric_range="[0, white_level]",
+        precision="uint16",
+        matrix_convention="Read-only metadata (DNG ColorMatrix1/2, AsShotNeutral, Orientation)",
+        clipping_behavior="Per-CFA-plane saturation counts (preserving G and G2); rejects unsupported mosaics.",
+    ),
+    StageContract(
+        stage_name="v2_2_decode_rec2020_once",
+        input_color_space="Verified 2x2 Bayer CFA Mosaic",
+        output_color_space="Decoder-relative linear Rec.2020/D65 (sensor coordinates, user_flip=0)",
+        transfer_function="Linear (gamma=(1,1), output_bps=16, no_auto_bright=True, adjust_maximum_thr=0, highlight_mode=1)",
+        numeric_range="[0.0, 1.0] bounded uint16 / 65535 (divided once)",
+        precision="uint16 -> float32",
+        matrix_convention="Camera WB & LibRaw Rec.2020 primary matrix applied once inside LibRaw",
+        clipping_behavior="Exact zero, exact 65535, and >=0.995 near-rail fractions tracked separately from sensor clipping.",
+    ),
+    StageContract(
+        stage_name="v2_3_camera_normalization_and_exposure",
+        input_color_space="Decoder-relative linear Rec.2020/D65",
+        output_color_space="Exposure-normalized extended linear sRGB/D65",
+        transfer_function="Linear (optional residual M default identity -> REC_TO_SRGB -> single exposure scale)",
+        numeric_range="Signed unbounded float32 (practical contract |channel| <= 65536)",
+        precision="float32 tiled (float64 oracle)",
+        matrix_convention="Row-major M acting on column RGB (rgb @ M.T); M row sums = 1.0",
+        clipping_behavior="Preserves signed negative wide-gamut values and >1.0 headroom; Y<=0 mapped to black and counted.",
+    ),
+    StageContract(
+        stage_name="v2_4_tone_and_oklab_gamut",
+        input_color_space="Extended linear sRGB/D65",
+        output_color_space="Gamut-mapped linear SDR sRGB/D65",
+        transfer_function="C^1 global luminance tone curve T(Y) + Oklab 5-lobe chroma selector + neutral-ray C^1 gamut G(t, F*d)",
+        numeric_range="[0.0, 1.0]",
+        precision="float32 tiled (256 rows/tile); float64 oracle parity <= 2e-5",
+        matrix_convention="Published Ottosson Oklab LMS/LAB matrices",
+        clipping_behavior="Continuous soft-knee ray compression preserves exact target luminance t; no double tone curves.",
+    ),
+    StageContract(
+        stage_name="v2_5_delivery_and_single_orientation",
+        input_color_space="Gamut-mapped linear SDR sRGB/D65",
+        output_color_space="sRGB IEC61966-2.1 (8-bit JPEG q95 4:4:4 or 16-bit TIFF)",
+        transfer_function="Single final IEC sRGB OETF -> optional §5 texture (OFF by default) -> single EXIF pixel orientation",
+        numeric_range="uint8 [0, 255] or uint16 [0, 65535]",
+        precision="uint8 / uint16",
+        matrix_convention="N/A",
+        clipping_behavior="Embedded sRGB ICC profile, exported EXIF Orientation=1, original DNG untouched.",
+    ),
+]

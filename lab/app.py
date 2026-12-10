@@ -1,4 +1,4 @@
-"""PureRAW Lab V0.6 — Local Desktop RAW Research Laboratory (Streamlit UI).
+"""PureRAW Lab V0.7 — Local Desktop RAW Research Laboratory (Legacy V0.6 & Imaging Engine 2.0).
 
 Binds to 127.0.0.1 only (configured in .streamlit/config.toml) with usage telemetry disabled.
 Never modifies original imported DNG files.
@@ -19,7 +19,7 @@ import streamlit as st
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from pureraw_lab import ENGINE_VERSION, __version__
+from pureraw_lab import ENGINE_V2_VERSION, ENGINE_VERSION, __version__
 from pureraw_lab.calibration import (
     load_reference_chart_json,
     run_calibration_evaluation,
@@ -34,17 +34,39 @@ from pureraw_lab.comparison import (
     sample_pixel,
     save_preference_note,
 )
-from pureraw_lab.contracts import STAGE_CONTRACTS
+from pureraw_lab.contracts import ENGINE_V2_STAGE_CONTRACTS, STAGE_CONTRACTS
 from pureraw_lab.decoder import DEMOSAIC_ALGORITHMS, libraw_version_string
+from pureraw_lab.decoder_v2 import BoundedV2DecodeCache, DecodedRec2020V2
+from pureraw_lab.engine_v2 import (
+    ENGINE_V2_SCHEMA,
+    EV_BOUNDS,
+    HIGHLIGHT_FADE_BOUNDS,
+    KNEE_BOUNDS,
+    LOBE_BOUNDS,
+    LOBE_CENTERS_DEG,
+    REC_XYZ_64,
+    SAT_BOUNDS_COLOR,
+    SHADOW_FADE_BOUNDS,
+    SRGB_XYZ_64,
+    TONE_BOUNDS,
+    EngineV2Recipe,
+    V2ValidationError,
+    load_v2_experimental_profiles,
+    render_v2_rec2020,
+    srgb_encode_v2,
+    tone_v2,
+)
 from pureraw_lab.export import (
     export_jpeg,
     export_png,
     export_render_diagnostics,
     export_tiff_16bit,
+    export_v2_render_diagnostics,
     srgb_float_to_uint8,
 )
+from pureraw_lab.fitting_v2 import fit_pairs_v2, fit_residual_matrix_rec2020
 from pureraw_lab.ingestion import HEIF_AVAILABLE, inspect_raw_file, load_reference_image
-from pureraw_lab.pipeline import LabPipeline
+from pureraw_lab.pipeline import LabPipeline, downsample_linear
 from pureraw_lab.recipes import (
     HSL_BANDS,
     IDENTITY_MATRIX_3X3,
@@ -52,7 +74,7 @@ from pureraw_lab.recipes import (
     LabRecipe,
     preset_neutral,
 )
-from pureraw_lab.tone import render_clipping_overlay, sample_curve_for_plot
+from pureraw_lab.tone import compute_clipping_stats, render_clipping_overlay, sample_curve_for_plot
 
 LAB_ROOT = Path(__file__).resolve().parent
 WORKSPACE = LAB_ROOT / "workspace"
@@ -63,19 +85,19 @@ CALIBRATION_DIR = WORKSPACE / "calibration"
 RECIPES_DIR = WORKSPACE / "recipes"
 NOTES_DIR = WORKSPACE / "notes"
 
+SRGB_TO_REC2020_32 = np.linalg.solve(REC_XYZ_64, SRGB_XYZ_64).astype(np.float32)
 
-def _make_synthetic_test_linear(height: int = 480, width: int = 720) -> np.ndarray:
+
+def _make_synthetic_test_linear_srgb(height: int = 480, width: int = 720) -> np.ndarray:
     """Built-in synthetic linear sRGB test chart (color patches + smooth grayscale ramp + fine texture)."""
     y = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None]
     x = np.linspace(0.0, 1.0, width, dtype=np.float32)[None, :]
     img = np.zeros((height, width, 3), dtype=np.float32)
 
-    # Top half: smooth linear ramp (0.0 -> 1.35 to test highlight shoulder roll-off!)
     ramp_h = height // 3
     ramp_x = np.linspace(0.0, 1.35, width, dtype=np.float32)[None, :]
     img[:ramp_h, :, :] = ramp_x[:, :, None]
 
-    # Middle third: 6x2 synthetic colour & skin-tone patches
     patches = [
         (0.24, 0.12, 0.08), (0.55, 0.34, 0.25), (0.14, 0.26, 0.44),
         (0.14, 0.22, 0.09), (0.28, 0.24, 0.48), (0.16, 0.50, 0.44),
@@ -90,7 +112,6 @@ def _make_synthetic_test_linear(height: int = 480, width: int = 720) -> np.ndarr
         r, c = divmod(idx, 6)
         img[mid_top + r * ph : mid_top + (r + 1) * ph, c * pw : (c + 1) * pw] = rgb
 
-    # Bottom third: fine high-frequency texture pattern + dark shadow gradient
     y_bot = y[mid_bot:, :]
     tex = 0.18 + 0.12 * np.sin(x * 160.0) * np.cos(y_bot * 90.0)
     shadow_fade = np.linspace(0.02, 0.65, width, dtype=np.float32)[None, :]
@@ -101,9 +122,19 @@ def _make_synthetic_test_linear(height: int = 480, width: int = 720) -> np.ndarr
     return img
 
 
+def _make_synthetic_test_rec2020(height: int = 480, width: int = 720) -> np.ndarray:
+    srgb_lin = _make_synthetic_test_linear_srgb(height, width)
+    return (srgb_lin @ SRGB_TO_REC2020_32.T).astype(np.float32)
+
+
 @st.cache_resource
-def get_pipeline() -> LabPipeline:
+def get_legacy_pipeline() -> LabPipeline:
     return LabPipeline(max_cached_decodes=3)
+
+
+@st.cache_resource
+def get_v2_decode_cache() -> BoundedV2DecodeCache:
+    return BoundedV2DecodeCache(max_entries=2)
 
 
 def _list_dng_files() -> list[Path]:
@@ -118,8 +149,12 @@ def _list_reference_images() -> list[Path]:
 
 
 def _init_session_state() -> None:
-    if "recipe" not in st.session_state:
-        st.session_state.recipe = preset_neutral()
+    if "engine_mode" not in st.session_state:
+        st.session_state.engine_mode = "Imaging Engine 2.0"
+    if "legacy_recipe" not in st.session_state:
+        st.session_state.legacy_recipe = preset_neutral()
+    if "v2_recipe" not in st.session_state:
+        st.session_state.v2_recipe = load_v2_experimental_profiles()["PureRAW Signature"]
     if "blind_seed" not in st.session_state:
         st.session_state.blind_seed = 42
     if "blind_revealed" not in st.session_state:
@@ -145,13 +180,12 @@ def _plot_histograms(srgb: np.ndarray) -> plt.Figure:
     return fig
 
 
-def _plot_tone_curve(recipe: LabRecipe) -> plt.Figure:
+def _plot_legacy_tone_curve(recipe: LabRecipe) -> plt.Figure:
     xs, ys = sample_curve_for_plot(recipe.tone, num_points=256)
-    fig, ax = plt.subplots(figsize=(4.4, 3.6), facecolor="#121417")
+    fig, ax = plt.subplots(figsize=(4.4, 3.4), facecolor="#121417")
     ax.set_facecolor("#121417")
     ax.plot([0, 1], [0, 1], "--", color="#444A54", linewidth=1.0, label="Identity")
-    ax.plot(xs, ys, color="#E0B870", linewidth=2.2, label="Tone Curve")
-    ax.axvline(recipe.tone.highlight_shoulder, color="#7A869A", linestyle=":", linewidth=1.0, label="Shoulder")
+    ax.plot(xs, ys, color="#E0B870", linewidth=2.2, label="Legacy V0.6 PCHIP")
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1.02)
     ax.set_xlabel("Input (sRGB perceptual)", color="#9AA0A6", fontsize=8)
@@ -165,6 +199,39 @@ def _plot_tone_curve(recipe: LabRecipe) -> plt.Figure:
     return fig
 
 
+def _plot_v2_tone_curve(recipe: EngineV2Recipe) -> plt.Figure:
+    stops = np.linspace(-6.0, 5.0, 256, dtype=np.float64)
+    y_in = 0.18 * (2.0 ** stops)
+    t_lin = tone_v2(
+        y_in,
+        grey=recipe.tone.grey,
+        slope=recipe.tone.slope,
+        toe=recipe.tone.toe,
+        shoulder=recipe.tone.shoulder,
+        dtype=np.float64,
+    )
+    t_srgb = srgb_encode_v2(t_lin, dtype=np.float64)
+    grey_srgb = float(srgb_encode_v2(np.array([recipe.tone.grey], dtype=np.float64), dtype=np.float64)[0])
+
+    fig, ax = plt.subplots(figsize=(4.6, 3.5), facecolor="#121417")
+    ax.set_facecolor("#121417")
+    ax.plot(stops, t_srgb, color="#E0B870", linewidth=2.2, label="V2 Display sRGB Code")
+    ax.plot(stops, t_lin, color="#7AA2F7", linewidth=1.3, linestyle="--", label="V2 Display Linear Y")
+    ax.axvline(0.0, color="#4B5263", linestyle=":", linewidth=1.0)
+    ax.scatter([0.0], [grey_srgb], color="#E0B870", s=34, zorder=5, label=f"18% Grey → sRGB {grey_srgb:.4f}")
+    ax.set_xlim(-6.0, 5.0)
+    ax.set_ylim(0, 1.03)
+    ax.set_xlabel("Scene Exposure Relative to 18% Grey (EV stops)", color="#9AA0A6", fontsize=8)
+    ax.set_ylabel("Display Output", color="#9AA0A6", fontsize=8)
+    ax.grid(color="#23262D", linewidth=0.6)
+    ax.tick_params(colors="#9AA0A6", labelsize=8)
+    for spine in ax.spines.values():
+        spine.set_color("#2A2D34")
+    ax.legend(loc="lower right", fontsize=7.2, frameon=False, labelcolor="#D0D4DA")
+    fig.tight_layout(pad=0.5)
+    return fig
+
+
 def main() -> None:
     st.set_page_config(
         page_title=f"PureRAW Lab v{__version__}",
@@ -172,21 +239,32 @@ def main() -> None:
         initial_sidebar_state="expanded",
     )
     _init_session_state()
-    pipeline = get_pipeline()
-    recipe: LabRecipe = st.session_state.recipe
 
-    # --- Sidebar: Source Selection, Preset Loader, Preview Resolution ---
+    legacy_pipeline = get_legacy_pipeline()
+    v2_cache = get_v2_decode_cache()
+    v2_profiles = load_v2_experimental_profiles()
+
+    # --- Sidebar ---
     with st.sidebar:
         st.title("PureRAW Lab")
-        st.caption(f"v{__version__} · Engine `{ENGINE_VERSION}` · {libraw_version_string()}")
+        st.caption(f"v{__version__} · {ENGINE_V2_VERSION} · {libraw_version_string()}")
         st.caption("Localhost-only · Offline · Originals read-only")
 
         st.divider()
-        st.subheader("1. RAW Source")
+        st.subheader("1. Processing Engine")
+        st.session_state.engine_mode = st.radio(
+            "Active engine",
+            ["Imaging Engine 2.0", "Legacy V0.6"],
+            index=0 if st.session_state.engine_mode == "Imaging Engine 2.0" else 1,
+            help="Switch between approved PureRAW-engine-2.0-r1 and frozen Legacy V0.6.",
+        )
+        is_v2 = st.session_state.engine_mode == "Imaging Engine 2.0"
+
+        st.divider()
+        st.subheader("2. RAW Source")
         uploaded_dng = st.file_uploader(
             "Import Bayer DNG (saved read-only to workspace/originals)",
             type=["dng"],
-            help="Imported files are copied into lab/workspace/originals/ (gitignored) and never overwritten.",
         )
         if uploaded_dng is not None:
             ORIGINALS_DIR.mkdir(parents=True, exist_ok=True)
@@ -198,55 +276,93 @@ def main() -> None:
         dng_files = _list_dng_files()
         source_choices = ["Synthetic Reference Test Chart (Built-in)"] + [p.name for p in dng_files]
         selected_label = st.selectbox("Active source", source_choices)
-        active_dng: Path | None = None
-        if selected_label != source_choices[0]:
-            active_dng = ORIGINALS_DIR / selected_label
+        active_dng: Path | None = None if selected_label == source_choices[0] else (ORIGINALS_DIR / selected_label)
 
         preview_res = st.select_slider(
             "Interactive preview long edge (px)",
             options=[800, 1200, 1600, 2048],
             value=1200,
-            help="Downsamples decoded linear RGB for fast interactive edits; export always renders full native resolution.",
         )
 
         st.divider()
-        st.subheader("2. Laboratory Presets")
-        preset_choice = st.selectbox("Load starting point", list(LAB_PRESETS.keys()))
-        c1, c2 = st.columns(2)
-        if c1.button("Load Preset", width="stretch"):
-            st.session_state.recipe = LAB_PRESETS[preset_choice]()
-            st.rerun()
-        if c2.button("Reset Neutral", width="stretch"):
-            st.session_state.recipe = preset_neutral()
-            st.rerun()
+        if is_v2:
+            st.subheader("3. Engine 2.0 Profiles")
+            prof_names = list(v2_profiles.keys())
+            picked_v2 = st.selectbox("Experimental V2 profile", prof_names, index=1 if "PureRAW Signature" in prof_names else 0)
+            c1, c2 = st.columns(2)
+            if c1.button("Load Profile", width="stretch"):
+                st.session_state.v2_recipe = copy.deepcopy(v2_profiles[picked_v2])
+                st.rerun()
+            if c2.button("Reset Neutral", width="stretch"):
+                st.session_state.v2_recipe = copy.deepcopy(v2_profiles["PureRAW Neutral"])
+                st.rerun()
+            st.caption("Uncalibrated experimental profiles. Identity camera residual active by default.")
+            st.caption(f"V2 decode cache: {len(v2_cache)} entries (hits: {v2_cache.hits}, misses: {v2_cache.misses})")
+        else:
+            st.subheader("3. Legacy V0.6 Presets")
+            preset_choice = st.selectbox("Legacy preset", list(LAB_PRESETS.keys()))
+            c1, c2 = st.columns(2)
+            if c1.button("Load Preset", width="stretch"):
+                st.session_state.legacy_recipe = LAB_PRESETS[preset_choice]()
+                st.rerun()
+            if c2.button("Reset Neutral", width="stretch"):
+                st.session_state.legacy_recipe = preset_neutral()
+                st.rerun()
 
-        st.caption("Profiles are experimental laboratory starting points — not calibrated iPhone or OPPO profiles.")
-
-    # --- Decode / Render Current Source ---
+    # --- Source Inspection & Cached Decode (reused across all artistic/EV changes) ---
     inspection = None
-    source_sha = None
-    decoded_ref = None
+    source_sha: str | None = None
+    decoded_v2: DecodedRec2020V2 | None = None
+    decoded_legacy = None
+
+    v2_recipe: EngineV2Recipe = st.session_state.v2_recipe
+    legacy_recipe: LabRecipe = st.session_state.legacy_recipe
 
     if active_dng is not None:
         try:
             inspection = inspect_raw_file(active_dng)
             source_sha = inspection.sha256
-            decoded_ref = pipeline.get_decoded(active_dng, assumptions=recipe.decoder, half_size=False)
-            render_res = pipeline.process_linear_array(
-                decoded_ref.linear_rgb,
-                recipe=recipe,
-                decoder_info=decoded_ref.diagnostics_dict(),
-                preview_max_edge=preview_res,
-            )
+            if is_v2:
+                decoded_v2 = v2_cache.get_or_decode(active_dng, source_sha256=source_sha)
+            else:
+                decoded_legacy = legacy_pipeline.get_decoded(active_dng, assumptions=legacy_recipe.decoder, half_size=False)
         except Exception as exc:
-            st.error(f"Could not decode {active_dng.name}: {exc}")
+            st.error(f"Could not inspect/decode {active_dng.name}: {exc}")
             return
-    else:
-        synth_linear = _make_synthetic_test_linear()
-        render_res = pipeline.process_linear_array(
-            synth_linear,
-            recipe=recipe,
-            decoder_info={"decoder_version": "synthetic-linear-chart (no DNG loaded)"},
+
+    def render_active_v2(rec: EngineV2Recipe, *, full_res: bool = False) -> Any:
+        if decoded_v2 is not None:
+            src_arr = decoded_v2.linear_rec2020 if full_res else downsample_linear(decoded_v2.linear_rec2020, preview_res)
+            return render_v2_rec2020(
+                src_arr,
+                rec,
+                tile_rows=256,
+                dtype=np.float32,
+                orientation=decoded_v2.exif_orientation,
+                decoder_info=decoded_v2.diagnostics_dict(),
+            )
+        return render_v2_rec2020(
+            _make_synthetic_test_rec2020(),
+            rec,
+            tile_rows=256,
+            dtype=np.float32,
+            orientation=1,
+            decoder_info={"decoder_version": "synthetic-rec2020-chart (no DNG loaded)"},
+        )
+
+    def render_active_legacy(rec: LabRecipe, *, full_res: bool = False) -> Any:
+        if active_dng is not None:
+            dec = decoded_legacy or legacy_pipeline.get_decoded(active_dng, assumptions=rec.decoder, half_size=False)
+            return legacy_pipeline.process_linear_array(
+                dec.linear_rgb,
+                recipe=rec,
+                decoder_info=dec.diagnostics_dict(),
+                preview_max_edge=None if full_res else preview_res,
+            )
+        return legacy_pipeline.process_linear_array(
+            _make_synthetic_test_linear_srgb(),
+            recipe=rec,
+            decoder_info={"decoder_version": "synthetic-linear-srgb-chart (no DNG loaded)"},
             preview_max_edge=None,
         )
 
@@ -256,7 +372,7 @@ def main() -> None:
         "3. Tone Lab",
         "4. Texture Lab",
         "5. Comparison",
-        "6. Calibration",
+        "6. Calibration & Fitting",
         "7. Recipes & Export",
     ])
 
@@ -267,34 +383,35 @@ def main() -> None:
         st.header("RAW Inspector")
         if inspection is None:
             st.info(
-                "No DNG file loaded yet — showing built-in synthetic linear test chart. "
-                "Upload a Bayer DNG from PureRAW iOS or Android Open Camera in the sidebar to inspect sensor metadata."
+                "No DNG file loaded yet — showing built-in synthetic test chart. "
+                "Upload a Bayer DNG in the sidebar to inspect sensor metadata, CFA clipping, and decoder rails."
             )
-            st.image(srgb_float_to_uint8(render_res.reference_srgb), caption="Built-in Synthetic Linear Reference Chart (sRGB display)", width="stretch")
+            preview_srgb = render_active_v2(v2_profiles["PureRAW Neutral"]).srgb if is_v2 else render_active_legacy(preset_neutral()).reference_srgb
+            st.image(srgb_float_to_uint8(preview_srgb), caption="Built-in Synthetic Chart (Neutral display)", width="stretch")
         else:
             m1, m2, m3, m4 = st.columns(4)
             m1.metric("Camera", f"{inspection.make or ''} {inspection.model or 'Unknown'}".strip())
             m2.metric("RAW Mosaic", f"{inspection.raw_width} × {inspection.raw_height}")
             m3.metric("CFA / Container", f"{inspection.cfa_pattern} · {inspection.container_bit_depth or '?'}b")
             m4.metric("Exposure", f"ISO {inspection.iso or '—'} · {f'{inspection.exposure_seconds:.4g}s' if inspection.exposure_seconds else '—'}")
-
             st.caption(inspection.precision_note)
-            if inspection.warnings:
-                for w in inspection.warnings:
-                    st.warning(w)
 
             col_l, col_r = st.columns([1.2, 1.0])
             with col_l:
-                st.subheader("Reference Linear Decode (No Creative Edits)")
-                st.image(
-                    srgb_float_to_uint8(render_res.reference_srgb),
-                    caption=f"LibRaw Reference ({recipe.decoder.demosaic_algorithm}, no_auto_bright=True, linear->sRGB)",
-                    width="stretch",
-                )
-                st.caption(
-                    f"Decoder clipping: {render_res.decoder_info.get('decoder_clipped_pixels_pct', 0):.3f}% · "
-                    f"Decode time: {render_res.decoder_info.get('decode_duration_ms', 0):.1f} ms"
-                )
+                if is_v2 and decoded_v2 is not None:
+                    neut_res = render_active_v2(v2_profiles["PureRAW Neutral"])
+                    st.subheader("V2 Neutral Reference (Linear Rec.2020/D65 Decode)")
+                    st.image(srgb_float_to_uint8(neut_res.srgb), caption=f"V2 Neutral · Decode {decoded_v2.decode_duration_ms:.1f} ms · Render {neut_res.render_time_ms:.1f} ms", width="stretch")
+                    st.markdown("**Separated Clipping Diagnostics**")
+                    st.json({
+                        "sensor_domain_cfa_clipping_pct": decoded_v2.sensor_clipping_pct,
+                        "decoder_rgb_rails_rec2020_pct": decoded_v2.decoder_rails.to_dict(),
+                        "orientation_applied_once": decoded_v2.exif_orientation,
+                    })
+                else:
+                    leg_res = render_active_legacy(legacy_recipe)
+                    st.subheader("Legacy V0.6 Reference Linear sRGB Decode")
+                    st.image(srgb_float_to_uint8(leg_res.reference_srgb), caption="Legacy V0.6 Reference", width="stretch")
             with col_r:
                 st.subheader("Sensor & DNG Metadata")
                 st.json({
@@ -305,340 +422,383 @@ def main() -> None:
                     "orientation": inspection.orientation,
                     "black_levels_per_channel": inspection.black_levels_per_channel,
                     "white_level": inspection.white_level,
-                    "raw_min_max_counts": inspection.raw_min_max_counts,
                     "raw_clipping_per_channel_pct": inspection.raw_clipping_per_channel_pct,
                     "camera_wb_multipliers": inspection.camera_wb_multipliers,
                     "as_shot_neutral": inspection.as_shot_neutral,
                     "color_matrix_1": inspection.color_matrix_1,
                     "color_matrix_2": inspection.color_matrix_2,
                 })
-                if inspection.sidecar_json:
-                    with st.expander("Companion PureRAW JSON Sidecar"):
-                        st.json(inspection.sidecar_json)
 
-            with st.expander("Pipeline Stage Contracts (C++ / Metal / Vulkan Portability)"):
-                st.json([c.to_dict() for c in STAGE_CONTRACTS])
+        with st.expander("Engine Stage Contracts"):
+            st.json([c.to_dict() for c in (ENGINE_V2_STAGE_CONTRACTS if is_v2 else STAGE_CONTRACTS)])
 
     # =========================================================================
     # TAB 2: COLOUR LABORATORY
     # =========================================================================
     with tabs[1]:
-        st.header("Colour Laboratory")
+        st.header(f"Colour Laboratory — {st.session_state.engine_mode}")
         col_ctrl, col_img = st.columns([1.0, 1.3])
-        with col_ctrl:
-            recipe.exposure.exposure_ev = st.slider("Exposure (EV)", -3.0, 3.0, float(recipe.exposure.exposure_ev), 0.05)
-            recipe.color.monochrome = st.checkbox("Monochrome luminance conversion", value=recipe.color.monochrome)
+        if is_v2:
+            with col_ctrl:
+                st.caption("Engine 2.0 uses Oklab periodic chroma lobes + neutral-ray C¹ gamut compression (no second 3×3 creative matrix).")
+                v2_recipe.exposure.ev = st.slider("User Exposure (EV)", EV_BOUNDS[0], EV_BOUNDS[1], float(v2_recipe.exposure.ev), 0.05)
+                v2_recipe.mono = st.checkbox("Monochrome (unit-sum luminance filter)", value=v2_recipe.mono)
+                v2_recipe.knee = st.slider("Gamut Compression Knee", KNEE_BOUNDS[0], KNEE_BOUNDS[1], float(v2_recipe.knee), 0.01)
 
-            c_t, c_m = st.columns(2)
-            recipe.color.temperature_shift = c_t.slider("Temp shift", -1.0, 1.0, float(recipe.color.temperature_shift), 0.02, help="Relative linear WB warm/cool shift after decoder WB.")
-            recipe.color.tint_shift = c_m.slider("Tint shift", -1.0, 1.0, float(recipe.color.tint_shift), 0.02, help="Relative green/magenta shift in linear RGB.")
+                if not v2_recipe.mono:
+                    if v2_recipe.sat < SAT_BOUNDS_COLOR[0]:
+                        v2_recipe.sat = 1.0
+                    v2_recipe.sat = st.slider("Global Saturation", SAT_BOUNDS_COLOR[0], SAT_BOUNDS_COLOR[1], float(v2_recipe.sat), 0.01)
+                    v2_recipe.shadow_fade = st.slider("Shadow Chroma Fade", SHADOW_FADE_BOUNDS[0], SHADOW_FADE_BOUNDS[1], float(v2_recipe.shadow_fade), 0.01)
+                    v2_recipe.highlight_fade = st.slider("Highlight Chroma Fade", HIGHLIGHT_FADE_BOUNDS[0], HIGHLIGHT_FADE_BOUNDS[1], float(v2_recipe.highlight_fade), 0.01)
 
-            st.markdown("**RGB Channel Gains**")
-            g1, g2, g3 = st.columns(3)
-            recipe.color.rgb_gains[0] = g1.number_input("R gain", 0.25, 4.0, float(recipe.color.rgb_gains[0]), 0.02)
-            recipe.color.rgb_gains[1] = g2.number_input("G gain", 0.25, 4.0, float(recipe.color.rgb_gains[1]), 0.02)
-            recipe.color.rgb_gains[2] = g3.number_input("B gain", 0.25, 4.0, float(recipe.color.rgb_gains[2]), 0.02)
+                    st.markdown("**Periodic Oklab Chroma Lobes (−0.08 … +0.08)**")
+                    lobe_labels = ["30° (Red)", "60° (Warm/Skin)", "110° (Yellow)", "145° (Green)", "255° (Blue)"]
+                    for i, lbl in enumerate(lobe_labels):
+                        v2_recipe.lobes[i] = st.slider(lbl, LOBE_BOUNDS[0], LOBE_BOUNDS[1], float(v2_recipe.lobes[i]), 0.005, key=f"v2_lobe_{i}")
+                else:
+                    st.caption(f"Monochrome weights (sum = {sum(v2_recipe.mono_weights):.3f}): R={v2_recipe.mono_weights[0]:.2f}, G={v2_recipe.mono_weights[1]:.2f}, B={v2_recipe.mono_weights[2]:.2f}")
 
-            if not recipe.color.monochrome:
-                recipe.color.saturation = st.slider("Saturation", -1.0, 1.0, float(recipe.color.saturation), 0.02)
-                recipe.color.vibrance = st.slider("Vibrance (luma/sat aware)", -1.0, 1.0, float(recipe.color.vibrance), 0.02)
-
-            with st.expander("Creative 3×3 Colour Matrix (Row-Major: RGB_out = RGB_in @ M.T)"):
-                st.caption("Applied in linear sRGB AFTER sensor calibration. Keep row sums near 1.0 to preserve neutral grays.")
-                for r_i, r_lbl in enumerate(["R out", "G out", "B out"]):
-                    cols = st.columns(3)
-                    for c_i, c_lbl in enumerate(["R", "G", "B"]):
-                        recipe.color.creative_matrix[r_i][c_i] = cols[c_i].number_input(
-                            f"{r_lbl}←{c_lbl}", -1.5, 2.5, float(recipe.color.creative_matrix[r_i][c_i]), 0.01,
-                            key=f"mat_{r_i}_{c_i}",
-                        )
-                if st.button("Reset Matrix to Identity"):
-                    recipe.color.creative_matrix = copy.deepcopy(IDENTITY_MATRIX_3X3)
-                    st.rerun()
-
-            if not recipe.color.monochrome:
-                with st.expander("Selective 6-Band HSL"):
-                    band_name = st.selectbox("Band", list(HSL_BANDS))
-                    b = recipe.color.selective_hsl[band_name]
-                    b.hue_shift_deg = st.slider(f"{band_name.title()} Hue (°)", -30.0, 30.0, float(b.hue_shift_deg), 1.0)
-                    b.saturation = st.slider(f"{band_name.title()} Saturation", -1.0, 1.0, float(b.saturation), 0.05)
-                    b.luminance = st.slider(f"{band_name.title()} Luminance", -0.5, 0.5, float(b.luminance), 0.02)
-
-        with col_img:
-            updated_res = pipeline.process_linear_array(
-                decoded_ref.linear_rgb if decoded_ref else _make_synthetic_test_linear(),
-                recipe=recipe,
-                decoder_info=render_res.decoder_info,
-                preview_max_edge=preview_res if decoded_ref else None,
-            )
-            st.image(srgb_float_to_uint8(updated_res.srgb), caption=f"Experimental Render ({updated_res.total_duration_ms:.1f} ms)", width="stretch")
-            st.pyplot(_plot_histograms(updated_res.srgb), clear_figure=True)
+            with col_img:
+                v2_res = render_active_v2(v2_recipe)
+                st.image(srgb_float_to_uint8(v2_res.srgb), caption=f"{v2_recipe.profile_name} · {v2_res.render_time_ms:.1f} ms (float32 tiled)", width="stretch")
+                st.pyplot(_plot_histograms(v2_res.srgb), clear_figure=True)
+        else:
+            with col_ctrl:
+                legacy_recipe.exposure.exposure_ev = st.slider("Exposure (EV)", -3.0, 3.0, float(legacy_recipe.exposure.exposure_ev), 0.05)
+                legacy_recipe.color.monochrome = st.checkbox("Monochrome", value=legacy_recipe.color.monochrome)
+                legacy_recipe.color.temperature_shift = st.slider("Temp shift", -1.0, 1.0, float(legacy_recipe.color.temperature_shift), 0.02)
+                legacy_recipe.color.tint_shift = st.slider("Tint shift", -1.0, 1.0, float(legacy_recipe.color.tint_shift), 0.02)
+                if not legacy_recipe.color.monochrome:
+                    legacy_recipe.color.saturation = st.slider("Saturation", -1.0, 1.0, float(legacy_recipe.color.saturation), 0.02)
+                    legacy_recipe.color.vibrance = st.slider("Vibrance", -1.0, 1.0, float(legacy_recipe.color.vibrance), 0.02)
+            with col_img:
+                leg_res = render_active_legacy(legacy_recipe)
+                st.image(srgb_float_to_uint8(leg_res.srgb), caption=f"Legacy V0.6 · {leg_res.total_duration_ms:.1f} ms", width="stretch")
+                st.pyplot(_plot_histograms(leg_res.srgb), clear_figure=True)
 
     # =========================================================================
     # TAB 3: TONE LABORATORY
     # =========================================================================
     with tabs[2]:
-        st.header("Tone Laboratory")
+        st.header(f"Tone Laboratory — {st.session_state.engine_mode}")
         tc_l, tc_r = st.columns([1.0, 1.3])
-        with tc_l:
-            recipe.tone.black_point = st.slider("Black point", 0.0, 0.15, float(recipe.tone.black_point), 0.005)
-            recipe.tone.white_point = st.slider("White point", 0.85, 1.0, float(recipe.tone.white_point), 0.005)
-            recipe.tone.shadows = st.slider("Shadows (lift / depth)", -0.5, 0.5, float(recipe.tone.shadows), 0.02)
-            recipe.tone.midtone_contrast = st.slider("Midtone contrast", -0.5, 0.5, float(recipe.tone.midtone_contrast), 0.02)
-            recipe.tone.highlight_compression = st.slider("Highlight compression", 0.0, 1.0, float(recipe.tone.highlight_compression), 0.02)
-            recipe.tone.highlight_shoulder = st.slider("Highlight shoulder knee", 0.55, 0.95, float(recipe.tone.highlight_shoulder), 0.02)
-            recipe.tone.s_curve_strength = st.slider("Photographic S-curve", 0.0, 0.5, float(recipe.tone.s_curve_strength), 0.02)
-            show_clip = st.checkbox("Overlay highlight (red) & shadow (blue) clipping", value=False)
-            st.pyplot(_plot_tone_curve(recipe), clear_figure=True)
+        if is_v2:
+            with tc_l:
+                v2_recipe.tone.grey = st.slider("Middle-Grey Placement (g)", TONE_BOUNDS["grey"][0], TONE_BOUNDS["grey"][1], float(v2_recipe.tone.grey), 0.005)
+                v2_recipe.tone.slope = st.slider("Midtone Log Slope (s)", TONE_BOUNDS["slope"][0], TONE_BOUNDS["slope"][1], float(v2_recipe.tone.slope), 0.01)
+                v2_recipe.tone.toe = st.slider("Shadow Toe Exponent (p)", TONE_BOUNDS["toe"][0], TONE_BOUNDS["toe"][1], float(v2_recipe.tone.toe), 0.01)
+                v2_recipe.tone.shoulder = st.slider("Highlight Shoulder Exponent (h)", TONE_BOUNDS["shoulder"][0], TONE_BOUNDS["shoulder"][1], float(v2_recipe.tone.shoulder), 0.02)
+                show_clip_v2 = st.checkbox("Overlay display clipping (red/blue)", value=False, key="v2_clip")
 
-        with tc_r:
-            tone_res = pipeline.process_linear_array(
-                decoded_ref.linear_rgb if decoded_ref else _make_synthetic_test_linear(),
-                recipe=recipe,
-                decoder_info=render_res.decoder_info,
-                preview_max_edge=preview_res if decoded_ref else None,
-            )
-            display_arr = render_clipping_overlay(tone_res.srgb) if show_clip else tone_res.srgb
-            st.image(srgb_float_to_uint8(display_arr), caption=f"Tone Render ({tone_res.total_duration_ms:.1f} ms)", width="stretch")
-            c1, c2 = st.columns(2)
-            c1.metric("Highlight Clipped (≥ 99.6%)", f"{tone_res.clipping.highlight_clipped_pct:.3f}%")
-            c2.metric("Shadow Clipped (≤ 0.4%)", f"{tone_res.clipping.shadow_clipped_pct:.3f}%")
+                grey_srgb = float(srgb_encode_v2(np.array([v2_recipe.tone.grey], dtype=np.float64), dtype=np.float64)[0])
+                st.metric("18% Scene Grey → Display sRGB Code", f"{grey_srgb:.4f} ({int(round(grey_srgb * 255))}/255)")
+                st.pyplot(_plot_v2_tone_curve(v2_recipe), clear_figure=True)
+            with tc_r:
+                v2_res = render_active_v2(v2_recipe)
+                disp = render_clipping_overlay(v2_res.srgb) if show_clip_v2 else v2_res.srgb
+                clip = compute_clipping_stats(v2_res.srgb)
+                st.image(srgb_float_to_uint8(disp), caption=f"V2 C¹ Tone Render · {v2_res.render_time_ms:.1f} ms", width="stretch")
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Display Highlight ≥99.6%", f"{clip.highlight_clipped_pct:.3f}%")
+                c2.metric("Display Shadow ≤0.4%", f"{clip.shadow_clipped_pct:.3f}%")
+                c3.metric("Nonpositive-Y Pixels", f"{v2_res.nonpositive_y_count}")
+        else:
+            with tc_l:
+                legacy_recipe.tone.black_point = st.slider("Black point", 0.0, 0.15, float(legacy_recipe.tone.black_point), 0.005)
+                legacy_recipe.tone.white_point = st.slider("White point", 0.85, 1.0, float(legacy_recipe.tone.white_point), 0.005)
+                legacy_recipe.tone.shadows = st.slider("Shadows", -0.5, 0.5, float(legacy_recipe.tone.shadows), 0.02)
+                legacy_recipe.tone.midtone_contrast = st.slider("Midtone contrast", -0.5, 0.5, float(legacy_recipe.tone.midtone_contrast), 0.02)
+                legacy_recipe.tone.highlight_compression = st.slider("Highlight compression", 0.0, 1.0, float(legacy_recipe.tone.highlight_compression), 0.02)
+                legacy_recipe.tone.s_curve_strength = st.slider("S-curve", 0.0, 0.5, float(legacy_recipe.tone.s_curve_strength), 0.02)
+                st.pyplot(_plot_legacy_tone_curve(legacy_recipe), clear_figure=True)
+            with tc_r:
+                leg_res = render_active_legacy(legacy_recipe)
+                st.image(srgb_float_to_uint8(leg_res.srgb), caption=f"Legacy V0.6 Tone · {leg_res.total_duration_ms:.1f} ms", width="stretch")
 
     # =========================================================================
     # TAB 4: TEXTURE LABORATORY
     # =========================================================================
     with tabs[3]:
-        st.header("Texture Laboratory")
-        st.caption("Different LibRaw demosaicing algorithms (AHD, DCB, DHT, PPG, VNG, LINEAR) exhibit distinct edge sharpness, zipper artifacts, false colour, and noise texture.")
+        st.header(f"Texture Laboratory — {st.session_state.engine_mode}")
         tx_l, tx_r = st.columns([1.0, 1.4])
-        with tx_l:
-            algos = list(DEMOSAIC_ALGORITHMS.keys())
-            cur_idx = algos.index(recipe.decoder.demosaic_algorithm) if recipe.decoder.demosaic_algorithm in algos else 0
-            recipe.decoder.demosaic_algorithm = st.selectbox("LibRaw Demosaic Algorithm", algos, index=cur_idx)
-            recipe.detail.sharpening_amount = st.slider("Minimal luminance sharpening", 0.0, 1.0, float(recipe.detail.sharpening_amount), 0.02)
-            recipe.detail.sharpening_radius = st.slider("Sharpening radius (px)", 0.5, 2.5, float(recipe.detail.sharpening_radius), 0.1)
-            recipe.detail.luminance_nr = st.slider("Luminance NR (bilateral)", 0.0, 1.0, float(recipe.detail.luminance_nr), 0.02)
-            recipe.detail.chroma_nr = st.slider("Chroma NR (Cb/Cr only)", 0.0, 1.0, float(recipe.detail.chroma_nr), 0.02)
-            recipe.detail.grain_amount = st.slider("Deterministic grain", 0.0, 1.0, float(recipe.detail.grain_amount), 0.02)
-            recipe.detail.grain_seed = int(st.number_input("Grain seed", 0, 999999, int(recipe.detail.grain_seed), 1))
+        if is_v2:
+            with tx_l:
+                st.info("Per ENGINE_SPEC.md §5, all V2 default profiles use AHD with zero added grain, zero sharpening, and zero spatial NR.")
+                v2_recipe.optional_texture.flat_chroma_nr_enabled = st.checkbox(
+                    "Experimental §5 flat-region chroma NR (10% blend, σ=0.7px)",
+                    value=v2_recipe.optional_texture.flat_chroma_nr_enabled,
+                )
+                v2_recipe.optional_texture.subtle_sharpen_enabled = st.checkbox(
+                    "Experimental §5 subtle edge sharpen (8%, ±1/255 cap, Y'≥0.10)",
+                    value=v2_recipe.optional_texture.subtle_sharpen_enabled,
+                )
+                crop_x = st.slider("100% Crop X", 0.0, 1.0, 0.5, 0.02, key="v2_cx")
+                crop_y = st.slider("100% Crop Y", 0.0, 1.0, 0.5, 0.02, key="v2_cy")
+                crop_sz = st.select_slider("Crop size (native px)", options=[256, 384, 512], value=384, key="v2_csz")
+            with tx_r:
+                full_v2_base = render_active_v2(
+                    copy.deepcopy(v2_recipe),
+                    full_res=True,
+                )
+                no_tex = copy.deepcopy(v2_recipe)
+                no_tex.optional_texture.flat_chroma_nr_enabled = False
+                no_tex.optional_texture.subtle_sharpen_enabled = False
+                full_v2_clean = render_active_v2(no_tex, full_res=True)
 
-            st.markdown("**Synchronized 100% Crop Center**")
-            crop_x = st.slider("Crop X", 0.0, 1.0, 0.5, 0.02)
-            crop_y = st.slider("Crop Y", 0.0, 1.0, 0.5, 0.02)
-            crop_sz = st.select_slider("Crop size (native px)", options=[256, 384, 512], value=384)
-
-        with tx_r:
-            full_linear = (
-                pipeline.get_decoded(active_dng, assumptions=recipe.decoder, half_size=False).linear_rgb
-                if active_dng is not None
-                else _make_synthetic_test_linear()
-            )
-            crop_lin, box = extract_100_percent_crop(full_linear, crop_x, crop_y, crop_size=crop_sz)
-            crop_res = pipeline.process_linear_array(crop_lin, recipe=recipe, preview_max_edge=None)
-            cc1, cc2 = st.columns(2)
-            cc1.image(srgb_float_to_uint8(crop_res.reference_srgb), caption=f"Reference 100% Crop {box}", width="stretch")
-            cc2.image(srgb_float_to_uint8(crop_res.srgb), caption=f"Experimental 100% Crop ({recipe.decoder.demosaic_algorithm})", width="stretch")
+                c_clean, box = extract_100_percent_crop(full_v2_clean.srgb, crop_x, crop_y, crop_size=crop_sz)
+                c_exp, _ = extract_100_percent_crop(full_v2_base.srgb, crop_x, crop_y, crop_size=crop_sz)
+                cc1, cc2 = st.columns(2)
+                cc1.image(srgb_float_to_uint8(c_clean), caption=f"Baseline (Zero Spatial Processing) {box}", width="stretch")
+                cc2.image(srgb_float_to_uint8(c_exp), caption=f"Active V2 Render {box}", width="stretch")
+        else:
+            with tx_l:
+                algos = list(DEMOSAIC_ALGORITHMS.keys())
+                cur_idx = algos.index(legacy_recipe.decoder.demosaic_algorithm) if legacy_recipe.decoder.demosaic_algorithm in algos else 0
+                legacy_recipe.decoder.demosaic_algorithm = st.selectbox("LibRaw Demosaic", algos, index=cur_idx)
+                legacy_recipe.detail.sharpening_amount = st.slider("Sharpening", 0.0, 1.0, float(legacy_recipe.detail.sharpening_amount), 0.02)
+                legacy_recipe.detail.luminance_nr = st.slider("Luminance NR", 0.0, 1.0, float(legacy_recipe.detail.luminance_nr), 0.02)
+                legacy_recipe.detail.chroma_nr = st.slider("Chroma NR", 0.0, 1.0, float(legacy_recipe.detail.chroma_nr), 0.02)
+                legacy_recipe.detail.grain_amount = st.slider("Grain", 0.0, 1.0, float(legacy_recipe.detail.grain_amount), 0.02)
+                crop_x = st.slider("100% Crop X", 0.0, 1.0, 0.5, 0.02)
+                crop_y = st.slider("100% Crop Y", 0.0, 1.0, 0.5, 0.02)
+            with tx_r:
+                full_leg = render_active_legacy(legacy_recipe, full_res=True)
+                c_ref, box = extract_100_percent_crop(full_leg.reference_srgb, crop_x, crop_y, crop_size=384)
+                c_exp, _ = extract_100_percent_crop(full_leg.srgb, crop_x, crop_y, crop_size=384)
+                cc1, cc2 = st.columns(2)
+                cc1.image(srgb_float_to_uint8(c_ref), caption=f"Legacy Reference {box}", width="stretch")
+                cc2.image(srgb_float_to_uint8(c_exp), caption=f"Legacy Experimental {box}", width="stretch")
 
     # =========================================================================
-    # TAB 5: COMPARISON & EVALUATION WORKSPACE
+    # TAB 5: COMPARISON & BLIND A/B WORKSPACE
     # =========================================================================
     with tabs[4]:
-        st.header("Comparison & Evaluation Workspace")
-        cmp_mode = st.radio(
-            "Comparison Mode",
-            ["Reference vs Experimental", "Blind Randomized A/B", "External Reference JPEG/HEIC"],
-            horizontal=True,
-        )
+        st.header("Comparison Workspace")
+        candidate_options = [
+            "V2: Active Recipe",
+            "V2: PureRAW Neutral",
+            "V2: PureRAW Signature",
+            "V2: PureRAW Monochrome",
+            "Legacy V0.6: Active Recipe",
+            "Imported Camera JPEG Reference",
+        ]
+        c_sel_a, c_sel_b, c_mode = st.columns([1.2, 1.2, 1.0])
+        left_choice = c_sel_a.selectbox("Left Candidate", candidate_options, index=1)
+        right_choice = c_sel_b.selectbox("Right Candidate", candidate_options, index=2)
+        blind_mode = c_mode.checkbox("Blind Randomized A/B", value=False)
 
-        cur_res = pipeline.process_linear_array(
-            decoded_ref.linear_rgb if decoded_ref else _make_synthetic_test_linear(),
-            recipe=recipe,
-            decoder_info=render_res.decoder_info,
-            preview_max_edge=preview_res if decoded_ref else None,
-        )
-
-        if cmp_mode == "Reference vs Experimental":
-            c_left, c_right = st.columns(2)
-            c_left.image(srgb_float_to_uint8(cur_res.reference_srgb), caption="Reference Linear→sRGB", width="stretch")
-            c_right.image(srgb_float_to_uint8(cur_res.srgb), caption=f"Experimental ({recipe.profile_name})", width="stretch")
-            align = compare_aligned_images(cur_res.reference_srgb, cur_res.srgb)
-            st.caption(
-                f"Aligned diff — MAE: {align.mae} · RMSE: {align.rmse} · Max |Δ|: {align.max_abs_diff} · "
-                f"Render: {cur_res.total_duration_ms:.1f} ms"
-            )
-        elif cmp_mode == "Blind Randomized A/B":
-            assignment = create_blind_ab_assignment(st.session_state.blind_seed)
-            img_a = cur_res.reference_srgb if assignment["A"] == "reference" else cur_res.srgb
-            img_b = cur_res.reference_srgb if assignment["B"] == "reference" else cur_res.srgb
-            ba, bb = st.columns(2)
-            ba.image(srgb_float_to_uint8(img_a), caption="Candidate A", width="stretch")
-            bb.image(srgb_float_to_uint8(img_b), caption="Candidate B", width="stretch")
-            pref = st.radio("Human aesthetic preference", ["A", "B", "Tie"], horizontal=True)
-            note_txt = st.text_input("Observation notes (saved to workspace/notes/)")
-            b1, b2, b3 = st.columns(3)
-            if b1.button("Record Preference"):
-                saved = save_preference_note(
-                    NOTES_DIR,
-                    selected_label,
-                    source_sha,
-                    assignment,
-                    pref,
-                    recipe.profile_name,
-                    note_txt,
-                )
-                st.session_state.blind_revealed = True
-                st.success(f"Saved note to {saved.name}")
-            if b2.button("Reveal Identities"):
-                st.session_state.blind_revealed = True
-            if b3.button("Re-randomize"):
-                st.session_state.blind_seed += 1
-                st.session_state.blind_revealed = False
-                st.rerun()
-            if st.session_state.blind_revealed:
-                st.info(f"Candidate A = **{assignment['A']}** · Candidate B = **{assignment['B']}**")
-        else:
-            st.caption(f"Optional external JPEG/PNG/TIFF{'/HEIC' if HEIF_AVAILABLE else ''} reference comparison.")
-            up_ref = st.file_uploader("Upload reference JPEG / HEIC", type=["jpg", "jpeg", "png", "heic", "heif"])
+        ref_img_arr: np.ndarray | None = None
+        if "Imported Camera JPEG Reference" in (left_choice, right_choice):
+            up_ref = st.file_uploader("Upload camera JPEG / HEIC reference", type=["jpg", "jpeg", "png", "heic", "heif"])
             if up_ref is not None:
                 REF_JPEGS_DIR.mkdir(parents=True, exist_ok=True)
-                ref_path = REF_JPEGS_DIR / up_ref.name
-                ref_path.write_bytes(up_ref.getvalue())
+                (REF_JPEGS_DIR / up_ref.name).write_bytes(up_ref.getvalue())
             refs = _list_reference_images()
             if refs:
                 ref_pick = st.selectbox("Reference image", [p.name for p in refs])
-                ref_arr, ref_meta = load_reference_image(REF_JPEGS_DIR / ref_pick)
-                e1, e2 = st.columns(2)
-                e1.image(srgb_float_to_uint8(ref_arr), caption=f"Imported Reference ({ref_meta['width']}×{ref_meta['height']})", width="stretch")
-                e2.image(srgb_float_to_uint8(cur_res.srgb), caption=f"PureRAW Lab ({cur_res.output_width}×{cur_res.output_height})", width="stretch")
-                align = compare_aligned_images(ref_arr, cur_res.srgb)
-                if not align.comparable:
+                ref_img_arr, _ = load_reference_image(REF_JPEGS_DIR / ref_pick)
+
+        def build_candidate(choice: str) -> tuple[np.ndarray | None, str]:
+            if choice == "V2: Active Recipe":
+                r = render_active_v2(v2_recipe)
+                return r.srgb, f"V2 Active ({v2_recipe.profile_name}) · {r.render_time_ms:.1f} ms"
+            if choice == "V2: PureRAW Neutral":
+                rec = copy.deepcopy(v2_profiles["PureRAW Neutral"])
+                rec.exposure.ev = v2_recipe.exposure.ev
+                r = render_active_v2(rec)
+                return r.srgb, f"V2 Neutral · {r.render_time_ms:.1f} ms"
+            if choice == "V2: PureRAW Signature":
+                rec = copy.deepcopy(v2_profiles["PureRAW Signature"])
+                rec.exposure.ev = v2_recipe.exposure.ev
+                r = render_active_v2(rec)
+                return r.srgb, f"V2 Signature · {r.render_time_ms:.1f} ms"
+            if choice == "V2: PureRAW Monochrome":
+                rec = copy.deepcopy(v2_profiles["PureRAW Monochrome"])
+                rec.exposure.ev = v2_recipe.exposure.ev
+                r = render_active_v2(rec)
+                return r.srgb, f"V2 Monochrome · {r.render_time_ms:.1f} ms"
+            if choice == "Legacy V0.6: Active Recipe":
+                r = render_active_legacy(legacy_recipe)
+                return r.srgb, f"Legacy V0.6 ({legacy_recipe.profile_name}) · {r.total_duration_ms:.1f} ms"
+            return ref_img_arr, "Imported Camera Reference"
+
+        img_left, lbl_left = build_candidate(left_choice)
+        img_right, lbl_right = build_candidate(right_choice)
+
+        if img_left is not None and img_right is not None:
+            if blind_mode:
+                assignment = create_blind_ab_assignment(st.session_state.blind_seed)
+                show_a = img_left if assignment["A"] == "reference" else img_right
+                show_b = img_right if assignment["A"] == "reference" else img_left
+                actual_a = left_choice if assignment["A"] == "reference" else right_choice
+                actual_b = right_choice if assignment["A"] == "reference" else left_choice
+                ba, bb = st.columns(2)
+                ba.image(srgb_float_to_uint8(show_a), caption="Candidate A", width="stretch")
+                bb.image(srgb_float_to_uint8(show_b), caption="Candidate B", width="stretch")
+                pref = st.radio("Preference", ["A", "B", "Tie"], horizontal=True)
+                note_txt = st.text_input("Notes (saved to workspace/notes/)")
+                b1, b2, b3 = st.columns(3)
+                if b1.button("Record Blind Vote"):
+                    saved = save_preference_note(
+                        NOTES_DIR, selected_label, source_sha,
+                        {"A": actual_a, "B": actual_b}, pref,
+                        f"{actual_a} vs {actual_b}", note_txt,
+                    )
+                    st.session_state.blind_revealed = True
+                    st.success(f"Saved {saved.name}")
+                if b2.button("Reveal"):
+                    st.session_state.blind_revealed = True
+                if b3.button("Re-randomize"):
+                    st.session_state.blind_seed += 1
+                    st.session_state.blind_revealed = False
+                    st.rerun()
+                if st.session_state.blind_revealed:
+                    st.info(f"A = **{actual_a}** · B = **{actual_b}**")
+            else:
+                ca, cb = st.columns(2)
+                ca.image(srgb_float_to_uint8(img_left), caption=lbl_left, width="stretch")
+                cb.image(srgb_float_to_uint8(img_right), caption=lbl_right, width="stretch")
+                align = compare_aligned_images(img_left, img_right)
+                if align.comparable:
+                    st.caption(f"Aligned numeric difference — MAE: {align.mae} · RMSE: {align.rmse} · Max |Δ|: {align.max_abs_diff}")
+                else:
                     for w in align.warnings:
                         st.warning(w)
-                else:
-                    st.caption(f"MAE: {align.mae} · RMSE: {align.rmse}")
-            else:
-                st.info("Upload an iPhone or PureRAW reference JPEG above to compare side by side.")
-
-        with st.expander("Pixel Sampler & ROI Mean / Std"):
-            h, w = cur_res.srgb.shape[:2]
-            px = st.slider("Sample X", 0, max(0, w - 1), w // 2)
-            py = st.slider("Sample Y", 0, max(0, h - 1), h // 2)
-            roi_r = st.slider("ROI half-size (px)", 4, 64, 16)
-            p_info = sample_pixel(cur_res.srgb, px, py)
-            r_stats = compute_roi_stats(cur_res.srgb, px - roi_r, py - roi_r, px + roi_r, py + roi_r)
-            st.json({"pixel": p_info, "roi": r_stats.to_dict()})
+        else:
+            st.info("Upload a camera JPEG reference to compare against Engine 2.0 or Legacy V0.6.")
 
     # =========================================================================
-    # TAB 6: SCIENTIFIC CALIBRATION FOUNDATION
+    # TAB 6: CALIBRATION & REFERENCE FITTING (ENGINE_SPEC §2 + REFERENCE_FITTING.md)
     # =========================================================================
     with tabs[5]:
-        st.header("Scientific Calibration Foundation")
+        st.header("Scientific Calibration & Reference Fitting")
         st.caption(
-            "Reference illuminant: D65 (CIE 1931 2°) · Working space: Linear sRGB · Metric: CIEDE2000 (colour-science). "
-            "Requires known measured reference chart values — never fabricates calibrated camera profiles."
+            "Explicitly separates decoder-relative residual colour correction, sensor-space calibration, "
+            "training vs held-out chart error, and creative photographic preference. Identity residual remains active until qualified."
         )
-        chart_json = st.file_uploader("Import known reference colour-chart JSON", type=["json"])
-        g1, g2, g3, g4 = st.columns(4)
-        gx0 = g1.slider("Chart X0", 0.0, 0.9, 0.1, 0.02)
-        gy0 = g2.slider("Chart Y0", 0.0, 0.9, 0.33, 0.02)
-        gx1 = g3.slider("Chart X1", 0.1, 1.0, 0.9, 0.02)
-        gy1 = g4.slider("Chart Y1", 0.1, 1.0, 0.66, 0.02)
-        r_cnt = st.number_input("Chart rows", 1, 8, 4)
-        c_cnt = st.number_input("Chart cols", 1, 12, 6)
 
-        if chart_json is not None:
-            CALIBRATION_DIR.mkdir(parents=True, exist_ok=True)
-            chart_path = CALIBRATION_DIR / chart_json.name
-            chart_path.write_bytes(chart_json.getvalue())
-            try:
-                specs = load_reference_chart_json(chart_path)
-                src_lin = decoded_ref.linear_rgb if decoded_ref is not None else _make_synthetic_test_linear()
-                sampled = sample_grid_patches(src_lin, (gx0, gy0, gx1, gy1), rows=int(r_cnt), cols=int(c_cnt))
-                cal_report = run_calibration_evaluation(
-                    sampled,
-                    specs,
-                    camera_model=inspection.model if inspection else "Synthetic",
-                    source_sha256=source_sha,
-                )
-                m1, m2, m3, m4 = st.columns(4)
-                m1.metric("Mean ΔE2000 Before", f"{cal_report.mean_delta_e2000_before:.2f}")
-                m2.metric("Mean ΔE2000 After", f"{cal_report.mean_delta_e2000_after:.2f}")
-                m3.metric("Max ΔE2000 Before", f"{cal_report.max_delta_e2000_before:.2f}")
-                m4.metric("Max ΔE2000 After", f"{cal_report.max_delta_e2000_after:.2f}")
-                st.json({
-                    "wb_neutral_gains": cal_report.wb_neutral_gains,
-                    "fitted_matrix_3x3": cal_report.fitted_matrix_3x3,
-                })
-                if st.button("Export Calibration Report JSON"):
-                    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-                    out_cal = CALIBRATION_DIR / f"calibration-{ts}.json"
-                    out_cal.write_text(cal_report.to_json(), encoding="utf-8")
-                    st.success(f"Saved {out_cal}")
-            except Exception as exc:
-                st.error(f"Calibration evaluation error: {exc}")
-        else:
-            st.info(
-                "Upload a measured reference chart JSON (`{\"illuminant\": \"D65\", \"patches\": [{\"name\": ..., \"srgb\": [r,g,b], \"is_neutral\": bool}]}`) "
-                "to evaluate white balance, fit a 3×3 CCM, and measure CIEDE2000 patch errors."
+        sub_cal, sub_fit = st.tabs(["Decoder-Relative Residual Matrix (Train vs Held-Out)", "Paired-Reference Look Fitting (fit_pairs)"])
+
+        with sub_cal:
+            st.markdown(
+                "Upload separate **Training Chart JSON** and **Held-Out Chart JSON** (`{\"measured_rec2020\": [[...]], \"target_rec2020\": [[...]], \"neutral_mask\": [bool, ...]}`) "
+                "to run `fit_residual_matrix_rec2020` with Huber(δ=0.02) + 0.001·‖D‖² regularization and provisional qualification gating."
             )
+            c_tr, c_ho = st.columns(2)
+            tr_file = c_tr.file_uploader("Training split chart JSON", type=["json"], key="v2_tr_cal")
+            ho_file = c_ho.file_uploader("Independent held-out chart JSON", type=["json"], key="v2_ho_cal")
+            if tr_file is not None and ho_file is not None:
+                try:
+                    tr_d = json.loads(tr_file.getvalue().decode("utf-8"))
+                    ho_d = json.loads(ho_file.getvalue().decode("utf-8"))
+                    cal = fit_residual_matrix_rec2020(
+                        tr_d["measured_rec2020"],
+                        tr_d["target_rec2020"],
+                        ho_d["measured_rec2020"],
+                        ho_d["target_rec2020"],
+                        train_neutral_mask=tr_d.get("neutral_mask"),
+                        heldout_neutral_mask=ho_d.get("neutral_mask"),
+                        camera_model=inspection.model if inspection else "Uploaded",
+                    )
+                    m1, m2, m3, m4 = st.columns(4)
+                    m1.metric("Held-Out Mean ΔE00 (ID)", f"{cal.heldout_identity.mean_de00:.2f}")
+                    m2.metric("Held-Out Mean ΔE00 (Fit)", f"{cal.heldout_fitted.mean_de00:.2f}")
+                    m3.metric("Condition Number", f"{cal.condition_number:.3f}")
+                    m4.metric("Qualified?", "YES" if cal.qualified_for_activation else "NO (Keep Identity)")
+                    for note in cal.qualification_notes:
+                        st.caption(f"• {note}")
+                    st.json(cal.to_dict())
+                except Exception as exc:
+                    st.error(f"Residual calibration failed: {exc}")
+
+        with sub_fit:
+            st.markdown(
+                "Upload a pre-aligned, masked tile archive (`.npz` with `scene_rgb`, `target_linear`, `scene_ids` plus optional `heldout_scene_rgb`, `heldout_target_linear`) "
+                "per `research/engine-v2/REFERENCE_FITTING.md`."
+            )
+            fit_mode = st.radio("Fitting scope", ["Tone + Colour (10 params)", "Tone Only (4 params)"], horizontal=True)
+            npz_up = st.file_uploader("Upload prepared tiles (.npz)", type=["npz"], key="v2_fit_npz")
+            if npz_up is not None:
+                try:
+                    import io
+
+                    with np.load(io.BytesIO(npz_up.getvalue()), allow_pickle=False) as d:
+                        fitted_rec, fit_rep = fit_pairs_v2(
+                            d["scene_rgb"],
+                            d["target_linear"],
+                            d["scene_ids"],
+                            v2_profiles["PureRAW Neutral"],
+                            fit_color=(fit_mode.startswith("Tone +")),
+                            heldout_scene_rgb=d["heldout_scene_rgb"] if "heldout_scene_rgb" in d else None,
+                            heldout_target_linear=d["heldout_target_linear"] if "heldout_target_linear" in d else None,
+                        )
+                    st.success(f"Fit complete ({fit_rep.mode}): Mean Oklab {fit_rep.mean_oklab_before:.6f} → {fit_rep.mean_oklab_after:.6f}")
+                    st.json(json.loads(fit_rep.to_json()))
+                except Exception as exc:
+                    st.error(f"Pair fitting failed: {exc}")
 
     # =========================================================================
-    # TAB 7: RECIPES & FULL-RESOLUTION EXPORT
+    # TAB 7: RECIPES & COLOUR-MANAGED FULL-RESOLUTION EXPORT
     # =========================================================================
     with tabs[6]:
-        st.header("Portable Recipes & Full-Resolution Export")
-        recipe.profile_name = st.text_input("Profile / recipe name", value=recipe.profile_name)
-        recipe.description = st.text_area("Description", value=recipe.description, height=70)
+        st.header(f"Recipes & Export — {st.session_state.engine_mode}")
+        if is_v2:
+            v2_recipe.profile_name = st.text_input("V2 Profile Name", value=v2_recipe.profile_name)
+            rc1, rc2 = st.columns(2)
+            if rc1.button("Save V2 Recipe JSON to workspace/recipes/"):
+                RECIPES_DIR.mkdir(parents=True, exist_ok=True)
+                safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in v2_recipe.profile_name).strip("_") or "v2_recipe"
+                out_r = RECIPES_DIR / f"{safe}.v2.json"
+                v2_recipe.save(out_r)
+                st.success(f"Saved {out_r}")
+            up_v2 = rc2.file_uploader("Import V2 Recipe JSON", type=["json"], key="import_v2_json")
+            if up_v2 is not None:
+                try:
+                    st.session_state.v2_recipe = EngineV2Recipe.from_json(up_v2.getvalue().decode("utf-8"))
+                    st.success("Imported & validated PureRAW-engine-2.0-r1 recipe!")
+                    st.rerun()
+                except V2ValidationError as exc:
+                    st.error(f"Rejected invalid V2 recipe: {exc}")
 
-        rc1, rc2, rc3 = st.columns(3)
-        if rc1.button("Save Recipe JSON to workspace/recipes/"):
-            RECIPES_DIR.mkdir(parents=True, exist_ok=True)
-            safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in recipe.profile_name).strip("_") or "recipe"
-            out_r = RECIPES_DIR / f"{safe}.json"
-            recipe.save(out_r)
-            st.success(f"Saved {out_r}")
-        if rc2.button("Duplicate Recipe"):
-            st.session_state.recipe = recipe.duplicate(f"{recipe.profile_name} Copy")
-            st.rerun()
-        up_recipe = rc3.file_uploader("Import Recipe JSON", type=["json"])
-        if up_recipe is not None:
-            try:
-                st.session_state.recipe = LabRecipe.from_json(up_recipe.getvalue().decode("utf-8"))
-                st.success("Imported recipe!")
-                st.rerun()
-            except Exception as exc:
-                st.error(f"Invalid recipe JSON: {exc}")
+            st.divider()
+            st.subheader("Full-Resolution Tiled Colour-Managed Export (256 rows/tile)")
+            fmt_v2 = st.selectbox("Output format", ["sRGB JPEG (q95, 4:4:4, ICC)", "16-bit sRGB TIFF (ICC reference)"])
+            if st.button("Render & Export Full Resolution (Engine 2.0)", type="primary"):
+                OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+                ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                stem = active_dng.stem if active_dng else "synthetic_chart"
+                full_v2 = render_active_v2(v2_recipe, full_res=True)
+                if "JPEG" in fmt_v2:
+                    out_img = export_jpeg(full_v2.srgb, OUTPUTS_DIR / f"{stem}-v2-{ts}.jpg", quality=95, protected_source=active_dng)
+                else:
+                    out_img = export_tiff_16bit(full_v2.srgb, OUTPUTS_DIR / f"{stem}-v2-{ts}.tif", protected_source=active_dng)
+                out_diag = export_v2_render_diagnostics(
+                    full_v2,
+                    v2_recipe,
+                    source_sha,
+                    OUTPUTS_DIR / f"{stem}-v2-{ts}.diagnostics.json",
+                    sensor_clipping=decoded_v2.sensor_clipping_pct if decoded_v2 else None,
+                )
+                st.success(
+                    f"Exported {full_v2.output_width}×{full_v2.output_height} in {full_v2.render_time_ms:.1f} ms → "
+                    f"`{out_img.name}` + `{out_diag.name}`"
+                )
 
-        st.divider()
-        st.subheader("Full-Resolution Colour-Managed Export")
-        export_fmt = st.selectbox("Output format", ["sRGB JPEG (quality 95)", "16-bit sRGB TIFF", "sRGB PNG"])
-        jpeg_q = st.slider("JPEG quality", 80, 100, 95) if "JPEG" in export_fmt else 95
-
-        if st.button("Render & Export Full Resolution", type="primary"):
-            OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
-            ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            stem = active_dng.stem if active_dng else "synthetic_chart"
-            full_res = (
-                pipeline.render_dng(active_dng, recipe=recipe, preview_max_edge=None)
-                if active_dng is not None
-                else pipeline.process_linear_array(_make_synthetic_test_linear(), recipe=recipe, preview_max_edge=None)
-            )
-            if "JPEG" in export_fmt:
-                out_img = export_jpeg(full_res.srgb, OUTPUTS_DIR / f"{stem}-{ts}.jpg", quality=jpeg_q, protected_source=active_dng)
-            elif "TIFF" in export_fmt:
-                out_img = export_tiff_16bit(full_res.srgb, OUTPUTS_DIR / f"{stem}-{ts}.tif", protected_source=active_dng)
-            else:
-                out_img = export_png(full_res.srgb, OUTPUTS_DIR / f"{stem}-{ts}.png", protected_source=active_dng)
-            out_diag = export_render_diagnostics(full_res, recipe, source_sha, OUTPUTS_DIR / f"{stem}-{ts}.diagnostics.json")
-            st.success(
-                f"Exported {full_res.output_width}×{full_res.output_height} in {full_res.total_duration_ms:.1f} ms → "
-                f"`{out_img.name}` + `{out_diag.name}`"
-            )
-
-        with st.expander("Current Portable Recipe JSON (schema v1)"):
-            st.code(recipe.to_json(), language="json")
-        with st.expander("Advisory Swift ProcessingRecipe Correspondence (Read-Only)"):
-            st.json(recipe.to_swift_compatible_summary())
+            with st.expander("Current PureRAW-engine-2.0-r1 Recipe JSON"):
+                st.code(v2_recipe.to_json(), language="json")
+        else:
+            legacy_recipe.profile_name = st.text_input("Legacy Profile Name", value=legacy_recipe.profile_name)
+            if st.button("Render & Export Full Resolution (Legacy V0.6)", type="primary"):
+                OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+                ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                stem = active_dng.stem if active_dng else "synthetic_chart"
+                full_leg = render_active_legacy(legacy_recipe, full_res=True)
+                out_img = export_jpeg(full_leg.srgb, OUTPUTS_DIR / f"{stem}-v06-{ts}.jpg", quality=95, protected_source=active_dng)
+                out_diag = export_render_diagnostics(full_leg, legacy_recipe, source_sha, OUTPUTS_DIR / f"{stem}-v06-{ts}.diagnostics.json")
+                st.success(f"Exported Legacy V0.6 {full_leg.output_width}×{full_leg.output_height} → `{out_img.name}` + `{out_diag.name}`")
+            with st.expander("Current Legacy V0.6 Recipe JSON"):
+                st.code(legacy_recipe.to_json(), language="json")
 
 
 if __name__ == "__main__":
