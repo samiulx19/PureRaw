@@ -38,7 +38,7 @@
 ## Verification & CI Status
 - **Automated Tests (`pytest -v tests/`):** **27 / 27 passed** in `10.03s` (all 16 V0.6 + 9 V0.7 + 2 new V0.7.1 orientation/exposure/contact-sheet tests, plus unmodified Engine 2.0 oracle).
 - **Live Local Server:** Verified `127.0.0.1` Streamlit `/_stcore/health` -> `200 ok`.
-- **GitHub Actions Python CI (`.github/workflows/lab-python.yml`):** Updated to include `milestone/v0.7.1`; pushing now to confirm green CI.
+- **GitHub Actions Python CI (`.github/workflows/lab-python.yml`, commit `b56123e`):** https://github.com/samiulx19/PureRaw/actions/runs/48636656440 (`completed / success`).
 
 ## Next Step (After V0.7.1)
 - Capture a balanced daylight/mixed-lighting iPhone 12 Pro Bayer DNG cohort (with ColorChecker / neutral grey target and optional matched reference JPEGs) before running quantitative calibration or refining `PureRAW Signature`.
