@@ -1,32 +1,25 @@
-# PureRAW V0.2 Handoff
+# PureRAW V0.3 Handoff
 
 ## Current Status
-- **Branch:** `milestone/v0.2` (not merged to `main`)
-- **Recovery checkpoint commit:** `40a95e3` (`WIP: checkpoint Codex V0.2 changes before audit`)
-- **Verified CI build commit:** `7643d27` (`Complete V0.2 audit fixes, Core tests, and CI workflow for milestone/v0.2`)
-- **Stage:** V0.2 implementation, macOS unit tests, unsigned iOS Release arm64 build, and IPA download complete. Ready for physical-device acceptance testing on iPhone 12 Pro (iOS 27.0.1).
+- **Branch:** `milestone/v0.3` (branched from `milestone/v0.2` at `73d9211`; V0.2 tagged as `v0.2` at `7643d27`)
+- **Stage:** Phase A (Camera Control Redesign) implemented; pushing to `milestone/v0.3` for GitHub Actions verification before starting Phases B–E (Capture Formats + PureRAW Imaging Engine 1.0).
 
 ## Completed Work
-1. Configured local Git author identity (`samiulx19 <samiulx19@users.noreply.github.com>`) and preserved Codex's staged V0.2 work in checkpoint commit `40a95e3`.
-2. Audited all V0.2 features against requirements:
-   - Manual ISO & shutter speed, Auto/Manual exposure, EV bias, manual/auto focus, tap-to-focus, manual/auto white balance, dynamic per-lens capability detection, live luma histogram, rule-of-thirds grid, physical lens switching, PhotoKit original DNG saving, Files/Photos/Both storage options, optional JSON logging, cached last-capture thumbnail, and background capture/disk writes.
-3. Applied targeted fixes in `7643d27`:
-   - Hardened `Float` ISO and EV bias clamping in `App/Camera/DeviceControls.swift`.
-   - Guarded non-finite `exposureDuration.seconds` in `App/Camera/CameraController.swift`.
-   - Added tap-to-focus visual reticle animation and grid layout refresh in `App/UI/CameraPreview.swift`.
-   - Added explicit `import UIKit` in `App/UI/CameraPreview.swift`, `App/UI/ControlStrip.swift`, and `App/UI/CameraDetails.swift`.
-   - Added V0.2 Core unit tests in `Tests/CoreTests.swift` (`AdjustmentRange`, `PreviewLuma`, `StorageDestination`, optional JSON logging, `CaptureStore.export`).
-   - Updated `.github/workflows/ios.yml` to build pushes on `milestone/v0.2` and package `PureRAW-V0.2-unsigned.ipa` (`PureRAW-V0.2-unsigned-arm64`).
-4. Verified green macOS GitHub Actions build and downloaded unsigned IPA locally.
-
-## Build Status
-- **GitHub Actions Run:** https://github.com/samiulx19/PureRaw/actions/runs/48596908120 (`completed / success`)
-- **Artifact:** `PureRAW-V0.2-unsigned-arm64` (ID `16429017241`)
-- **Local IPA:** `C:\Users\Samiul\Documents\Codex\2026-12-10\act-as-a-senior-ios-camera-2\outputs\PureRAW\build\PureRAW-V0.2-unsigned.ipa`
-- **IPA Size:** `300,079` bytes
-- **IPA SHA-256:** `1D4696DCF35B303535A5B7D176E4353B2ED08BD475DD4CC4F2362271C659F280`
+1. Tagged V0.2 baseline (`v0.2` -> `7643d27`), committed final V0.2 handoff (`73d9211`), and created `milestone/v0.3`.
+2. Updated `project.yml` to `0.3.0` (build `3`) and `.github/workflows/ios.yml` to build `milestone/v0.3` and produce `PureRAW-V0.3-unsigned.ipa`.
+3. Implemented Phase A (Camera Control Redesign):
+   - Added `CameraMode` (`auto`, `manual`), `ManualTargets`, `ControlCommand`, and `PendingAdjustments` coalescer in `Core/CameraControls.swift`.
+   - Updated `App/Camera/DeviceControls.swift` to apply coalesced `PendingAdjustments` batches in one `lockForConfiguration()` transaction with `DispatchGroup` hardware acknowledgement.
+   - Updated `App/Camera/CameraController.swift` with Auto/Manual mode switching (seeding manual targets from current Auto readings), coalesced adjustment draining, deferred capture until final manual settings confirm, and per-lens mode re-initialization on lens switch.
+   - Redesigned `App/UI/ControlStrip.swift` and `App/UI/CameraView.swift`: clean Auto/Manual toggle, EV + live telemetry in Auto, direct ISO/TIME/FOCUS/WB sliders in Manual (with one-tap AF + tap-to-focus without altering manual exposure), and zero-jump throttled/held slider bindings.
+   - Added deterministic unit tests for `ManualTargets` and `PendingAdjustments` in `Tests/CoreTests.swift`.
 
 ## Remaining Tasks
-- Sideload `build/PureRAW-V0.2-unsigned.ipa` onto iPhone 12 Pro (iOS 27.0.1) via Sideloadly.
-- Complete physical-device acceptance testing for V0.2 controls, histogram, grid, tap-to-focus, PhotoKit/Files/Both saving, and DNG byte integrity.
-- Do not merge to `main` or begin V0.3 until physical-device acceptance is confirmed.
+- Verify Phase A compiles and passes `swift test` on GitHub Actions.
+- Implement Phase B: Capture formats (`RAW`, `JPEG`, `RAW+JPEG`) with Bayer RAW capture and DNG recovery on render failure.
+- Implement Phase C: PureRAW Imaging Engine 1.0 (`CIRAWFilter` with explicit pre-RAW-9 decoder selection, linear working space, custom tone curve, color transform, sharpening/grain, sRGB JPEG export).
+- Implement Phase D: Colour profiles (`Authentic`, `Neutral`, `Monochrome`), versioned `ProcessingRecipe`, and lightweight DNG import & render tool.
+- Implement Phase E: Performance/memory bounds, diagnostics, deterministic tests, final CI build, and local V0.3 IPA download.
+
+## Build Status
+- Phase A pending push and GitHub Actions verification.

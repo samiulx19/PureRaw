@@ -10,6 +10,7 @@ enum CameraPhase: Equatable {
 
 struct CameraState {
     var phase: CameraPhase = .checking
+    var mode: CameraMode = .auto
     var lenses: [Lens] = []
     var completedDiscovery = false
     var selected: LensCapabilities?
@@ -25,11 +26,11 @@ struct CameraState {
     var message: String?
 
     var canCapture: Bool {
-        phase == .running && !capturing && !saving && !adjusting && selected?.bayerDNGFormats.isEmpty == false
+        phase == .running && !capturing && !saving && selected?.bayerDNGFormats.isEmpty == false
     }
 
     var canSelectLens: Bool {
-        guard !capturing && !adjusting else { return false }
+        guard !capturing else { return false }
         switch phase {
         case .running, .failed: return true
         default: return false
@@ -57,6 +58,9 @@ final class CameraController: ObservableObject {
     private var observers: [NSObjectProtocol] = []
     private var meter: DispatchSourceTimer?
     private var adjustmentID: UUID?
+    private var queuedAdjustments = PendingAdjustments()
+    private var manualTargets = ManualTargets()
+    private var deferredCapture: (lensID: String, options: SaveOptions)?
     private var wantsHistogram = false
 
     init() {
@@ -124,6 +128,8 @@ final class CameraController: ObservableObject {
             meter = nil
             current.adjusting = false
             adjustmentID = nil
+            queuedAdjustments = PendingAdjustments()
+            deferredCapture = nil
             DispatchQueue.main.async { self.readout.show(nil) }
         }
         publish()
@@ -241,6 +247,13 @@ final class CameraController: ObservableObject {
             if wantsHistogram { attachHistogram(device) }
             refresh(lens, device: device, probe: probe)
             setPhase(.running)
+            if current.mode == .manual, let limits = current.selected?.controls {
+                let readings = DeviceControls.read(device)
+                manualTargets = ManualTargets.seeded(from: readings, limits: limits)
+                enqueueAdjustment(.setMode(.manual), lensID: lens.id)
+            } else {
+                sampleControls()
+            }
         } catch {
             // configure restores the old input when a switch fails. Keep that lens usable.
             if let old = current.selected, let oldDevice = input?.device,
@@ -295,25 +308,44 @@ final class CameraController: ObservableObject {
     }
 
     func capture(lensID: String, options: SaveOptions) {
-        enqueue { camera in camera.takePhoto(lensID: lensID, options: options) }
+        enqueue { camera in
+            guard camera.foreground, camera.current.canCapture, camera.pending == nil,
+                  camera.current.selected?.lens.id == lensID else { return }
+            if camera.adjustmentID != nil || !camera.queuedAdjustments.isEmpty {
+                camera.deferredCapture = (lensID, options)
+                camera.current.capturing = true
+                camera.publish()
+                return
+            }
+            camera.takePhoto(lensID: lensID, options: options)
+        }
     }
 
     private func takePhoto(lensID: String, options: SaveOptions) {
-        guard foreground, current.canCapture, pending == nil, session.isRunning, !session.isInterrupted,
-              let selected = current.selected, selected.lens.id == lensID, let device = input?.device else { return }
+        guard foreground, phaseReadyForCapture, pending == nil, session.isRunning, !session.isInterrupted,
+              let selected = current.selected, selected.lens.id == lensID, let device = input?.device else {
+            if current.capturing && pending == nil {
+                current.capturing = false
+                publish()
+            }
+            return
+        }
         if options.destination.includesPhotos && !CaptureWriter.photosAllowed {
+            current.capturing = false
             current.photosAllowed = false
             current.message = "Allow adding photos in Settings, or select Files."
             publish()
             return
         }
         guard let type = CapabilityReader.candidates(photos).first else {
+            current.capturing = false
             refresh(selected.lens, device: device, probe: selected.videoProbe)
             current.message = "Bayer DNG is unavailable on this lens."
             publish()
             return
         }
         guard photos.connection(with: .video)?.isActive == true else {
+            current.capturing = false
             setPhase(.failed("The photo connection is inactive. Retry to reopen the camera."))
             return
         }
@@ -355,37 +387,114 @@ final class CameraController: ObservableObject {
         photos.capturePhoto(with: settings, delegate: delegate)
     }
 
-    func adjust(_ change: Adjustment, lensID: String) {
+    private var phaseReadyForCapture: Bool {
+        current.phase == .running && !current.saving && current.selected?.bayerDNGFormats.isEmpty == false
+    }
+
+    func setMode(_ mode: CameraMode, lensID: String) {
         enqueue { camera in
-            guard camera.foreground, camera.current.phase == .running, !camera.current.adjusting,
-                  camera.pending == nil, camera.current.selected?.lens.id == lensID,
-                  let limits = camera.current.selected?.controls, let device = camera.input?.device else { return }
-            let token = UUID()
-            camera.adjustmentID = token
-            camera.current.adjusting = true
-            camera.publish()
-            do {
-                try DeviceControls.apply(change, device: device, limits: limits) {
-                    camera.enqueue { controller in
-                        guard controller.adjustmentID == token else { return }
-                        controller.adjustmentID = nil
-                        controller.current.adjusting = false
-                        controller.sampleControls()
-                        controller.publish()
-                    }
-                }
-                let seconds = device.exposureDuration.seconds
-                let timeout = seconds.isFinite ? max(5, seconds + 3) : 5
-                camera.queue.asyncAfter(deadline: .now() + timeout) {
-                    guard camera.adjustmentID == token else { return }
-                    camera.setPhase(.failed("The lens did not confirm its settings. Retry camera before capturing."))
-                }
-            } catch {
-                camera.adjustmentID = nil
-                camera.current.adjusting = false
-                camera.current.message = error.localizedDescription
-                camera.publish()
+            guard camera.foreground, camera.current.phase == .running, camera.pending == nil,
+                  camera.current.selected?.lens.id == lensID,
+                  camera.current.mode != mode else { return }
+            camera.current.mode = mode
+            if mode == .manual, let device = camera.input?.device, let limits = camera.current.selected?.controls {
+                camera.manualTargets = ManualTargets.seeded(from: DeviceControls.read(device), limits: limits)
             }
+            camera.publish()
+            camera.enqueueAdjustment(.setMode(mode), lensID: lensID)
+        }
+    }
+
+    func adjust(_ command: ControlCommand, lensID: String) {
+        enqueue { camera in
+            camera.enqueueAdjustment(command, lensID: lensID)
+        }
+    }
+
+    private func enqueueAdjustment(_ command: ControlCommand, lensID: String) {
+        guard foreground, current.phase == .running, pending == nil,
+              current.selected?.lens.id == lensID,
+              let limits = current.selected?.controls, let device = input?.device else { return }
+
+        // Track user's intended targets separately from confirmed hardware readbacks.
+        switch command {
+        case .setMode(.manual):
+            if manualTargets.iso == nil || manualTargets.seconds == nil {
+                manualTargets = ManualTargets.seeded(from: DeviceControls.read(device), limits: limits)
+            }
+        case .setMode(.auto):
+            manualTargets = ManualTargets()
+        case let .manualExposure(iso, seconds):
+            if let iso, let range = limits.iso { manualTargets.iso = range.clamp(iso) }
+            if let seconds, let range = limits.seconds { manualTargets.seconds = range.clamp(seconds) }
+        case .focus(let position):
+            manualTargets.focus = min(1, max(0, position))
+        case .autofocus, .focusPoint:
+            manualTargets.focus = nil
+        case .kelvin(let value):
+            if let range = limits.kelvin { manualTargets.kelvin = range.clamp(value) }
+        case .bias:
+            break
+        }
+
+        queuedAdjustments.merge(command)
+        if adjustmentID == nil {
+            drainAdjustments(lensID: lensID)
+        }
+    }
+
+    private func drainAdjustments(lensID: String) {
+        guard foreground, current.phase == .running, pending == nil,
+              current.selected?.lens.id == lensID,
+              let limits = current.selected?.controls, let device = input?.device else {
+            queuedAdjustments = PendingAdjustments()
+            if let deferred = deferredCapture {
+                deferredCapture = nil
+                current.capturing = false
+                publish()
+                _ = deferred
+            }
+            return
+        }
+        guard !queuedAdjustments.isEmpty else {
+            current.adjusting = false
+            sampleControls()
+            publish()
+            if let deferred = deferredCapture {
+                deferredCapture = nil
+                takePhoto(lensID: deferred.lensID, options: deferred.options)
+            }
+            return
+        }
+
+        let batch = queuedAdjustments
+        queuedAdjustments = PendingAdjustments()
+        let token = UUID()
+        adjustmentID = token
+        current.adjusting = true
+        publish()
+
+        do {
+            try DeviceControls.apply(batch, targets: manualTargets, device: device, limits: limits, callbackQueue: queue) { [weak self] in
+                guard let self, self.adjustmentID == token else { return }
+                self.adjustmentID = nil
+                self.sampleControls()
+                self.drainAdjustments(lensID: lensID)
+            }
+            let seconds = device.exposureDuration.seconds
+            let timeout = seconds.isFinite ? max(5, seconds + 3) : 5
+            queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
+                guard let self, self.adjustmentID == token else { return }
+                self.setPhase(.failed("The lens did not confirm its settings. Retry camera before capturing."))
+            }
+        } catch {
+            adjustmentID = nil
+            current.adjusting = false
+            queuedAdjustments = PendingAdjustments()
+            deferredCapture = nil
+            current.capturing = false
+            current.message = error.localizedDescription
+            publish()
         }
     }
 

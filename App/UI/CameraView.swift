@@ -85,9 +85,15 @@ struct CameraView: View {
                 .buttonStyle(.plain).disabled(!state.canSelectLens)
 
                 if let caps = state.selected, let limits = caps.controls, state.phase == .running {
-                    ControlStrip(readout: camera.readout, limits: limits) { camera.adjust($0, lensID: caps.lens.id) }
-                        .id(caps.lens.id)
-                        .disabled(state.adjusting || state.capturing)
+                    ControlStrip(
+                        readout: camera.readout,
+                        mode: state.mode,
+                        limits: limits,
+                        onModeChange: { camera.setMode($0, lensID: caps.lens.id) },
+                        apply: { camera.adjust($0, lensID: caps.lens.id) }
+                    )
+                    .id(caps.lens.id)
+                    .disabled(state.capturing)
                 }
                 if let note = statusMessage {
                     Text(note).font(.caption).multilineTextAlignment(.center)
@@ -140,7 +146,7 @@ struct CameraView: View {
     private var tapAction: ((CGPoint) -> Void)? {
         guard state.phase == .running, state.canSelectLens,
               let caps = state.selected, caps.controls?.tapFocus == true else { return nil }
-        return { camera.adjust(.focusPoint($0), lensID: caps.lens.id) }
+        return { camera.adjust(.focusPoint(x: Double($0.x), y: Double($0.y)), lensID: caps.lens.id) }
     }
     private var statusMessage: String? {
         if destination.includesPhotos && !state.photosAllowed {

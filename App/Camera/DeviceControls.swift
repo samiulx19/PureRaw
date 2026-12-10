@@ -1,12 +1,6 @@
 import AVFoundation
 import Combine
 
-enum Adjustment {
-    case automaticExposure, manualExposure(iso: Double, seconds: Double), bias(Double)
-    case autofocus, focus(Double), focusPoint(CGPoint)
-    case automaticWB, kelvin(Double)
-}
-
 // Only the small readout and adjustment panel observe this object.
 final class Readout: ObservableObject {
     @Published private(set) var values: CameraReadings?
@@ -26,17 +20,23 @@ enum DeviceControls {
         [.continuousAutoWhiteBalance, .autoWhiteBalance].first { d.isWhiteBalanceModeSupported($0) }
     }
 
-    private static func gains(_ d: AVCaptureDevice, kelvin: Double) -> AVCaptureDevice.WhiteBalanceGains? {
-        guard kelvin.isFinite else { return nil }
-        let point = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: Float(kelvin), tint: 0)
-        var g = d.deviceWhiteBalanceGains(for: point)
+    private static func normalized(_ raw: AVCaptureDevice.WhiteBalanceGains, maximum: Float) -> AVCaptureDevice.WhiteBalanceGains? {
+        var g = raw
+        guard g.redGain.isFinite, g.greenGain.isFinite, g.blueGain.isFinite else { return nil }
         let minimum = min(g.redGain, min(g.greenGain, g.blueGain))
         guard minimum > 0 else { return nil }
         g.redGain /= minimum
         g.greenGain /= minimum
         g.blueGain /= minimum
-        return valid(g, maximum: d.maxWhiteBalanceGain) ? g : nil
+        return valid(g, maximum: maximum) ? g : nil
     }
+
+    private static func gains(_ d: AVCaptureDevice, kelvin: Double) -> AVCaptureDevice.WhiteBalanceGains? {
+        guard kelvin.isFinite else { return nil }
+        let point = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: Float(kelvin), tint: 0)
+        return normalized(d.deviceWhiteBalanceGains(for: point), maximum: d.maxWhiteBalanceGain)
+    }
+
     private static func valid(_ g: AVCaptureDevice.WhiteBalanceGains, maximum: Float) -> Bool {
         guard maximum.isFinite, maximum >= 1 else { return false }
         return [g.redGain, g.greenGain, g.blueGain].allSatisfy { $0.isFinite && (1...maximum).contains($0) }
@@ -88,50 +88,79 @@ enum DeviceControls {
                               lockedWB: d.whiteBalanceMode == .locked)
     }
 
-    // Called on the session queue, after a committed graph. Callback means the device applied the change.
-    static func apply(_ change: Adjustment, device d: AVCaptureDevice, limits: LensControlLimits,
-                      done: @escaping () -> Void) throws {
-        let unavailable = CameraFailure("This adjustment is unavailable in the current lens configuration.")
+    // Called on the session queue after a committed graph. Callback fires once all hardware acknowledgements complete.
+    static func apply(_ batch: PendingAdjustments, targets: ManualTargets, device d: AVCaptureDevice,
+                      limits: LensControlLimits, callbackQueue: DispatchQueue, done: @escaping () -> Void) throws {
         try d.lockForConfiguration()
         defer { d.unlockForConfiguration() }
-        switch change {
-        case .automaticExposure:
-            guard let mode = autoExposure(d) else { throw unavailable }
-            d.exposureMode = mode
-        case let .manualExposure(iso, seconds):
+
+        let group = DispatchGroup()
+        let f = d.activeFormat
+
+        func applyManualExposure(iso: Double, seconds: Double) {
             guard d.isExposureModeSupported(.custom), iso.isFinite, seconds.isFinite,
-                  let isoRange = limits.iso, let durationRange = limits.seconds else { throw unavailable }
-            let f = d.activeFormat
+                  let isoRange = limits.iso, let durationRange = limits.seconds else { return }
             let duration = CMTime(seconds: durationRange.clamp(seconds), preferredTimescale: 1_000_000_000)
             let clamped = CMTimeMaximum(f.minExposureDuration, CMTimeMinimum(duration, f.maxExposureDuration))
             let clampedISO = min(f.maxISO, max(f.minISO, Float(isoRange.clamp(iso))))
-            d.setExposureModeCustom(duration: clamped, iso: clampedISO) { _ in done() }
-            return
-        case .bias(let value):
-            guard value.isFinite, let range = limits.bias,
-                  d.exposureMode == .continuousAutoExposure || d.exposureMode == .autoExpose else { throw unavailable }
-            let clampedBias = min(d.maxExposureTargetBias, max(d.minExposureTargetBias, Float(range.clamp(value))))
-            d.setExposureTargetBias(clampedBias) { _ in done() }
-            return
-        case .autofocus:
-            guard let mode = autofocus(d) else { throw unavailable }
-            d.focusMode = mode
-        case .focus(let position):
-            guard limits.manualFocus, position.isFinite else { throw unavailable }
-            d.setFocusModeLocked(lensPosition: Float(min(1, max(0, position)))) { _ in done() }
-            return
-        case .focusPoint(let point):
-            guard limits.tapFocus, let mode = autofocus(d) else { throw unavailable }
-            d.focusPointOfInterest = point
-            d.focusMode = mode
-        case .automaticWB:
-            guard let mode = autoWB(d) else { throw unavailable }
-            d.whiteBalanceMode = mode
-        case .kelvin(let value):
-            guard let range = limits.kelvin, let g = gains(d, kelvin: range.clamp(value)) else { throw unavailable }
-            d.setWhiteBalanceModeLocked(with: g) { _ in done() }
-            return
+            group.enter()
+            d.setExposureModeCustom(duration: clamped, iso: clampedISO) { _ in group.leave() }
         }
-        done()
+
+        func applyManualWB(kelvin: Double?) {
+            guard d.isLockingWhiteBalanceWithCustomDeviceGainsSupported,
+                  d.isWhiteBalanceModeSupported(.locked) else { return }
+            let targetGains: AVCaptureDevice.WhiteBalanceGains?
+            if let kelvin, let range = limits.kelvin {
+                targetGains = gains(d, kelvin: range.clamp(kelvin))
+            } else {
+                targetGains = normalized(d.deviceWhiteBalanceGains, maximum: d.maxWhiteBalanceGain)
+            }
+            guard let g = targetGains else { return }
+            group.enter()
+            d.setWhiteBalanceModeLocked(with: g) { _ in group.leave() }
+        }
+
+        if let mode = batch.mode {
+            switch mode {
+            case .auto:
+                if let exp = autoExposure(d) { d.exposureMode = exp }
+                if let af = autofocus(d) { d.focusMode = af }
+                if let wb = autoWB(d) { d.whiteBalanceMode = wb }
+            case .manual:
+                let iso = batch.iso ?? targets.iso ?? Double(d.iso)
+                let seconds = batch.seconds ?? targets.seconds ?? d.exposureDuration.seconds
+                applyManualExposure(iso: iso, seconds: seconds)
+                applyManualWB(kelvin: batch.kelvin ?? targets.kelvin)
+            }
+        } else {
+            if batch.iso != nil || batch.seconds != nil {
+                let iso = batch.iso ?? targets.iso ?? Double(d.iso)
+                let seconds = batch.seconds ?? targets.seconds ?? d.exposureDuration.seconds
+                applyManualExposure(iso: iso, seconds: seconds)
+            }
+            if let kelvin = batch.kelvin {
+                applyManualWB(kelvin: kelvin)
+            }
+        }
+
+        if let bias = batch.bias, bias.isFinite, let range = limits.bias,
+           d.exposureMode == .continuousAutoExposure || d.exposureMode == .autoExpose {
+            let clampedBias = min(d.maxExposureTargetBias, max(d.minExposureTargetBias, Float(range.clamp(bias))))
+            group.enter()
+            d.setExposureTargetBias(clampedBias) { _ in group.leave() }
+        }
+
+        if batch.autofocus {
+            if let mode = autofocus(d) { d.focusMode = mode }
+        } else if let position = batch.focus, limits.manualFocus, position.isFinite {
+            group.enter()
+            d.setFocusModeLocked(lensPosition: Float(min(1, max(0, position)))) { _ in group.leave() }
+        } else if let point = batch.focusPoint, limits.tapFocus, let mode = autofocus(d) {
+            d.focusPointOfInterest = CGPoint(x: point.x, y: point.y)
+            d.focusMode = mode
+        }
+
+        group.notify(queue: callbackQueue, execute: done)
     }
 }

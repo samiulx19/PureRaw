@@ -2,7 +2,7 @@ name: PureRAW unsigned iOS build
 
 on:
   push:
-    branches: [main, milestone/v0.2]
+    branches: [main, milestone/v0.2, milestone/v0.3]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -48,13 +48,13 @@ jobs:
         run: |
           bash scripts/package-ipa.sh \
             build/DerivedData/Build/Products/Release-iphoneos/PureRAW.app \
-            build/PureRAW-V0.2-unsigned.ipa
-          shasum -a 256 build/PureRAW-V0.2-unsigned.ipa >> "$GITHUB_STEP_SUMMARY"
+            build/PureRAW-V0.3-unsigned.ipa
+          shasum -a 256 build/PureRAW-V0.3-unsigned.ipa >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload IPA
         uses: actions/upload-artifact@v7
         with:
-          name: PureRAW-V0.2-unsigned-arm64
-          path: build/PureRAW-V0.2-unsigned.ipa
+          name: PureRAW-V0.3-unsigned-arm64
+          path: build/PureRAW-V0.3-unsigned.ipa
           if-no-files-found: error
           compression-level: 0

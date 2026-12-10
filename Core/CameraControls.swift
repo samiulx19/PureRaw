@@ -51,6 +51,98 @@ struct CameraReadings: Codable, Equatable {
     let lockedWB: Bool
 }
 
+enum CameraMode: String, CaseIterable, Identifiable, Codable {
+    case auto = "Auto", manual = "Manual"
+    var id: Self { self }
+}
+
+// Pending user-requested manual targets, separated from confirmed hardware readbacks.
+struct ManualTargets: Equatable, Codable {
+    var iso: Double?
+    var seconds: Double?
+    var focus: Double?
+    var kelvin: Double?
+
+    static func seeded(from readings: CameraReadings, limits: LensControlLimits) -> ManualTargets {
+        ManualTargets(
+            iso: limits.iso?.clamp(readings.iso),
+            seconds: limits.seconds?.clamp(readings.seconds),
+            focus: limits.manualFocus ? min(1, max(0, readings.position)) : nil,
+            kelvin: readings.kelvin.flatMap { limits.kelvin?.clamp($0) }
+        )
+    }
+}
+
+enum ControlCommand: Equatable {
+    case setMode(CameraMode)
+    case manualExposure(iso: Double?, seconds: Double?)
+    case bias(Double)
+    case autofocus
+    case focus(Double)
+    case focusPoint(x: Double, y: Double)
+    case kelvin(Double)
+}
+
+// Coalesces rapid UI slider updates while preserving the latest intended state per control domain.
+struct PendingAdjustments: Equatable {
+    var mode: CameraMode?
+    var iso: Double?
+    var seconds: Double?
+    var bias: Double?
+    var autofocus: Bool = false
+    var focus: Double?
+    var focusPoint: (x: Double, y: Double)?
+    var kelvin: Double?
+
+    static func == (lhs: PendingAdjustments, rhs: PendingAdjustments) -> Bool {
+        lhs.mode == rhs.mode &&
+        lhs.iso == rhs.iso &&
+        lhs.seconds == rhs.seconds &&
+        lhs.bias == rhs.bias &&
+        lhs.autofocus == rhs.autofocus &&
+        lhs.focus == rhs.focus &&
+        lhs.focusPoint?.x == rhs.focusPoint?.x &&
+        lhs.focusPoint?.y == rhs.focusPoint?.y &&
+        lhs.kelvin == rhs.kelvin
+    }
+
+    var isEmpty: Bool {
+        mode == nil && iso == nil && seconds == nil && bias == nil &&
+        !autofocus && focus == nil && focusPoint == nil && kelvin == nil
+    }
+
+    mutating func merge(_ command: ControlCommand) {
+        switch command {
+        case .setMode(let next):
+            mode = next
+            if next == .auto {
+                iso = nil; seconds = nil; focus = nil; kelvin = nil; autofocus = false
+            } else {
+                bias = nil
+            }
+        case let .manualExposure(newISO, newSeconds):
+            if let newISO { iso = newISO }
+            if let newSeconds { seconds = newSeconds }
+        case .bias(let value):
+            bias = value
+        case .autofocus:
+            autofocus = true
+            focus = nil
+            focusPoint = nil
+        case .focus(let position):
+            focus = position
+            autofocus = false
+            focusPoint = nil
+        case let .focusPoint(x, y):
+            focusPoint = (x, y)
+            autofocus = false
+            focus = nil
+        case .kelvin(let value):
+            kelvin = value
+        }
+    }
+}
+
 enum StorageDestination: String, CaseIterable, Identifiable {
     case files = "Files", photos = "Photos", both = "Both"
     var id: Self { self }

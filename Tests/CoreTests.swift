@@ -140,4 +140,46 @@ final class CoreTests: XCTestCase {
             XCTAssertEqual(device["kelvin"] as? Double, 5200)
         }
     }
+
+    func testPendingAdjustmentsCoalescingAndManualSeeding() throws {
+        let limits = LensControlLimits(
+            iso: AdjustmentRange(50, 1600),
+            seconds: AdjustmentRange(0.001, 0.5),
+            autoExposure: true,
+            bias: AdjustmentRange(-2, 2),
+            manualFocus: true,
+            autoFocus: true,
+            tapFocus: true,
+            autoWB: true,
+            kelvin: AdjustmentRange(2500, 9000)
+        )
+        let readings = CameraReadings(
+            iso: 200, seconds: 0.02, bias: 0.3, position: 0.4, kelvin: 5400,
+            aperture: 1.6, customExposure: false, automaticExposure: true,
+            lockedFocus: false, lockedWB: false
+        )
+        let seeded = ManualTargets.seeded(from: readings, limits: limits)
+        XCTAssertEqual(seeded.iso, 200)
+        XCTAssertEqual(seeded.seconds, 0.02)
+        XCTAssertEqual(seeded.focus, 0.4)
+        XCTAssertEqual(seeded.kelvin, 5400)
+
+        var batch = PendingAdjustments()
+        XCTAssertTrue(batch.isEmpty)
+        batch.merge(.manualExposure(iso: 400, seconds: nil))
+        batch.merge(.manualExposure(iso: 800, seconds: nil))
+        batch.merge(.manualExposure(iso: nil, seconds: 0.01))
+        batch.merge(.focus(0.6))
+        batch.merge(.autofocus)
+        XCTAssertEqual(batch.iso, 800)
+        XCTAssertEqual(batch.seconds, 0.01)
+        XCTAssertNil(batch.focus)
+        XCTAssertTrue(batch.autofocus)
+
+        batch.merge(.setMode(.auto))
+        XCTAssertEqual(batch.mode, .auto)
+        XCTAssertNil(batch.iso)
+        XCTAssertNil(batch.seconds)
+        XCTAssertFalse(batch.autofocus)
+    }
 }
