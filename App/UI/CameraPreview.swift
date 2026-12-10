@@ -1,10 +1,12 @@
 import AVFoundation
 import SwiftUI
+import UIKit
 
 final class PreviewSurface: UIView {
     override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
     var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
     private let grid = CAShapeLayer()
+    private let reticle = CAShapeLayer()
     var focusPoint: ((CGPoint) -> Void)?
     var showsGrid = false {
         didSet { if oldValue != showsGrid { setNeedsLayout() } }
@@ -16,6 +18,11 @@ final class PreviewSurface: UIView {
         grid.lineWidth = 0.6
         grid.fillColor = nil
         layer.addSublayer(grid)
+        reticle.strokeColor = UIColor(red: 0.98, green: 0.74, blue: 0.34, alpha: 1).cgColor
+        reticle.lineWidth = 1.5
+        reticle.fillColor = nil
+        reticle.opacity = 0
+        layer.addSublayer(reticle)
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped(_:))))
     }
 
@@ -31,7 +38,20 @@ final class PreviewSurface: UIView {
         let devicePoint = previewLayer.captureDevicePointConverted(fromLayerPoint: point)
         guard (0...1).contains(devicePoint.x), (0...1).contains(devicePoint.y) else { return }
         focusPoint(devicePoint)
+        showReticle(at: point)
         UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    private func showReticle(at point: CGPoint) {
+        let size: CGFloat = 64
+        reticle.path = UIBezierPath(roundedRect: CGRect(x: point.x - size / 2, y: point.y - size / 2,
+                                                        width: size, height: size), cornerRadius: 6).cgPath
+        reticle.removeAllAnimations()
+        let fade = CAKeyframeAnimation(keyPath: "opacity")
+        fade.values = [1.0, 1.0, 0.0]
+        fade.keyTimes = [0.0, 0.55, 1.0]
+        fade.duration = 0.85
+        reticle.add(fade, forKey: "focusFade")
     }
 
     override func layoutSubviews() {
@@ -73,5 +93,6 @@ struct CameraPreview: UIViewRepresentable {
     func updateUIView(_ uiView: PreviewSurface, context: Context) {
         uiView.showsGrid = showsGrid
         uiView.focusPoint = focusPoint
+        if showsGrid { uiView.setNeedsLayout() }
     }
 }

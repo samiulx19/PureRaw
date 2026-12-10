@@ -374,7 +374,9 @@ final class CameraController: ObservableObject {
                         controller.publish()
                     }
                 }
-                camera.queue.asyncAfter(deadline: .now() + max(5, device.exposureDuration.seconds + 3)) {
+                let seconds = device.exposureDuration.seconds
+                let timeout = seconds.isFinite ? max(5, seconds + 3) : 5
+                camera.queue.asyncAfter(deadline: .now() + timeout) {
                     guard camera.adjustmentID == token else { return }
                     camera.setPhase(.failed("The lens did not confirm its settings. Retry camera before capturing."))
                 }

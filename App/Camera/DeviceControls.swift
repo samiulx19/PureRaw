@@ -104,12 +104,14 @@ enum DeviceControls {
             let f = d.activeFormat
             let duration = CMTime(seconds: durationRange.clamp(seconds), preferredTimescale: 1_000_000_000)
             let clamped = CMTimeMaximum(f.minExposureDuration, CMTimeMinimum(duration, f.maxExposureDuration))
-            d.setExposureModeCustom(duration: clamped, iso: Float(isoRange.clamp(iso))) { _ in done() }
+            let clampedISO = min(f.maxISO, max(f.minISO, Float(isoRange.clamp(iso))))
+            d.setExposureModeCustom(duration: clamped, iso: clampedISO) { _ in done() }
             return
         case .bias(let value):
             guard value.isFinite, let range = limits.bias,
                   d.exposureMode == .continuousAutoExposure || d.exposureMode == .autoExpose else { throw unavailable }
-            d.setExposureTargetBias(Float(range.clamp(value))) { _ in done() }
+            let clampedBias = min(d.maxExposureTargetBias, max(d.minExposureTargetBias, Float(range.clamp(value))))
+            d.setExposureTargetBias(clampedBias) { _ in done() }
             return
         case .autofocus:
             guard let mode = autofocus(d) else { throw unavailable }

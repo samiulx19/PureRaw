@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 private enum Dial: String, CaseIterable {
     case iso = "ISO", shutter = "TIME", focus = "FOCUS", balance = "WB", bias = "EV"

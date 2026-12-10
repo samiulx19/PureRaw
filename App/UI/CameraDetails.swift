@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct CameraDetails: View {
     @ObservedObject var camera: CameraController

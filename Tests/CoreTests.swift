@@ -74,4 +74,70 @@ final class CoreTests: XCTestCase {
             XCTAssertEqual((json["measurements"] as? [[String: Any]])?.count, 0)
         }
     }
+
+    func testAdjustmentRangeValidatesClampsAndScales() throws {
+        XCTAssertNil(AdjustmentRange(10, 10))
+        XCTAssertNil(AdjustmentRange(20, 10))
+        XCTAssertNil(AdjustmentRange(.nan, 10))
+        XCTAssertNil(AdjustmentRange(1, .infinity))
+
+        let linear = try XCTUnwrap(AdjustmentRange(-2, 2))
+        XCTAssertEqual(linear.clamp(-5), -2)
+        XCTAssertEqual(linear.clamp(5), 2)
+        XCTAssertEqual(linear.value(at: 0.5, logarithmic: false), 0, accuracy: 1e-9)
+        XCTAssertEqual(linear.fraction(of: 0, logarithmic: false), 0.5, accuracy: 1e-9)
+
+        let iso = try XCTUnwrap(AdjustmentRange(50, 800))
+        let mid = iso.value(at: 0.5, logarithmic: true)
+        XCTAssertEqual(mid, 200, accuracy: 1e-6)
+        XCTAssertEqual(iso.fraction(of: mid, logarithmic: true), 0.5, accuracy: 1e-6)
+        XCTAssertEqual(iso.value(at: -1, logarithmic: true), 50, accuracy: 1e-9)
+        XCTAssertEqual(iso.value(at: 2, logarithmic: true), 800, accuracy: 1e-9)
+    }
+
+    func testPreviewLumaBinsStayWithinBounds() {
+        for sample in UInt8.min...UInt8.max {
+            let full = PreviewLuma.bin(sample, videoRange: false)
+            let video = PreviewLuma.bin(sample, videoRange: true)
+            XCTAssertTrue((0..<PreviewLuma.binCount).contains(full))
+            XCTAssertTrue((0..<PreviewLuma.binCount).contains(video))
+        }
+        XCTAssertEqual(PreviewLuma.bin(0, videoRange: false), 0)
+        XCTAssertEqual(PreviewLuma.bin(255, videoRange: false), PreviewLuma.binCount - 1)
+        XCTAssertEqual(PreviewLuma.bin(16, videoRange: true), 0)
+        XCTAssertEqual(PreviewLuma.bin(235, videoRange: true), PreviewLuma.binCount - 1)
+    }
+
+    func testStorageDestinationAndOptionalJSONLogging() throws {
+        XCTAssertTrue(StorageDestination.files.includesFiles)
+        XCTAssertFalse(StorageDestination.files.includesPhotos)
+        XCTAssertFalse(StorageDestination.photos.includesFiles)
+        XCTAssertTrue(StorageDestination.photos.includesPhotos)
+        XCTAssertTrue(StorageDestination.both.includesFiles)
+        XCTAssertTrue(StorageDestination.both.includesPhotos)
+
+        try withStore { store in
+            let bytes = Data([9, 8, 7, 6])
+            var record = metadata(count: bytes.count)
+            record.deviceAtRequest = CameraReadings(
+                iso: 100, seconds: 0.01, bias: 0, position: 0.5, kelvin: 5200,
+                aperture: 1.6, customExposure: true, automaticExposure: false,
+                lockedFocus: true, lockedWB: true
+            )
+            let saved = try store.save(dng: bytes, metadata: record, logJSON: false)
+            XCTAssertEqual(try Data(contentsOf: saved.dng), bytes)
+            XCTAssertNil(saved.metadata)
+            let folderContents = try FileManager.default.contentsOfDirectory(
+                atPath: saved.dng.deletingLastPathComponent().path
+            )
+            XCTAssertEqual(folderContents, [record.captureID.uuidString + ".dng"])
+
+            let exported = try store.export(record)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: exported)) as? [String: Any])
+            XCTAssertEqual(json["schemaVersion"] as? Int, 2)
+            let device = try XCTUnwrap(json["deviceAtRequest"] as? [String: Any])
+            XCTAssertEqual(device["iso"] as? Double, 100)
+            XCTAssertEqual(device["kelvin"] as? Double, 5200)
+        }
+    }
 }
