@@ -28,6 +28,7 @@
 - Do not merge into `main` or begin V0.7 automatically.
 
 ## Build & Test Status
-- Local `pytest -v tests/`: 15/15 core tests passed (+ 1 Streamlit smoke test added; re-verifying before push).
-- Local Streamlit server (`127.0.0.1:8501`): `AppTest OK: tabs= 7 exceptions=0`, `HTTP health: 200 ok`.
-- GitHub Actions Python CI: pending push.
+- **Local `pytest -v tests/`:** 16/16 deterministic tests passed (including 7-tab Streamlit `AppTest` smoke test).
+- **Local Streamlit server (`127.0.0.1:8501`):** `AppTest OK: tabs= 7 exceptions=0`, `HTTP health: 200 ok`.
+- **GitHub Actions Python CI (`milestone/v0.6`, commit `09d40ed`):** https://github.com/samiulx19/PureRaw/actions/runs/48622683897 (`completed / success`).
+- **iOS CI:** Intentionally untouched and not re-run (no iOS files modified).
