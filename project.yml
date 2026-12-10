@@ -1,0 +1,28 @@
+name: PureRAW
+options:
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  PureRAW:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - Core
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.pureraw.camera
+        PRODUCT_NAME: PureRAW
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MACCATALYST: NO
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Config/Info.plist
+schemes:
+  PureRAW:
+    build:
+      targets:
+        PureRAW: all

@@ -1,0 +1,13 @@
+import SwiftUI
+
+@main
+struct PureRAWApp: App {
+    @StateObject private var camera = CameraController()
+
+    var body: some Scene {
+        WindowGroup {
+            CameraView(camera: camera)
+                .preferredColorScheme(.dark)
+        }
+    }
+}

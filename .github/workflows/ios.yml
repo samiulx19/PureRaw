@@ -1,0 +1,60 @@
+name: PureRAW unsigned iOS build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Inspect toolchain and install XcodeGen
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          swift --version
+          if ! command -v xcodegen >/dev/null; then brew install xcodegen; fi
+          xcodegen --version
+
+      - name: Test format selection, reports and file persistence
+        run: swift test
+
+      - name: Generate project and compile for iPhone
+        run: |
+          plutil -lint Config/Info.plist
+          xcodegen generate --spec project.yml
+          xcodebuild build \
+            -project PureRAW.xcodeproj \
+            -scheme PureRAW \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+
+      - name: Package and verify unsigned IPA
+        run: |
+          bash scripts/package-ipa.sh \
+            build/DerivedData/Build/Products/Release-iphoneos/PureRAW.app \
+            build/PureRAW-V0.1-unsigned.ipa
+          shasum -a 256 build/PureRAW-V0.1-unsigned.ipa >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: PureRAW-V0.1-unsigned-arm64
+          path: build/PureRAW-V0.1-unsigned.ipa
+          if-no-files-found: error
+          compression-level: 0
