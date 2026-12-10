@@ -7,7 +7,8 @@ DerivedData/
 
 # PureRAW Lab Python environment, caches, and private photo datasets
 lab/.venv/
-lab/**/__pycache__/
+**/__pycache__/
+*.pyc
 lab/.pytest_cache/
 lab/.mypy_cache/
 lab/*.egg-info/
