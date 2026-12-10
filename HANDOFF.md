@@ -30,5 +30,6 @@
    - **Real DNGs tested:** None present locally; all tests used deterministic synthetic Bayer DNGs and synthetic arrays.
 
 ## Build & Test Status
-- Local oracle + 25/25 pytest + live server verified.
-- GitHub Actions Python CI (`milestone/v0.7`): pending push.
+- **Local oracle + 25/25 pytest + live `127.0.0.1:8501` server:** verified (`completed / success`).
+- **GitHub Actions Python CI (`milestone/v0.7`, commit `db61d09`):** https://github.com/samiulx19/PureRaw/actions/runs/48630684494 (`completed / success`).
+- **iOS CI & app:** Intentionally preserved at V0.5 and untouched.
