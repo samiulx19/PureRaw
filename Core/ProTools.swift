@@ -104,7 +104,7 @@ struct HighlightPriorityController: Equatable {
             desired = max(minOffsetEV, autoOffsetEV - step)
         } else if clampedFraction < recoverFraction && autoOffsetEV < 0 {
             // Highlights safely below recovery threshold -> gently relax back toward 0.
-            desired = min(maxOffsetEV, autoOffsetEV + 0.18)
+            desired = min(maxOffsetEV, autoOffsetEV + 0.45)
         } else {
             return nil
         }
