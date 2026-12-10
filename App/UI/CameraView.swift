@@ -3,19 +3,16 @@ import UIKit
 import CoreVideo
 
 enum CameraStyle {
-    static let accent = Color(red: 0.98, green: 0.74, blue: 0.34)
-    static let panel = Color(red: 0.09, green: 0.095, blue: 0.10)
+    // Restrained warm champagne-amber accent on pure black/charcoal instrument surfaces.
+    static let accent = Color(red: 0.88, green: 0.72, blue: 0.44)
+    static let panel = Color(red: 0.05, green: 0.055, blue: 0.06)
 
     static func iso(_ value: Double?) -> String {
         value?.formatted(.number.precision(.fractionLength(0...1))) ?? "—"
     }
 
     static func exposure(_ seconds: Double?) -> String {
-        guard let seconds, seconds.isFinite, seconds > 0 else { return "—" }
-        if seconds < 0.5 {
-            return "1/" + (1 / seconds).rounded().formatted(.number.precision(.fractionLength(0)))
-        }
-        return seconds.formatted(.number.precision(.fractionLength(0...3)))
+        ShutterSpeedScale.format(seconds)
     }
 }
 
@@ -41,13 +38,20 @@ struct CameraView: View {
     @ObservedObject var camera: CameraController
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
-    @State private var showDetails = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var showSettings = false
+    @State private var showReview = false
+    @State private var shutterFlash = false
+
     @AppStorage("storageDestination") private var destination: StorageDestination = .files
     @AppStorage("captureFormat") private var captureFormat: CaptureFormat = .raw
     @AppStorage("colorProfile") private var colorProfile: ColorProfile = .authentic
     @AppStorage("customRecipeJSON") private var customRecipeJSON = ""
     @AppStorage("logCaptureJSON") private var logJSON = true
     @AppStorage("viewfinderGrid") private var grid = false
+    @AppStorage("selfTimer") private var selfTimer: SelfTimerOption = .off
+    @AppStorage("hapticsEnabled") private var hapticsEnabled = true
 
     private var state: CameraState { camera.state }
     private var canShoot: Bool {
@@ -59,53 +63,69 @@ struct CameraView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Text("PureRAW").font(.headline.weight(.semibold))
-                if state.isProcessing {
-                    HStack(spacing: 5) {
-                        ProgressView().scaleEffect(0.75)
-                        Text("Developing").font(.caption2.weight(.semibold)).foregroundStyle(CameraStyle.accent)
-                    }
-                    .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(Color.white.opacity(0.08), in: Capsule())
-                }
-                Spacer()
-                Button {
-                    let all = CaptureFormat.allCases
-                    if let idx = all.firstIndex(of: captureFormat) {
-                        captureFormat = all[(idx + 1) % all.count]
-                        UISelectionFeedbackGenerator().selectionChanged()
-                    }
-                } label: {
-                    Text(captureFormat.rawValue)
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(CameraStyle.accent)
-                        .padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(Color.white.opacity(0.10), in: Capsule())
-                }
-                .accessibilityLabel("Capture format, \(captureFormat.rawValue)")
+            topToolbar
 
-                Button { grid.toggle() } label: { Image(systemName: "grid") }
-                    .foregroundStyle(grid ? CameraStyle.accent : .white)
-                    .accessibilityLabel(grid ? "Hide grid" : "Show grid")
-                Button {
-                    if let id = state.selected?.lens.id { camera.toggleHistogram(lensID: id) }
-                } label: { Image(systemName: "chart.bar.xaxis") }
-                .foregroundStyle(state.histogram != nil ? CameraStyle.accent : .white)
-                .disabled(!histogramAvailable || !state.canSelectLens || state.phase != .running)
-                .accessibilityLabel(state.histogram == nil ? "Show histogram" : "Hide histogram")
-                Button { showDetails = true } label: { Image(systemName: "slider.horizontal.3") }
-                    .accessibilityLabel("Camera settings and diagnostics")
-            }
-            .buttonStyle(.plain).padding(.horizontal, 16).frame(height: 44)
+            ZStack {
+                CameraPreview(
+                    session: camera.session,
+                    showsGrid: grid && state.phase == .running,
+                    hapticsEnabled: hapticsEnabled,
+                    focusPoint: tapAction,
+                    lockPoint: lockAction
+                )
+                .accessibilityLabel("Live camera preview")
 
-            ZStack(alignment: .topTrailing) {
-                CameraPreview(session: camera.session, showsGrid: grid && state.phase == .running,
-                              focusPoint: tapAction)
-                    .accessibilityLabel("Live camera preview")
-                if let feed = state.histogram, state.phase == .running {
-                    HistogramView(feed: feed).padding(10)
+                if shutterFlash {
+                    Color.black.opacity(0.65).allowsHitTesting(false)
                 }
+
+                // Top overlays: AE/AF Lock pill & optional live histogram
+                VStack {
+                    HStack(alignment: .top) {
+                        if state.aeafLocked && state.phase == .running {
+                            Button {
+                                if let id = state.selected?.lens.id {
+                                    camera.adjust(.unlockAEAF, lensID: id)
+                                    if hapticsEnabled { UISelectionFeedbackGenerator().selectionChanged() }
+                                }
+                            } label: {
+                                Label(state.mode == .manual ? "AF LOCK" : "AE/AF LOCK", systemImage: "lock.fill")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 9).padding(.vertical, 5)
+                                    .background(CameraStyle.accent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Unlock focus and exposure")
+                        }
+                        Spacer()
+                        if let feed = state.histogram, state.phase == .running {
+                            HistogramView(feed: feed)
+                        }
+                    }
+                    .padding(10)
+                    Spacer()
+                }
+
+                // Self-timer countdown overlay
+                if case .counting(let remaining) = state.timerState {
+                    VStack(spacing: 14) {
+                        Text("\(remaining)")
+                            .font(.system(size: 76, weight: .light, design: .rounded).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .shadow(color: .black.opacity(0.7), radius: 8)
+                        Button("Cancel") {
+                            camera.cancelTimer()
+                            if hapticsEnabled { UISelectionFeedbackGenerator().selectionChanged() }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16).padding(.vertical, 8)
+                        .background(.black.opacity(0.65), in: Capsule())
+                        .buttonStyle(.plain)
+                    }
+                }
+
                 if state.phase != .running {
                     ZStack {
                         Color.black
@@ -113,110 +133,279 @@ struct CameraView: View {
                     }
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
 
-            VStack(spacing: 4) {
-                HStack(spacing: 8) {
-                    ForEach(state.lenses) { lens in
-                        let active = state.selected?.lens.id == lens.id
-                        Button(lens.name) {
-                            UISelectionFeedbackGenerator().selectionChanged()
-                            camera.select(lens)
-                        }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(active ? CameraStyle.accent : .white)
-                        .padding(.horizontal, 12).frame(minHeight: 34)
-                        .background(active ? Color.white.opacity(0.10) : .clear, in: Capsule())
-                        .accessibilityAddTraits(active ? .isSelected : [])
-                    }
-                }
-                .buttonStyle(.plain).disabled(!state.canSelectLens)
-
-                if let caps = state.selected, let limits = caps.controls, state.phase == .running {
-                    ControlStrip(
-                        readout: camera.readout,
-                        mode: state.mode,
-                        limits: limits,
-                        onModeChange: { camera.setMode($0, lensID: caps.lens.id) },
-                        apply: { camera.adjust($0, lensID: caps.lens.id) }
-                    )
-                    .id(caps.lens.id)
-                    .disabled(state.capturing)
-                }
-                if let note = statusMessage {
-                    Text(note).font(.caption).multilineTextAlignment(.center)
-                }
-                ZStack {
-                    HStack {
-                        Button { showDetails = true } label: {
-                            if let image = state.thumbnail {
-                                Image(uiImage: image).resizable().scaledToFill()
-                                    .frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 7))
-                            } else {
-                                Image(systemName: "photo").frame(width: 44, height: 44)
-                            }
-                        }
-                        .accessibilityLabel("Latest capture and export")
-                        Spacer()
-                        VStack(alignment: .trailing, spacing: 2) {
-                            if captureFormat.rendersJPEG {
-                                Button(colorProfile.rawValue) { showDetails = true }
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(CameraStyle.accent)
-                            }
-                            Button(destination.rawValue) { showDetails = true }
-                                .font(.caption.weight(.semibold))
-                                .accessibilityLabel("Storage destination, \(destination.rawValue)")
-                        }
-                    }
-                    Button {
-                        guard let id = state.selected?.lens.id else { return }
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        camera.capture(
-                            lensID: id,
-                            options: SaveOptions(
-                                destination: destination,
-                                format: captureFormat,
-                                recipe: activeRecipe,
-                                logJSON: logJSON
-                            )
-                        )
-                    } label: {
-                        ZStack {
-                            Circle().strokeBorder(Color.white.opacity(canShoot ? 1 : 0.4), lineWidth: 2)
-                            if state.capturing { ProgressView() }
-                            else { Circle().fill(canShoot ? Color.white : .gray).padding(6) }
-                        }
-                        .frame(width: 66, height: 66)
-                    }
-                    .disabled(!canShoot).accessibilityLabel("Capture \(captureFormat.rawValue)")
-                }
-                .buttonStyle(.plain).padding(.vertical, 4)
-            }
-            .padding(.horizontal, 16).padding(.bottom, 4)
+            bottomDeck
         }
-        .background(CameraStyle.panel.ignoresSafeArea()).tint(CameraStyle.accent)
+        .background(CameraStyle.panel.ignoresSafeArea())
+        .tint(CameraStyle.accent)
         .onAppear { camera.setActive(scenePhase == .active) }
         .onChange(of: scenePhase) { camera.setActive($0 == .active) }
-        .sheet(isPresented: $showDetails) { CameraDetails(camera: camera) }
+        .onChange(of: state.shutterFlashID) { _ in triggerShutterBlink() }
+        .sheet(isPresented: $showSettings) { CameraDetails(camera: camera) }
+    }
+
+    private var topToolbar: some View {
+        HStack(spacing: 10) {
+            Button {
+                let all = CaptureFormat.allCases
+                if let idx = all.firstIndex(of: captureFormat) {
+                    captureFormat = all[(idx + 1) % all.count]
+                    if hapticsEnabled { UISelectionFeedbackGenerator().selectionChanged() }
+                }
+            } label: {
+                Text(captureFormat.rawValue)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(CameraStyle.accent)
+                    .padding(.horizontal, 9).frame(height: 28)
+                    .background(Color.white.opacity(0.09), in: Capsule())
+            }
+            .accessibilityLabel("Capture format, \(captureFormat.rawValue)")
+
+            Button {
+                selfTimer = selfTimer.next
+                if hapticsEnabled { UISelectionFeedbackGenerator().selectionChanged() }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "timer")
+                    if selfTimer != .off {
+                        Text(selfTimer.label).font(.caption2.weight(.bold))
+                    }
+                }
+                .foregroundStyle(selfTimer != .off ? CameraStyle.accent : .white.opacity(0.85))
+                .frame(minWidth: 32, minHeight: 32)
+            }
+            .accessibilityLabel("Self timer, \(selfTimer.label)")
+
+            if state.isProcessing {
+                HStack(spacing: 5) {
+                    ProgressView().scaleEffect(0.7)
+                    Text("Developing").font(.caption2.weight(.semibold)).foregroundStyle(CameraStyle.accent)
+                }
+                .padding(.horizontal, 8).frame(height: 24)
+                .background(Color.white.opacity(0.07), in: Capsule())
+            }
+
+            Spacer()
+
+            Button {
+                grid.toggle()
+                if hapticsEnabled { UISelectionFeedbackGenerator().selectionChanged() }
+            } label: {
+                Image(systemName: "grid")
+                    .foregroundStyle(grid ? CameraStyle.accent : .white.opacity(0.85))
+                    .frame(width: 32, height: 32)
+            }
+            .accessibilityLabel(grid ? "Hide composition grid" : "Show composition grid")
+
+            Button {
+                if let id = state.selected?.lens.id {
+                    camera.toggleHistogram(lensID: id)
+                    if hapticsEnabled { UISelectionFeedbackGenerator().selectionChanged() }
+                }
+            } label: {
+                Image(systemName: "chart.bar.xaxis")
+                    .foregroundStyle(state.histogram != nil ? CameraStyle.accent : .white.opacity(0.85))
+                    .frame(width: 32, height: 32)
+            }
+            .disabled(!histogramAvailable || !state.canSelectLens || state.phase != .running)
+            .opacity(histogramAvailable ? 1 : 0.35)
+            .accessibilityLabel(state.histogram == nil ? "Show live histogram" : "Hide live histogram")
+
+            Button { showSettings = true } label: {
+                Image(systemName: "gearshape")
+                    .foregroundStyle(.white.opacity(0.9))
+                    .frame(width: 32, height: 32)
+            }
+            .accessibilityLabel("Camera settings and diagnostics")
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 14)
+        .frame(height: 44)
+    }
+
+    private var bottomDeck: some View {
+        VStack(spacing: 6) {
+            // Compact circular physical lens selector
+            HStack(spacing: 10) {
+                ForEach(state.lenses) { lens in
+                    let active = state.selected?.lens.id == lens.id
+                    Button {
+                        if hapticsEnabled { UISelectionFeedbackGenerator().selectionChanged() }
+                        camera.select(lens)
+                    } label: {
+                        Text(lens.focalLengthLabel)
+                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                            .foregroundStyle(active ? CameraStyle.accent : .white.opacity(0.85))
+                            .frame(width: 40, height: 40)
+                            .background(active ? Color.white.opacity(0.14) : Color.white.opacity(0.05), in: Circle())
+                            .overlay(Circle().strokeBorder(active ? CameraStyle.accent : .clear, lineWidth: 1.2))
+                    }
+                    .accessibilityLabel("\(lens.name) lens, \(lens.focalLengthLabel)")
+                    .accessibilityAddTraits(active ? .isSelected : [])
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(!state.canSelectLens)
+            .padding(.top, 4)
+
+            if let caps = state.selected, let limits = caps.controls, state.phase == .running {
+                ControlStrip(
+                    readout: camera.readout,
+                    mode: state.mode,
+                    limits: limits,
+                    hapticsEnabled: hapticsEnabled,
+                    onModeChange: { camera.setMode($0, lensID: caps.lens.id) },
+                    apply: { camera.adjust($0, lensID: caps.lens.id) }
+                )
+                .id(caps.lens.id)
+                .disabled(state.capturing || state.timerState.isCounting)
+            }
+
+            if let note = statusMessage {
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.75))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+            }
+
+            // Bottom capture row: Thumbnail | Shutter | Quick Colour Profile
+            ZStack {
+                HStack {
+                    Button {
+                        if state.lastCapture != nil { showReview = true } else { showSettings = true }
+                    } label: {
+                        if let image = state.thumbnail {
+                            Image(uiImage: image).resizable().scaledToFill()
+                                .frame(width: 46, height: 46)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(0.22), lineWidth: 0.8))
+                        } else {
+                            Image(systemName: "photo")
+                                .foregroundStyle(.white.opacity(0.6))
+                                .frame(width: 46, height: 46)
+                                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                    .accessibilityLabel("Review latest capture")
+
+                    Spacer()
+
+                    Menu {
+                        ForEach(ColorProfile.allCases) { profile in
+                            Button {
+                                colorProfile = profile
+                                let defaults = ProcessingRecipe.defaultRecipe(for: profile)
+                                customRecipeJSON = RecipePersistence.encode(defaults)
+                                if hapticsEnabled { UISelectionFeedbackGenerator().selectionChanged() }
+                            } label: {
+                                if colorProfile == profile {
+                                    Label(profile.rawValue, systemImage: "checkmark")
+                                } else {
+                                    Text(profile.rawValue)
+                                }
+                            }
+                        }
+                    } label: {
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text("PROFILE")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.45))
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(captureFormat.rendersJPEG ? CameraStyle.accent : .white.opacity(0.35))
+                                    .frame(width: 6, height: 6)
+                                Text(colorProfile.rawValue)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(captureFormat.rendersJPEG ? .white : .white.opacity(0.55))
+                            }
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .accessibilityLabel("Colour profile for rendered JPEG, \(colorProfile.rawValue)")
+                }
+
+                // Shutter button
+                Button {
+                    guard let id = state.selected?.lens.id else { return }
+                    if hapticsEnabled { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+                    camera.startCapture(
+                        lensID: id,
+                        options: SaveOptions(
+                            destination: destination,
+                            format: captureFormat,
+                            recipe: activeRecipe,
+                            logJSON: logJSON
+                        ),
+                        timer: selfTimer
+                    )
+                } label: {
+                    ZStack {
+                        Circle()
+                            .strokeBorder(Color.white.opacity(canShoot ? 0.95 : 0.35), lineWidth: 2.5)
+                        if state.timerState.isCounting {
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(CameraStyle.accent)
+                                .frame(width: 24, height: 24)
+                        } else if state.capturing {
+                            ProgressView().tint(.white)
+                        } else {
+                            Circle()
+                                .fill(canShoot ? Color.white : .gray.opacity(0.6))
+                                .padding(6)
+                        }
+                    }
+                    .frame(width: 70, height: 70)
+                }
+                .disabled(!canShoot && !state.timerState.isCounting)
+                .accessibilityLabel(state.timerState.isCounting ? "Cancel self-timer" : "Capture \(captureFormat.rawValue)")
+            }
+            .buttonStyle(.plain)
+            .padding(.vertical, 6)
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 4)
+    }
+
+    private func triggerShutterBlink() {
+        guard !reduceMotion else { return }
+        shutterFlash = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            shutterFlash = false
+        }
     }
 
     private var histogramAvailable: Bool {
         state.selected?.videoProbe.pixelFormats.contains(where: {
-            $0.code == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || $0.code == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            $0.code == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+            $0.code == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         }) == true
     }
+
     private var tapAction: ((CGPoint) -> Void)? {
         guard state.phase == .running, state.canSelectLens,
               let caps = state.selected, caps.controls?.tapFocus == true else { return nil }
         return { camera.adjust(.focusPoint(x: Double($0.x), y: Double($0.y)), lensID: caps.lens.id) }
     }
+
+    private var lockAction: ((CGPoint) -> Void)? {
+        guard state.phase == .running, state.canSelectLens,
+              let caps = state.selected else { return nil }
+        return { camera.adjust(.lockAEAF(x: Double($0.x), y: Double($0.y)), lensID: caps.lens.id) }
+    }
+
     private var statusMessage: String? {
         if destination.includesPhotos && !state.photosAllowed {
-            return "Photos needs access. Tap \(destination.rawValue) to choose a destination."
+            return "Photos needs access. Open Settings to allow or switch to Files."
         }
         if state.phase == .running && state.selected?.bayerDNGFormats.isEmpty == true {
             return "Bayer DNG unavailable on this lens."
+        }
+        if let thermal = state.thermalNotice {
+            return thermal
         }
         return state.message
     }

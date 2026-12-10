@@ -47,8 +47,25 @@ struct CameraReadings: Codable, Equatable {
     let aperture: Double
     let customExposure: Bool
     let automaticExposure: Bool
+    let lockedExposure: Bool
     let lockedFocus: Bool
     let lockedWB: Bool
+
+    init(iso: Double, seconds: Double, bias: Double, position: Double, kelvin: Double?,
+         aperture: Double, customExposure: Bool, automaticExposure: Bool,
+         lockedExposure: Bool = false, lockedFocus: Bool, lockedWB: Bool) {
+        self.iso = iso
+        self.seconds = seconds
+        self.bias = bias
+        self.position = position
+        self.kelvin = kelvin
+        self.aperture = aperture
+        self.customExposure = customExposure
+        self.automaticExposure = automaticExposure
+        self.lockedExposure = lockedExposure
+        self.lockedFocus = lockedFocus
+        self.lockedWB = lockedWB
+    }
 }
 
 enum CameraMode: String, CaseIterable, Identifiable, Codable {
@@ -80,6 +97,8 @@ enum ControlCommand: Equatable {
     case autofocus
     case focus(Double)
     case focusPoint(x: Double, y: Double)
+    case lockAEAF(x: Double, y: Double)
+    case unlockAEAF
     case kelvin(Double)
 }
 
@@ -92,6 +111,8 @@ struct PendingAdjustments: Equatable {
     var autofocus: Bool = false
     var focus: Double?
     var focusPoint: (x: Double, y: Double)?
+    var lockAEAFPoint: (x: Double, y: Double)?
+    var unlockAEAF: Bool = false
     var kelvin: Double?
 
     static func == (lhs: PendingAdjustments, rhs: PendingAdjustments) -> Bool {
@@ -103,18 +124,24 @@ struct PendingAdjustments: Equatable {
         lhs.focus == rhs.focus &&
         lhs.focusPoint?.x == rhs.focusPoint?.x &&
         lhs.focusPoint?.y == rhs.focusPoint?.y &&
+        lhs.lockAEAFPoint?.x == rhs.lockAEAFPoint?.x &&
+        lhs.lockAEAFPoint?.y == rhs.lockAEAFPoint?.y &&
+        lhs.unlockAEAF == rhs.unlockAEAF &&
         lhs.kelvin == rhs.kelvin
     }
 
     var isEmpty: Bool {
         mode == nil && iso == nil && seconds == nil && bias == nil &&
-        !autofocus && focus == nil && focusPoint == nil && kelvin == nil
+        !autofocus && focus == nil && focusPoint == nil &&
+        lockAEAFPoint == nil && !unlockAEAF && kelvin == nil
     }
 
     mutating func merge(_ command: ControlCommand) {
         switch command {
         case .setMode(let next):
             mode = next
+            lockAEAFPoint = nil
+            unlockAEAF = false
             if next == .auto {
                 iso = nil; seconds = nil; focus = nil; kelvin = nil; autofocus = false
             } else {
@@ -129,21 +156,34 @@ struct PendingAdjustments: Equatable {
             autofocus = true
             focus = nil
             focusPoint = nil
+            lockAEAFPoint = nil
         case .focus(let position):
             focus = position
             autofocus = false
             focusPoint = nil
+            lockAEAFPoint = nil
         case let .focusPoint(x, y):
             focusPoint = (x, y)
             autofocus = false
             focus = nil
+            lockAEAFPoint = nil
+            unlockAEAF = false
+        case let .lockAEAF(x, y):
+            lockAEAFPoint = (x, y)
+            unlockAEAF = false
+            focusPoint = nil
+            autofocus = false
+            focus = nil
+        case .unlockAEAF:
+            unlockAEAF = true
+            lockAEAFPoint = nil
         case .kelvin(let value):
             kelvin = value
         }
     }
 }
 
-enum StorageDestination: String, CaseIterable, Identifiable {
+enum StorageDestination: String, CaseIterable, Identifiable, Codable {
     case files = "Files", photos = "Photos", both = "Both"
     var id: Self { self }
     var includesFiles: Bool { self != .photos }

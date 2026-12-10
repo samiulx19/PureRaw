@@ -17,6 +17,7 @@ final class RAWPhotoDelegate: NSObject, AVCapturePhotoCaptureDelegate {
     private let workQueue: DispatchQueue
     private let completion: (Result<CapturedRAW, Error>) -> Void
     private var processed: Result<CapturedRAW, Error>?
+    private var completed = false
 
     init(requestID: Int64, format: OSType, lens: Lens, readings: CameraReadings,
          workQueue: DispatchQueue, completion: @escaping (Result<CapturedRAW, Error>) -> Void) {
@@ -72,6 +73,8 @@ final class RAWPhotoDelegate: NSObject, AVCapturePhotoCaptureDelegate {
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor settings: AVCaptureResolvedPhotoSettings,
                      error: Error?) {
         workQueue.async {
+            guard !self.completed else { return }
+            self.completed = true
             let result: Result<CapturedRAW, Error> = Result {
                 if let error { throw error }
                 guard settings.uniqueID == self.requestID, let processed = self.processed else {

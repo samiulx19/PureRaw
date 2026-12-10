@@ -84,6 +84,7 @@ enum DeviceControls {
                               position: Double(d.lensPosition), kelvin: temperature, aperture: Double(d.lensAperture),
                               customExposure: d.exposureMode == .custom,
                               automaticExposure: d.exposureMode == .continuousAutoExposure || d.exposureMode == .autoExpose,
+                              lockedExposure: d.exposureMode == .locked,
                               lockedFocus: d.focusMode == .locked,
                               lockedWB: d.whiteBalanceMode == .locked)
     }
@@ -151,12 +152,34 @@ enum DeviceControls {
             d.setExposureTargetBias(clampedBias) { _ in group.leave() }
         }
 
-        if batch.autofocus {
+        if let lockPt = batch.lockAEAFPoint {
+            let cgPoint = CGPoint(x: lockPt.x, y: lockPt.y)
+            if d.exposureMode != .custom {
+                if d.isExposurePointOfInterestSupported { d.exposurePointOfInterest = cgPoint }
+                if d.isExposureModeSupported(.locked) { d.exposureMode = .locked }
+            }
+            if limits.tapFocus {
+                d.focusPointOfInterest = cgPoint
+            }
+            if d.isFocusModeSupported(.locked) {
+                d.focusMode = .locked
+            }
+        } else if batch.unlockAEAF {
+            if d.exposureMode != .custom, let exp = autoExposure(d) {
+                d.exposureMode = exp
+            }
+            if let af = autofocus(d) {
+                d.focusMode = af
+            }
+        } else if batch.autofocus {
             if let mode = autofocus(d) { d.focusMode = mode }
         } else if let position = batch.focus, limits.manualFocus, position.isFinite {
             group.enter()
             d.setFocusModeLocked(lensPosition: Float(min(1, max(0, position)))) { _ in group.leave() }
         } else if let point = batch.focusPoint, limits.tapFocus, let mode = autofocus(d) {
+            if d.exposureMode == .locked, let exp = autoExposure(d) {
+                d.exposureMode = exp
+            }
             d.focusPointOfInterest = CGPoint(x: point.x, y: point.y)
             d.focusMode = mode
         }
