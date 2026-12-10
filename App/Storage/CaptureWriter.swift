@@ -25,7 +25,7 @@ enum CaptureWriter {
 
     // Processing / file queue only. Preserves original DNG bytes and retains recovery DNG if JPEG rendering fails.
     static func processAndSave(_ raw: CapturedRAW, options: SaveOptions, engine: RawEngine,
-                               store: CaptureStore) -> (shot: SavedShot, thumbnail: UIImage?) {
+                               store: CaptureStore) -> (shot: SavedShot, thumbnail: UIImage?, record: CaptureRecord, failed: Bool) {
         var metadata = raw.metadata
         metadata.captureFormat = options.format
         var renderedJPEG: RenderedJPEG?
@@ -132,13 +132,73 @@ enum CaptureWriter {
 
         shot.message = issues.joined(separator: " ")
 
+        let savedFiles: SavedCapture? = (shot.shareableDNG != nil || shot.shareableJPEG != nil)
+            ? SavedCapture(dng: shot.shareableDNG, jpeg: shot.shareableJPEG, metadata: shot.sidecar)
+            : nil
+        let indexed = CaptureRecord.from(
+            metadata: metadata,
+            documents: store.documents,
+            saved: savedFiles,
+            savedToPhotos: locations.contains("Photos")
+        )
+        _ = store.upsertRecord(indexed)
+
         let thumbnail: UIImage?
         if let jpg = jpegPayload {
             thumbnail = autoreleasepool { ThumbnailCache.update(from: jpg) }
         } else {
             thumbnail = autoreleasepool { ThumbnailCache.update(from: raw.data) }
         }
-        return (shot, thumbnail)
+        let hadFailure = renderError != nil || locations.isEmpty
+        return (shot, thumbnail, indexed, hadFailure)
+    }
+}
+
+final class GalleryThumbnailCache {
+    static let shared = GalleryThumbnailCache()
+    private let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 60
+        c.totalCostLimit = 24 * 1024 * 1024 // 24 MB bound for A14 Bionic
+        return c
+    }()
+    private let queue = DispatchQueue(label: "org.pureraw.gallery.thumbs", qos: .userInitiated)
+
+    func image(for key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func load(key: String, url: URL, maxPixelSize: Int = 320, completion: @escaping (UIImage?) -> Void) {
+        if let hit = cache.object(forKey: key as NSString) {
+            completion(hit)
+            return
+        }
+        queue.async { [weak self] in
+            let image: UIImage? = autoreleasepool {
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+                    return nil
+                }
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true
+                ]
+                guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+                    return nil
+                }
+                return UIImage(cgImage: cg)
+            }
+            if let image {
+                let cost = Int(image.size.width * image.size.height * 4)
+                self?.cache.setObject(image, forKey: key as NSString, cost: cost)
+            }
+            DispatchQueue.main.async { completion(image) }
+        }
+    }
+
+    func remove(key: String) {
+        cache.removeObject(forKey: key as NSString)
     }
 }
 

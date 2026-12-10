@@ -1,27 +1,22 @@
-# PureRAW V0.4 Handoff
+# PureRAW V0.5 Handoff
 
 ## Current Status
-- **Branch:** `milestone/v0.4` (not merged to `main`; V0.3 tagged `v0.3` at `2c81030`)
-- **Stage A+B CI Verified Commit:** `b0d09b8` (GitHub Actions run `48611243013` → `completed / success`)
-- **Final V0.4 CI Verified Commit:** `8e4de05` (GitHub Actions run `48612116077` → `completed / success`)
-- **Stage:** V0.4 implementation, macOS unit tests, unsigned iOS Release `arm64` build, and local IPA download complete. Ready for physical-device acceptance testing on iPhone 12 Pro (iOS 27.0.1).
+- **Branch:** `milestone/v0.5` (branched from `milestone/v0.4` at `4c7f9f3`; V0.4 tagged `v0.4` at `8e4de05`)
+- **Stage:** Stages A–D implemented (shared `PreviewAnalyzer`, Focus Peaking, Exposure Zebras + Shadow Warning, Luma/RGB Histograms, Core Motion `LevelMonitor`, Composition Guides, Highlight Priority Auto Exposure, vertical EV gesture, Landscape layout + AVFoundation rotation, `AVCaptureEventInteraction` hardware shutter, full hardware shutter range, Intervalometer + Astro guidance, persistent `CaptureIndex` + `GalleryView` + RAW/JPEG toggle `CaptureReviewView`, `QuickToolsSheet`, Performance Diagnostics, and comprehensive deterministic unit tests). Pushing to `milestone/v0.5` for GitHub Actions macOS CI verification.
 
 ## Completed Work
-1. **Version management:** Tagged `v0.3` (`2c81030`), branched `milestone/v0.4`, bumped `project.yml` to `0.4.0` (build `4`, unchanged bundle ID `org.pureraw.camera`), configured `.github/workflows/ios.yml` for `PureRAW-V0.4-unsigned.ipa`.
-2. **Stage A — Main UI & Tactile Dials (`b0d09b8`):** Minimalist black/charcoal instrument interface with restrained warm champagne-amber accent, accurate 4:3 viewfinder framing, circular focal-length lens selectors (`13mm`, `26mm`, `52mm`), and horizontal tactile `AdjustmentWheel` ruler dials with logarithmic ISO/shutter scaling, photographic shutter-speed snapping, and haptic detents.
-3. **Stage B — Everyday Usability (`b0d09b8`):** Persistent settings restoration with hardware clamping, self-timer (`Off`, `3s`, `5s`, `10s`) with countdown & cancellation, shutter blink & optional haptics, long-press AE/AF lock with unlock pill, thermal-aware `CaptureQueueGate`, one-shot `RAWPhotoDelegate` guard, and quick colour profile menu.
-4. **Stage C — Capture Review & Settings Redesign (`8e4de05`):** Full-screen `CaptureReviewView` (pinch-to-zoom, pan, double-tap zoom, embedded RAW preview labeling, metadata strip, original DNG/JPEG/JSON export) and 5-section `SettingsView` (Capture, Display, Processing, Diagnostics, About), replacing `CameraDetails.swift`.
-5. **Stage D — Tests & Documentation (`8e4de05`):** Deterministic tests for `CameraPreferences`, `SelfTimerOption`/`TimerState`, `ShutterSpeedScale`, AE/AF lock coalescing, `CaptureQueueGate`, and frozen V0.3 recipe defaults in `Tests/CoreTests.swift`. Updated `README.md`.
+1. Tagged V0.4 baseline (`v0.4` → `8e4de05`), branched `milestone/v0.5`, bumped `project.yml` to `0.5.0` (build `5`, unchanged bundle ID `org.pureraw.camera`), enabled Landscape Left/Right in `Config/Info.plist`, and configured `.github/workflows/ios.yml` for `PureRAW-V0.5-unsigned.ipa`.
+2. **Stage A (Preview Analysis & Exposure):** Added `Core/ProTools.swift`, `App/Camera/PreviewAnalyzer.swift` (single shared `AVCaptureVideoDataOutput` with reused 160×120 RGBA overlay buffer, thermal throttling, Luma/RGB histograms, peaking, zebras, shadow warning, and Highlight Priority metering), and `App/Camera/LevelMonitor.swift`.
+3. **Stage B (Landscape, Hardware Shutter, Intervalometer):** Added `App/Camera/HardwareShutter.swift` (`AVCaptureEventInteraction` iOS 17.2+), adaptive portrait/landscape layout in `CameraView.swift`, `videoRotationAngle` / `videoOrientation` rotation handling, extended `ShutterSpeedScale` stops up to 30s filtered by active hardware limits, vertical fine-adjustment damping on `AdjustmentWheel`, and intervalometer with effective-interval tracking, safety stops, and session JSON export.
+4. **Stage C (Persistent Gallery & Capture Index):** Added `Core/CaptureIndex.swift`, atomic `index.json` reconciliation/migration in `Core/CaptureStore.swift`, bounded `GalleryThumbnailCache`, `App/UI/GalleryView.swift` (grid, badges, multi-select export & local delete), and upgraded `App/UI/CaptureReviewView.swift` (RAW/JPEG toggle, embedded RAW preview label, JSON viewer, metadata, export).
+5. **Stage D (Quick Tools, Performance Diagnostics, Tests & Docs):** Added `App/UI/QuickToolsSheet` (`QuickToolsPanel.swift`), measured Performance Diagnostics in `SettingsView.swift`, deterministic V0.5 tests in `Tests/CoreTests.swift`, and updated `README.md`.
 6. **Imaging Engine Preservation:** `Core/Imaging.swift` and `App/Imaging/RawEngine.swift` remained completely frozen and untouched.
 
-## Build Status
-- **GitHub Actions Run (Final V0.4):** https://github.com/samiulx19/PureRaw/actions/runs/48612116077 (`completed / success`)
-- **Artifact:** `PureRAW-V0.4-unsigned-arm64` (ID `16436662234`)
-- **Local IPA:** `C:\Users\Samiul\Documents\Codex\2026-12-10\act-as-a-senior-ios-camera-2\outputs\PureRAW\build\PureRAW-V0.4-unsigned.ipa`
-- **IPA Size:** `517,890` bytes
-- **IPA SHA-256:** `CB12996EA8B56E66652A1FF487BE8A409B18B5FB364C410055B235D1B5722998`
-
 ## Remaining Tasks
-- Sideload `build/PureRAW-V0.4-unsigned.ipa` onto iPhone 12 Pro (iOS 27.0.1) via Sideloadly.
-- Complete physical-device acceptance testing for V0.4 controls, dials, AE/AF lock, self-timer, capture review, 5-section Settings, persistence, and repeated captures.
-- Do not merge into `main` or begin V0.5 until physical-device validation passes.
+- Verify `milestone/v0.5` passes `swift test`, iOS `arm64` compilation, and IPA packaging on GitHub Actions.
+- Fix any compiler or test errors if encountered.
+- Download `build/PureRAW-V0.5-unsigned.ipa` and verify SHA-256.
+- Complete physical-device acceptance testing on iPhone 12 Pro (iOS 27.0.1).
+
+## Build Status
+- V0.5 pending push and GitHub Actions verification.

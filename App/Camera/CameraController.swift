@@ -20,11 +20,15 @@ struct ImportedRender {
 struct CameraState {
     var phase: CameraPhase = .checking
     var mode: CameraMode = .auto
+    var exposureStrategy: ExposureStrategy = .standard
+    var highlightOffsetEV: Double = 0
     var lenses: [Lens] = []
     var completedDiscovery = false
     var selected: LensCapabilities?
     var capturing = false
     var timerState: TimerState = .idle
+    var intervalState: IntervalometerState = IntervalometerState()
+    var lastIntervalReport: URL?
     var aeafLocked = false
     var shutterFlashID = UUID()
     var processingCount = 0
@@ -34,12 +38,14 @@ struct CameraState {
     var lastImport: ImportedRender?
     var exporting = false
     var lastCapture: SavedShot?
+    var library: [CaptureRecord] = []
     var thumbnail: UIImage?
     var adjusting = false
     var photosAllowed = false
-    var histogram: HistogramFeed?
+    var analysisActive = false
     var lastReport: URL?
     var message: String?
+    var metrics = PerformanceSnapshot()
 
     var isProcessing: Bool { processingCount > 0 || importingDNG }
 
@@ -49,7 +55,7 @@ struct CameraState {
     }
 
     var canSelectLens: Bool {
-        guard !capturing && !timerState.isCounting else { return false }
+        guard !capturing && !timerState.isCounting && !intervalState.isRunning else { return false }
         switch phase {
         case .running, .failed: return true
         default: return false
@@ -60,6 +66,8 @@ struct CameraState {
 final class CameraController: ObservableObject {
     let session = AVCaptureSession()
     let readout = Readout()
+    let analyzer = PreviewAnalyzer()
+    let levelMonitor = LevelMonitor()
     @Published private(set) var state = CameraState()
 
     private let queue = DispatchQueue(label: "org.pureraw.camera.session", qos: .userInitiated)
@@ -67,7 +75,8 @@ final class CameraController: ObservableObject {
     private let processingQueue = DispatchQueue(label: "org.pureraw.camera.processing", qos: .userInitiated)
     private let photos = AVCapturePhotoOutput()
     private let engine = RawEngine()
-    private let store: CaptureStore
+    let store: CaptureStore
+
     // Only the session queue may mutate the fields below after initialization.
     private var current = CameraState()
     private var devices: [String: AVCaptureDevice] = [:]
@@ -79,18 +88,30 @@ final class CameraController: ObservableObject {
     private var observers: [NSObjectProtocol] = []
     private var meter: DispatchSourceTimer?
     private var countdownTimer: DispatchSourceTimer?
+    private var intervalTimer: DispatchSourceTimer?
+    private var intervalOptions: SaveOptions?
+    private var intervalLensID: String?
+    private var intervalConfig: IntervalometerConfig?
+    private var intervalStartedAt: Date?
+    private var intervalLastShotStart: Double = 0
     private var adjustmentID: UUID?
     private var queuedAdjustments = PendingAdjustments()
     private var manualTargets = ManualTargets()
     private var deferredCapture: (lensID: String, options: SaveOptions)?
     private var queueGate = CaptureQueueGate()
-    private var wantsHistogram = false
+    private var analysisSettings = AnalysisSettings()
+    private var highlightController = HighlightPriorityController()
+    private var userBiasEV: Double = 0
+    private var lastHighlightApply: Double = 0
+    private var lastMetricsPublish: Double = 0
     private var persistedLensType: String?
+    private var currentRotationAngle: CGFloat = 90
+    private var currentFallbackOrientation: AVCaptureVideoOrientation = .portrait
 
     private enum PrefKey {
         static let mode = "cameraMode"
         static let lensType = "lastLensDeviceType"
-        static let histogram = "showHistogram"
+        static let exposureStrategy = "exposureStrategy"
         static let manualISO = "persistedManualISO"
         static let manualSeconds = "persistedManualSeconds"
         static let manualKelvin = "persistedManualKelvin"
@@ -104,20 +125,47 @@ final class CameraController: ObservableObject {
         if let rawMode = defaults.string(forKey: PrefKey.mode), let restored = CameraMode(rawValue: rawMode) {
             current.mode = restored
         }
+        if let rawStrat = defaults.string(forKey: PrefKey.exposureStrategy),
+           let restoredStrat = ExposureStrategy(rawValue: rawStrat) {
+            current.exposureStrategy = restoredStrat
+        }
         persistedLensType = defaults.string(forKey: PrefKey.lensType)
-        wantsHistogram = defaults.bool(forKey: PrefKey.histogram)
         let savedISO = defaults.object(forKey: PrefKey.manualISO) as? Double
         let savedSec = defaults.object(forKey: PrefKey.manualSeconds) as? Double
         let savedK = defaults.object(forKey: PrefKey.manualKelvin) as? Double
         manualTargets = ManualTargets(iso: savedISO, seconds: savedSec, focus: nil, kelvin: savedK)
         updateThermalState()
+        current.metrics.availableStorageBytes = store.availableStorageBytes()
         state = current
+
+        analyzer.onBrightFraction = { [weak self] fraction in
+            self?.enqueue { camera in
+                camera.handleHighlightPriority(brightFraction: fraction)
+            }
+        }
+        analyzer.onMetrics = { [weak self] fps, analysisMs, drops in
+            let now = ProcessInfo.processInfo.systemUptime
+            self?.enqueue { camera in
+                camera.current.metrics.previewFPS = fps
+                camera.current.metrics.overlayAnalysisMs = analysisMs
+                camera.current.metrics.droppedAnalysisFrames = drops
+                if now - camera.lastMetricsPublish >= 1.0 {
+                    camera.lastMetricsPublish = now
+                    camera.publish()
+                }
+            }
+        }
 
         let center = NotificationCenter.default
         observers.append(center.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification,
                                             object: nil, queue: nil) { [weak self] _ in
             self?.enqueue { camera in
                 camera.updateThermalState()
+                camera.analyzer.updateSettings(camera.effectiveAnalysisSettings(),
+                                               thermalConstrained: camera.current.thermalConstrained)
+                if ProcessInfo.processInfo.thermalState == .critical && camera.current.intervalState.isRunning {
+                    camera.stopIntervalometerLocked(reason: .thermalCritical)
+                }
                 camera.publish()
             }
         })
@@ -142,13 +190,24 @@ final class CameraController: ObservableObject {
                 camera.setPhase(.failed(error?.localizedDescription ?? "The camera session stopped unexpectedly."))
             }
         })
+
         fileQueue.async { [weak self] in
-            let cached = ThumbnailCache.load()
-            self?.enqueue { camera in
+            guard let self else { return }
+            let records = self.store.reconcileIndex()
+            var cached = ThumbnailCache.load()
+            if cached == nil, let latest = records.first {
+                let thumbURL = self.store.resolveURL(relativePath: latest.jpegRelativePath)
+                    ?? self.store.resolveURL(relativePath: latest.dngRelativePath)
+                if let thumbURL, let data = try? Data(contentsOf: thumbURL) {
+                    cached = autoreleasepool { ThumbnailCache.update(from: data) }
+                }
+            }
+            self.enqueue { camera in
+                camera.current.library = records
                 if camera.current.lastCapture == nil {
                     camera.current.thumbnail = cached
-                    camera.publish()
                 }
+                camera.publish()
             }
         }
     }
@@ -166,13 +225,31 @@ final class CameraController: ObservableObject {
         DispatchQueue.main.async { self.state = snapshot }
     }
 
+    private func effectiveAnalysisSettings() -> AnalysisSettings {
+        var s = analysisSettings
+        s.highlightPriorityActive = (current.mode == .auto && current.exposureStrategy == .highlightPriority && !current.aeafLocked)
+        return s
+    }
+
     private func updateThermalState() {
         let thermal = ProcessInfo.processInfo.thermalState
         current.thermalConstrained = (thermal == .serious || thermal == .critical)
         switch thermal {
-        case .serious: current.thermalNotice = "Device warm — limiting concurrent RAW processing."
-        case .critical: current.thermalNotice = "High device temperature — let iPhone cool between shots."
-        default: current.thermalNotice = nil
+        case .nominal:
+            current.metrics.thermalStateLabel = "Nominal"
+            current.thermalNotice = nil
+        case .fair:
+            current.metrics.thermalStateLabel = "Fair"
+            current.thermalNotice = nil
+        case .serious:
+            current.metrics.thermalStateLabel = "Serious"
+            current.thermalNotice = "Device warm — throttling overlays & concurrent RAW processing."
+        case .critical:
+            current.metrics.thermalStateLabel = "Critical"
+            current.thermalNotice = "High temperature — let iPhone cool between shots."
+        @unknown default:
+            current.metrics.thermalStateLabel = "Unknown"
+            current.thermalNotice = nil
         }
     }
 
@@ -198,6 +275,9 @@ final class CameraController: ObservableObject {
             meter?.cancel()
             meter = nil
             cancelCountdownLocked()
+            if current.intervalState.isRunning {
+                stopIntervalometerLocked(reason: phase == .paused ? .backgrounded : .interrupted)
+            }
             current.aeafLocked = false
             current.adjusting = false
             adjustmentID = nil
@@ -219,12 +299,50 @@ final class CameraController: ObservableObject {
             camera.foreground = active
             if active {
                 camera.current.photosAllowed = CaptureWriter.photosAllowed
+                camera.current.metrics.availableStorageBytes = camera.store.availableStorageBytes()
                 camera.resume()
             } else {
                 if camera.session.isRunning { camera.session.stopRunning() }
                 camera.setPhase(.paused)
             }
         }
+    }
+
+    func updateInterfaceOrientation(_ orientation: UIInterfaceOrientation) {
+        let angle: CGFloat
+        let fallback: AVCaptureVideoOrientation
+        switch orientation {
+        case .landscapeLeft:
+            angle = 180
+            fallback = .landscapeLeft
+        case .landscapeRight:
+            angle = 0
+            fallback = .landscapeRight
+        case .portraitUpsideDown:
+            angle = 270
+            fallback = .portraitUpsideDown
+        default:
+            angle = 90
+            fallback = .portrait
+        }
+        enqueue { camera in
+            camera.currentRotationAngle = angle
+            camera.currentFallbackOrientation = fallback
+            camera.applyConnectionRotationLocked()
+        }
+    }
+
+    private func applyConnectionRotationLocked() {
+        if let photoConn = photos.connection(with: .video) {
+            if #available(iOS 17.0, *) {
+                if photoConn.isVideoRotationAngleSupported(currentRotationAngle) {
+                    photoConn.videoRotationAngle = currentRotationAngle
+                }
+            } else if photoConn.isVideoOrientationSupported {
+                photoConn.videoOrientation = currentFallbackOrientation
+            }
+        }
+        analyzer.updateRotation(angle: currentRotationAngle, fallbackOrientation: currentFallbackOrientation)
     }
 
     func requestAccess() {
@@ -260,7 +378,6 @@ final class CameraController: ObservableObject {
                 setPhase(.interrupted)
                 return
             }
-            // A foreground return can precede the terminal callback from an interrupted shot.
             guard pending == nil else { return }
             if current.lenses.isEmpty { discover() }
             let preferred = CameraPreferences(lastLensDeviceType: persistedLensType)
@@ -306,7 +423,7 @@ final class CameraController: ObservableObject {
         guard let device = devices[lens.id] else { return }
         setPhase(.configuring)
         do {
-            detachHistogram()
+            detachAnalyzer()
             try configure(device)
             if !session.isRunning { session.startRunning() }
             if session.isInterrupted {
@@ -319,9 +436,12 @@ final class CameraController: ObservableObject {
             let probe = CapabilityReader.probeVideo(session: session, device: device)
             current.message = nil
             current.aeafLocked = false
+            highlightController.reset()
+            current.highlightOffsetEV = 0
             persistedLensType = lens.deviceType
             UserDefaults.standard.set(lens.deviceType, forKey: PrefKey.lensType)
-            if wantsHistogram { attachHistogram(device) }
+            syncAnalyzerAttachment(device: device)
+            applyConnectionRotationLocked()
             refresh(lens, device: device, probe: probe)
             setPhase(.running)
             if current.mode == .manual, let limits = current.selected?.controls {
@@ -337,7 +457,6 @@ final class CameraController: ObservableObject {
                 sampleControls()
             }
         } catch {
-            // configure restores the old input when a switch fails. Keep that lens usable.
             if let old = current.selected, let oldDevice = input?.device,
                oldDevice.uniqueID == devices[old.lens.id]?.uniqueID,
                session.isRunning, photos.connection(with: .video)?.isActive == true {
@@ -377,9 +496,7 @@ final class CameraController: ObservableObject {
             session.addOutput(photos)
         }
         if photos.isAppleProRAWEnabled { photos.isAppleProRAWEnabled = false }
-        if let connection = photos.connection(with: .video), connection.isVideoOrientationSupported {
-            connection.videoOrientation = .portrait
-        }
+        applyConnectionRotationLocked()
     }
 
     private func refresh(_ lens: Lens, device: AVCaptureDevice, probe: VideoProbe) {
@@ -389,10 +506,86 @@ final class CameraController: ObservableObject {
         history[lens.id] = measurement
     }
 
+    // MARK: - Preview Analysis & Exposure Strategy
+
+    func updateAnalysis(_ settings: AnalysisSettings) {
+        enqueue { camera in
+            camera.analysisSettings = settings
+            camera.analyzer.updateSettings(camera.effectiveAnalysisSettings(),
+                                           thermalConstrained: camera.current.thermalConstrained)
+            if camera.current.phase == .running, let device = camera.input?.device {
+                camera.syncAnalyzerAttachment(device: device)
+                camera.publish()
+            }
+        }
+    }
+
+    func setExposureStrategy(_ strategy: ExposureStrategy, lensID: String?) {
+        enqueue { camera in
+            guard camera.current.exposureStrategy != strategy else { return }
+            camera.current.exposureStrategy = strategy
+            UserDefaults.standard.set(strategy.rawValue, forKey: PrefKey.exposureStrategy)
+            camera.highlightController.reset()
+            camera.current.highlightOffsetEV = 0
+            camera.analyzer.updateSettings(camera.effectiveAnalysisSettings(),
+                                           thermalConstrained: camera.current.thermalConstrained)
+            if camera.current.phase == .running, let device = camera.input?.device {
+                camera.syncAnalyzerAttachment(device: device)
+                if strategy == .standard, camera.current.mode == .auto,
+                   let id = lensID ?? camera.current.selected?.lens.id {
+                    camera.enqueueAdjustment(.bias(camera.userBiasEV), lensID: id)
+                }
+            }
+            camera.publish()
+        }
+    }
+
+    private func handleHighlightPriority(brightFraction: Double) {
+        guard foreground, current.phase == .running, current.mode == .auto,
+              current.exposureStrategy == .highlightPriority, !current.aeafLocked,
+              pending == nil, let selected = current.selected, let biasRange = selected.controls?.bias else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastHighlightApply >= 0.45 else { return }
+        guard let newOffset = highlightController.update(brightFraction: brightFraction) else { return }
+        lastHighlightApply = now
+        current.highlightOffsetEV = newOffset
+        let targetBias = highlightController.effectiveBias(userBias: userBiasEV, range: biasRange)
+        enqueueAdjustment(.bias(targetBias), lensID: selected.lens.id)
+        publish()
+    }
+
+    private func detachAnalyzer() {
+        analyzer.detach(from: session)
+        current.analysisActive = false
+    }
+
+    private func syncAnalyzerAttachment(device: AVCaptureDevice) {
+        let effective = effectiveAnalysisSettings()
+        analyzer.updateSettings(effective, thermalConstrained: current.thermalConstrained)
+        if effective.needsVideoFeed {
+            do {
+                try analyzer.attach(to: session, device: device, photos: photos)
+                analyzer.updateRotation(angle: currentRotationAngle, fallbackOrientation: currentFallbackOrientation)
+                current.analysisActive = true
+            } catch {
+                current.analysisActive = false
+                current.message = error.localizedDescription
+            }
+        } else {
+            detachAnalyzer()
+        }
+    }
+
+    // MARK: - Capture, Self-Timer & Intervalometer
+
     func startCapture(lensID: String, options: SaveOptions, timer: SelfTimerOption) {
         enqueue { camera in
             guard camera.foreground, camera.current.canCapture, camera.pending == nil,
                   camera.current.selected?.lens.id == lensID else { return }
+            if camera.current.intervalState.isRunning {
+                camera.stopIntervalometerLocked(reason: .userCancelled)
+                return
+            }
             if camera.current.timerState.isCounting {
                 camera.cancelCountdownLocked()
                 camera.publish()
@@ -432,8 +625,137 @@ final class CameraController: ObservableObject {
         }
     }
 
-    func capture(lensID: String, options: SaveOptions) {
-        startCapture(lensID: lensID, options: options, timer: .off)
+    func startIntervalometer(lensID: String, options: SaveOptions, config: IntervalometerConfig) {
+        enqueue { camera in
+            guard camera.foreground, camera.current.phase == .running, camera.pending == nil,
+                  camera.current.selected?.lens.id == lensID, !camera.current.intervalState.isRunning else { return }
+            if let free = camera.store.availableStorageBytes(), free < 200 * 1024 * 1024 {
+                camera.current.message = "Insufficient storage (< 200 MB) to start intervalometer."
+                camera.publish()
+                return
+            }
+            camera.cancelCountdownLocked()
+            _ = camera.current.intervalState.start(config: config)
+            camera.intervalOptions = options
+            camera.intervalLensID = lensID
+            camera.intervalConfig = config
+            camera.intervalStartedAt = Date()
+            camera.intervalLastShotStart = 0
+            camera.current.lastIntervalReport = nil
+
+            if config.lockAEAF && camera.current.mode == .auto && !camera.current.aeafLocked {
+                camera.enqueueAdjustment(.lockAEAF(x: 0.5, y: 0.5), lensID: lensID)
+            }
+            camera.publish()
+
+            let initialDelay = max(0, config.initialDelaySeconds)
+            if initialDelay > 0 {
+                let delayTimer = DispatchSource.makeTimerSource(queue: camera.queue)
+                delayTimer.schedule(deadline: .now() + 1, repeating: 1)
+                delayTimer.setEventHandler { [weak camera] in
+                    guard let camera, camera.current.intervalState.isRunning else { return }
+                    if camera.current.intervalState.initialDelayRemaining > 1 {
+                        camera.current.intervalState.initialDelayRemaining -= 1
+                        camera.publish()
+                    } else {
+                        camera.current.intervalState.initialDelayRemaining = 0
+                        camera.intervalTimer?.cancel()
+                        camera.intervalTimer = nil
+                        camera.publish()
+                        camera.fireIntervalFrameLocked()
+                    }
+                }
+                camera.intervalTimer = delayTimer
+                delayTimer.resume()
+            } else {
+                camera.fireIntervalFrameLocked()
+            }
+        }
+    }
+
+    func stopIntervalometer() {
+        enqueue { camera in
+            guard camera.current.intervalState.isRunning else { return }
+            camera.stopIntervalometerLocked(reason: .userCancelled)
+        }
+    }
+
+    private func fireIntervalFrameLocked() {
+        guard current.intervalState.isRunning, foreground, current.phase == .running,
+              let lensID = intervalLensID, let options = intervalOptions else { return }
+
+        if ProcessInfo.processInfo.thermalState == .critical {
+            stopIntervalometerLocked(reason: .thermalCritical)
+            return
+        }
+        if let free = store.availableStorageBytes(), free < 200 * 1024 * 1024 {
+            stopIntervalometerLocked(reason: .lowStorage)
+            return
+        }
+        guard pending == nil && queueGate.canAccept(thermalConstrained: current.thermalConstrained) else {
+            // Defer cleanly until current exposure / bounded queue frees up.
+            queue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.fireIntervalFrameLocked()
+            }
+            return
+        }
+        intervalLastShotStart = ProcessInfo.processInfo.systemUptime
+        triggerCaptureLocked(lensID: lensID, options: options)
+    }
+
+    private func scheduleNextIntervalFrameLocked() {
+        guard current.intervalState.isRunning, let config = intervalConfig else { return }
+        let elapsed = max(0, ProcessInfo.processInfo.systemUptime - intervalLastShotStart)
+        let done = current.intervalState.recordFrame(actualCycleSeconds: elapsed)
+        if done {
+            stopIntervalometerLocked(reason: .completed)
+            return
+        }
+        let wait = max(0.25, config.intervalSeconds - elapsed)
+        intervalTimer?.cancel()
+        let nextTimer = DispatchSource.makeTimerSource(queue: queue)
+        nextTimer.schedule(deadline: .now() + wait)
+        nextTimer.setEventHandler { [weak self] in
+            self?.intervalTimer?.cancel()
+            self?.intervalTimer = nil
+            self?.fireIntervalFrameLocked()
+        }
+        intervalTimer = nextTimer
+        nextTimer.resume()
+        publish()
+    }
+
+    private func stopIntervalometerLocked(reason: IntervalStopReason) {
+        intervalTimer?.cancel()
+        intervalTimer = nil
+        let sessionID = current.intervalState.sessionID ?? UUID()
+        let started = intervalStartedAt ?? Date()
+        let format = intervalOptions?.format ?? .raw
+        current.intervalState.stop(reason: reason)
+        let report = IntervalometerSessionReport(
+            sessionID: sessionID,
+            startedAt: started,
+            endedAt: Date(),
+            requestedIntervalSeconds: current.intervalState.requestedInterval,
+            effectiveIntervalSeconds: current.intervalState.effectiveInterval,
+            capturedFrames: current.intervalState.capturedFrames,
+            stopReason: reason,
+            format: format
+        )
+        intervalOptions = nil
+        intervalLensID = nil
+        intervalConfig = nil
+        current.message = "Intervalometer \(reason.rawValue.lowercased()) (\(report.capturedFrames) frames)."
+        publish()
+
+        fileQueue.async { [weak self] in
+            guard let self else { return }
+            let url = try? self.store.save(intervalReport: report)
+            self.enqueue { controller in
+                controller.current.lastIntervalReport = url
+                controller.publish()
+            }
+        }
     }
 
     private func triggerCaptureLocked(lensID: String, options: SaveOptions) {
@@ -474,6 +796,9 @@ final class CameraController: ObservableObject {
             setPhase(.failed("The photo connection is inactive. Retry to reopen the camera."))
             return
         }
+
+        applyConnectionRotationLocked()
+        let captureStart = ProcessInfo.processInfo.systemUptime
         let settings = AVCapturePhotoSettings(rawPixelFormatType: type, rawFileType: .dng,
                                               processedFormat: nil, processedFileType: nil)
         settings.photoQualityPrioritization = .speed
@@ -482,6 +807,7 @@ final class CameraController: ObservableObject {
             self?.enqueue { camera in
                 camera.pending = nil
                 camera.current.capturing = false
+                camera.current.metrics.lastCaptureLatencyMs = (ProcessInfo.processInfo.systemUptime - captureStart) * 1000.0
                 if camera.foreground, camera.current.phase == .paused || camera.current.phase == .interrupted {
                     camera.resume()
                 }
@@ -489,19 +815,38 @@ final class CameraController: ObservableObject {
                 case .success(let raw):
                     camera.queueGate.begin()
                     camera.current.processingCount = camera.queueGate.inFlight
+                    camera.current.metrics.processingQueueDepth = camera.queueGate.inFlight
                     camera.processingQueue.async {
                         let outcome = CaptureWriter.processAndSave(raw, options: options, engine: camera.engine, store: camera.store)
                         camera.enqueue { controller in
                             controller.queueGate.end()
                             controller.current.processingCount = controller.queueGate.inFlight
+                            controller.current.metrics.processingQueueDepth = controller.queueGate.inFlight
+                            controller.current.metrics.availableStorageBytes = controller.store.availableStorageBytes()
+                            if let renderSec = outcome.shot.record.renderDiagnostics?.renderDurationSeconds {
+                                controller.current.metrics.lastRenderDurationMs = renderSec * 1000.0
+                            }
+                            if outcome.failed {
+                                controller.current.metrics.failureCount += 1
+                            }
                             controller.current.lastCapture = outcome.shot
                             controller.current.thumbnail = outcome.thumbnail
                             controller.current.message = outcome.shot.message
+                            var updated = controller.current.library.filter { $0.id != outcome.record.id }
+                            updated.insert(outcome.record, at: 0)
+                            controller.current.library = updated
                             controller.publish()
                         }
                     }
+                    if camera.current.intervalState.isRunning {
+                        camera.scheduleNextIntervalFrameLocked()
+                    }
                 case .failure(let error):
+                    camera.current.metrics.failureCount += 1
                     camera.current.message = "Capture failed. \(error.localizedDescription)"
+                    if camera.current.intervalState.isRunning {
+                        camera.stopIntervalometerLocked(reason: .captureError)
+                    }
                 }
                 camera.publish()
             }
@@ -519,6 +864,8 @@ final class CameraController: ObservableObject {
         current.selected?.bayerDNGFormats.isEmpty == false
     }
 
+    // MARK: - Mode & Controls
+
     func setMode(_ mode: CameraMode, lensID: String) {
         enqueue { camera in
             guard camera.foreground, camera.current.phase == .running, camera.pending == nil,
@@ -526,10 +873,15 @@ final class CameraController: ObservableObject {
                   camera.current.mode != mode else { return }
             camera.current.mode = mode
             camera.current.aeafLocked = false
+            camera.highlightController.reset()
+            camera.current.highlightOffsetEV = 0
             UserDefaults.standard.set(mode.rawValue, forKey: PrefKey.mode)
             if mode == .manual, let device = camera.input?.device, let limits = camera.current.selected?.controls {
                 camera.manualTargets = ManualTargets.seeded(from: DeviceControls.read(device), limits: limits)
                 camera.persistManualTargets()
+            }
+            if let device = camera.input?.device {
+                camera.syncAnalyzerAttachment(device: device)
             }
             camera.publish()
             camera.enqueueAdjustment(.setMode(mode), lensID: lensID)
@@ -543,8 +895,23 @@ final class CameraController: ObservableObject {
         if let k = manualTargets.kelvin { defaults.set(k, forKey: PrefKey.manualKelvin) }
     }
 
+    func adjustUserBias(_ bias: Double, lensID: String) {
+        enqueue { camera in
+            guard let range = camera.current.selected?.controls?.bias else { return }
+            camera.userBiasEV = range.clamp(bias)
+            let target = camera.current.exposureStrategy == .highlightPriority
+                ? camera.highlightController.effectiveBias(userBias: camera.userBiasEV, range: range)
+                : camera.userBiasEV
+            camera.enqueueAdjustment(.bias(target), lensID: lensID)
+        }
+    }
+
     func adjust(_ command: ControlCommand, lensID: String) {
         enqueue { camera in
+            if case .bias(let val) = command {
+                camera.adjustUserBias(val, lensID: lensID)
+                return
+            }
             camera.enqueueAdjustment(command, lensID: lensID)
         }
     }
@@ -554,7 +921,6 @@ final class CameraController: ObservableObject {
               current.selected?.lens.id == lensID,
               let limits = current.selected?.controls, let device = input?.device else { return }
 
-        // Track user's intended targets separately from confirmed hardware readbacks.
         switch command {
         case .setMode(.manual):
             if manualTargets.iso == nil || manualTargets.seconds == nil {
@@ -594,11 +960,10 @@ final class CameraController: ObservableObject {
               current.selected?.lens.id == lensID,
               let limits = current.selected?.controls, let device = input?.device else {
             queuedAdjustments = PendingAdjustments()
-            if let deferred = deferredCapture {
+            if deferredCapture != nil {
                 deferredCapture = nil
                 current.capturing = false
                 publish()
-                _ = deferred
             }
             return
         }
@@ -644,45 +1009,43 @@ final class CameraController: ObservableObject {
         }
     }
 
-    private func detachHistogram() {
-        current.histogram?.detach(from: session)
-        current.histogram = nil
-    }
+    // MARK: - Library, Photos, Imports & Exports
 
-    private func attachHistogram(_ device: AVCaptureDevice) {
-        do {
-            let feed = HistogramFeed()
-            try feed.attach(to: session, device: device, photos: photos)
-            current.histogram = feed
-        } catch {
-            wantsHistogram = false
-            current.message = error.localizedDescription
+    func refreshLibrary() {
+        fileQueue.async { [weak self] in
+            guard let self else { return }
+            let records = self.store.reconcileIndex()
+            self.enqueue { camera in
+                camera.current.library = records
+                camera.publish()
+            }
         }
     }
 
-    func toggleHistogram(lensID: String) {
-        setHistogramEnabled(state.histogram == nil, lensID: lensID)
-    }
-
-    func setHistogramEnabled(_ enabled: Bool, lensID: String?) {
-        enqueue { camera in
-            camera.wantsHistogram = enabled
-            UserDefaults.standard.set(enabled, forKey: PrefKey.histogram)
-            guard camera.current.phase == .running, camera.current.canSelectLens,
-                  let selected = camera.current.selected,
-                  (lensID == nil || selected.lens.id == lensID),
-                  let device = camera.input?.device else {
+    func deleteRecords(_ records: [CaptureRecord]) {
+        fileQueue.async { [weak self] in
+            guard let self else { return }
+            for rec in records {
+                GalleryThumbnailCache.shared.remove(key: rec.id.uuidString)
+                _ = try? self.store.deleteLocalCapture(rec)
+            }
+            let remaining = self.store.reconcileIndex()
+            var newThumb: UIImage?
+            if let newest = remaining.first {
+                let url = self.store.resolveURL(relativePath: newest.jpegRelativePath)
+                    ?? self.store.resolveURL(relativePath: newest.dngRelativePath)
+                if let url, let data = try? Data(contentsOf: url) {
+                    newThumb = autoreleasepool { ThumbnailCache.update(from: data) }
+                }
+            }
+            self.enqueue { camera in
+                camera.current.library = remaining
+                if let last = camera.current.lastCapture, records.contains(where: { $0.id == last.record.captureID }) {
+                    camera.current.lastCapture = nil
+                }
+                camera.current.thumbnail = newThumb
                 camera.publish()
-                return
             }
-            camera.current.message = nil
-            if enabled {
-                if camera.current.histogram == nil { camera.attachHistogram(device) }
-            } else {
-                camera.detachHistogram()
-            }
-            camera.refresh(selected.lens, device: device, probe: selected.videoProbe)
-            camera.publish()
         }
     }
 

@@ -5,7 +5,7 @@ private enum Dial: String, CaseIterable {
     case iso = "ISO", shutter = "TIME", focus = "FOCUS", balance = "WB", bias = "EV"
 }
 
-// Tactile horizontal ruler wheel with center champagne-amber needle and haptic detents.
+// Tactile horizontal ruler wheel with fine-adjustment vertical damping, center needle, and haptic detents.
 private struct AdjustmentWheel: View {
     let value: Double // Normalized 0...1
     let tickCount: Int
@@ -39,7 +39,6 @@ private struct AdjustmentWheel: View {
                     }
                 }
 
-                // Fixed center indicator needle
                 Capsule()
                     .fill(CameraStyle.accent)
                     .frame(width: 2.2, height: 22)
@@ -55,7 +54,9 @@ private struct AdjustmentWheel: View {
                             dragStartFraction = start
                             lastHapticTick = Int((start * Double(tickCount)).rounded())
                         }
-                        let delta = Double(-gesture.translation.width / pixelsPerFullTravel)
+                        // Pulling slightly vertically enables finer precision (down to 0.35x speed).
+                        let fineScale = max(0.35, 1.0 - min(0.65, Double(abs(gesture.translation.height)) / 140.0))
+                        let delta = Double(-gesture.translation.width / pixelsPerFullTravel) * fineScale
                         let next = min(1.0, max(0.0, start + delta))
                         let currentTick = Int((next * Double(tickCount)).rounded())
                         if hapticsEnabled && currentTick != lastHapticTick {
@@ -66,7 +67,8 @@ private struct AdjustmentWheel: View {
                     }
                     .onEnded { gesture in
                         let start = dragStartFraction ?? value
-                        let delta = Double(-gesture.translation.width / pixelsPerFullTravel)
+                        let fineScale = max(0.35, 1.0 - min(0.65, Double(abs(gesture.translation.height)) / 140.0))
+                        let delta = Double(-gesture.translation.width / pixelsPerFullTravel) * fineScale
                         let finalVal = min(1.0, max(0.0, start + delta))
                         dragStartFraction = nil
                         onDragEnded(finalVal)
@@ -335,24 +337,63 @@ struct ControlStrip: View {
 }
 
 struct HistogramView: View {
-    @ObservedObject var feed: HistogramFeed
+    @ObservedObject var analyzer: PreviewAnalyzer
+    let mode: HistogramMode
 
     var body: some View {
         Canvas { context, size in
-            let bins = feed.bins
-            guard let peak = bins.max(), peak > 0 else { return }
-            let width = size.width / CGFloat(bins.count)
-            var path = Path()
-            for (index, count) in bins.enumerated() {
-                let height = size.height * CGFloat(count) / CGFloat(peak)
-                path.addRect(CGRect(x: CGFloat(index) * width, y: size.height - height, width: width, height: height))
+            let data = analyzer.histogram
+            if mode == .luma {
+                drawBars(data.luma, in: context, size: size, color: .white.opacity(0.84))
+            } else if mode == .rgb {
+                let peak = max(data.red.max() ?? 0, max(data.green.max() ?? 0, data.blue.max() ?? 0))
+                guard peak > 0 else { return }
+                drawChannel(data.red, peak: peak, in: context, size: size, color: Color(red: 1.0, green: 0.30, blue: 0.25).opacity(0.55))
+                drawChannel(data.green, peak: peak, in: context, size: size, color: Color(red: 0.25, green: 0.90, blue: 0.42).opacity(0.55))
+                drawChannel(data.blue, peak: peak, in: context, size: size, color: Color(red: 0.28, green: 0.58, blue: 1.0).opacity(0.55))
             }
-            context.fill(path, with: .color(.white.opacity(0.84)))
         }
-        .frame(width: 96, height: 32).padding(5)
+        .frame(width: 102, height: 34).padding(5)
         .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 5))
         .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.white.opacity(0.14), lineWidth: 0.5))
-        .accessibilityLabel("Live preview luminance histogram")
+        .accessibilityLabel(mode == .rgb ? "Live preview RGB histogram" : "Live preview luminance histogram")
         .allowsHitTesting(false)
+    }
+
+    private func drawBars(_ bins: [Int], in context: GraphicsContext, size: CGSize, color: Color) {
+        guard let peak = bins.max(), peak > 0 else { return }
+        drawChannel(bins, peak: peak, in: context, size: size, color: color)
+    }
+
+    private func drawChannel(_ bins: [Int], peak: Int, in context: GraphicsContext, size: CGSize, color: Color) {
+        guard !bins.isEmpty, peak > 0 else { return }
+        let width = size.width / CGFloat(bins.count)
+        var path = Path()
+        for (index, count) in bins.enumerated() {
+            let h = size.height * CGFloat(count) / CGFloat(peak)
+            path.addRect(CGRect(x: CGFloat(index) * width, y: size.height - h, width: width, height: h))
+        }
+        context.fill(path, with: .color(color))
+    }
+}
+
+struct ElectronicLevelView: View {
+    @ObservedObject var monitor: LevelMonitor
+
+    var body: some View {
+        ZStack {
+            // Fixed subtle horizon ticks
+            HStack(spacing: 48) {
+                Rectangle().fill(.white.opacity(0.45)).frame(width: 12, height: 1)
+                Rectangle().fill(.white.opacity(0.45)).frame(width: 12, height: 1)
+            }
+            // Rotating center indicator
+            Rectangle()
+                .fill(monitor.isLevel ? CameraStyle.accent : .white.opacity(0.85))
+                .frame(width: 44, height: monitor.isLevel ? 2.0 : 1.2)
+                .rotationEffect(.radians(-monitor.rollRadians))
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }

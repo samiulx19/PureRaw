@@ -12,9 +12,15 @@ struct SettingsView: View {
     @AppStorage("colorProfile") private var colorProfile: ColorProfile = .authentic
     @AppStorage("customRecipeJSON") private var customRecipeJSON = ""
     @AppStorage("logCaptureJSON") private var logJSON = true
-    @AppStorage("viewfinderGrid") private var grid = false
+    @AppStorage("compositionGuide") private var guide: CompositionGuide = .none
+    @AppStorage("histogramMode") private var histogramMode: HistogramMode = .off
+    @AppStorage("peakingColor") private var peakingColor: PeakingColor = .off
+    @AppStorage("zebraThreshold") private var zebraThreshold: ZebraThreshold = .off
+    @AppStorage("electronicLevel") private var levelEnabled = false
     @AppStorage("selfTimer") private var selfTimer: SelfTimerOption = .off
     @AppStorage("hapticsEnabled") private var hapticsEnabled = true
+    @AppStorage("hardwareShutterEnabled") private var hardwareShutterEnabled = true
+    @AppStorage("hideStatusBar") private var hideStatusBar = false
 
     @State private var recipe: ProcessingRecipe = ProcessingRecipe.defaultRecipe(for: .authentic)
     @State private var showRecipeTuning = false
@@ -28,20 +34,11 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.4.0"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.0"
     }
 
     private var buildNumber: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "4"
-    }
-
-    private var histogramBinding: Binding<Bool> {
-        Binding(
-            get: { camera.state.histogram != nil },
-            set: { enabled in
-                camera.setHistogramEnabled(enabled, lensID: camera.state.selected?.lens.id)
-            }
-        )
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "5"
     }
 
     var body: some View {
@@ -66,6 +63,11 @@ struct SettingsView: View {
                         ForEach(SelfTimerOption.allCases) { opt in Text(opt.label).tag(opt) }
                     }
 
+                    Toggle("Volume / hardware shutter", isOn: $hardwareShutterEnabled)
+                        .disabled(!HardwareShutterSupport.isAvailable)
+                    LabeledContent("Hardware shutter API", value: HardwareShutterSupport.statusDescription)
+                        .font(.footnote)
+
                     if destination.includesPhotos && !camera.state.photosAllowed {
                         Text("Allow PureRAW to add photos in Settings, or select Files.")
                             .font(.footnote).foregroundStyle(.secondary)
@@ -81,10 +83,21 @@ struct SettingsView: View {
 
                 // 2. DISPLAY
                 Section("Display") {
-                    Toggle("Composition grid (rule of thirds)", isOn: $grid)
-                    Toggle("Live luminance histogram", isOn: histogramBinding)
-                        .disabled(camera.state.phase != .running || !camera.state.canSelectLens)
+                    Picker("Composition guide", selection: $guide) {
+                        ForEach(CompositionGuide.allCases) { g in Text(g.rawValue).tag(g) }
+                    }
+                    Picker("Histogram", selection: $histogramMode) {
+                        ForEach(HistogramMode.allCases) { m in Text(m.rawValue).tag(m) }
+                    }
+                    Picker("Focus peaking", selection: $peakingColor) {
+                        ForEach(PeakingColor.allCases) { c in Text(c.rawValue).tag(c) }
+                    }
+                    Picker("Exposure zebras", selection: $zebraThreshold) {
+                        ForEach(ZebraThreshold.allCases) { z in Text(z.label).tag(z) }
+                    }
+                    Toggle("Electronic level", isOn: $levelEnabled)
                     Toggle("Haptic feedback", isOn: $hapticsEnabled)
+                    Toggle("Hide status bar in camera", isOn: $hideStatusBar)
                 }
 
                 // 3. PROCESSING
@@ -146,23 +159,26 @@ struct SettingsView: View {
                 } header: {
                     Text("Processing")
                 } footer: {
-                    Text("The viewfinder shows a standard camera preview. Colour profiles apply to rendered JPEG output only and are experimental, uncalibrated starting points.")
+                    Text("PureRAW Imaging Engine 1.0 is frozen. Viewfinder shows standard camera preview; colour profiles apply to rendered JPEG output and are experimental/uncalibrated.")
                 }
 
-                // 4. DIAGNOSTICS
+                // 4. DIAGNOSTICS & PERFORMANCE
                 Section {
                     Toggle("Log capture JSON diagnostics", isOn: $logJSON)
                     LabeledContent("RAW decoder policy", value: "CIRAWFilter (pre-RAW-9)")
                     LabeledContent("Working space", value: "Extended Linear sRGB")
 
-                    if let capture = camera.state.lastCapture {
-                        if let diag = capture.record.renderDiagnostics {
-                            LabeledContent("Last decoder", value: "RAW \(diag.decoderVersion)")
-                            LabeledContent("Last render time", value: "\(Int((diag.renderDurationSeconds * 1000).rounded())) ms")
-                            LabeledContent("Last JPEG size", value: "\(diag.outputWidth) × \(diag.outputHeight)")
-                        } else {
-                            LabeledContent("Last capture", value: "\(capture.record.rawWidth) × \(capture.record.rawHeight) DNG")
-                        }
+                    DisclosureGroup("Performance diagnostics (measured)") {
+                        let m = camera.state.metrics
+                        LabeledContent("Preview FPS", value: m.previewFPS > 0 ? String(format: "%.1f fps", m.previewFPS) : "— (analysis off)")
+                        LabeledContent("Overlay analysis", value: m.overlayAnalysisMs > 0 ? String(format: "%.2f ms", m.overlayAnalysisMs) : "—")
+                        LabeledContent("Capture latency", value: m.lastCaptureLatencyMs.map { String(format: "%.0f ms", $0) } ?? "—")
+                        LabeledContent("Last JPEG render", value: m.lastRenderDurationMs.map { String(format: "%.0f ms", $0) } ?? "—")
+                        LabeledContent("Processing queue", value: "\(m.processingQueueDepth)")
+                        LabeledContent("Dropped analysis frames", value: "\(m.droppedAnalysisFrames)")
+                        LabeledContent("Thermal state", value: m.thermalStateLabel)
+                        LabeledContent("Available storage", value: formatBytes(m.availableStorageBytes))
+                        LabeledContent("Capture / render failures", value: "\(m.failureCount)")
                     }
 
                     if let caps = camera.state.selected {
@@ -198,6 +214,7 @@ struct SettingsView: View {
                 Section("About") {
                     LabeledContent("PureRAW", value: "v\(appVersion) (\(buildNumber))")
                     LabeledContent("Imaging Engine", value: "1.0 (CIRAWFilter)")
+                    LabeledContent("Indexed captures", value: "\(camera.state.library.count)")
                     LabeledContent("Physical rear lenses", value: "\(camera.state.lenses.count)")
                     if let repoURL = URL(string: "https://github.com/samiulx19/PureRaw") {
                         Link(destination: repoURL) {
@@ -224,6 +241,11 @@ struct SettingsView: View {
                 camera.renderImportedDNG(url: url, recipe: recipe, logJSON: logJSON)
             }
         }
+    }
+
+    private func formatBytes(_ bytes: Int64?) -> String {
+        guard let bytes else { return "—" }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     private func recipeSlider(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, format: String) -> some View {

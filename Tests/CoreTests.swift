@@ -417,4 +417,125 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(mono.contrast, 0.18, accuracy: 1e-9)
         XCTAssertEqual(mono.grain, 0.18, accuracy: 1e-9)
     }
+
+    func testHighlightPriorityBoundsSpecularRejectionAndHysteresis() throws {
+        var controller = HighlightPriorityController()
+        // Tiny specular highlight (1%) must not darken scene
+        XCTAssertNil(controller.update(brightFraction: 0.01))
+        XCTAssertEqual(controller.autoOffsetEV, 0.0)
+
+        // Large clipped region triggers bounded negative EV
+        var lastEV: Double?
+        for _ in 0..<8 {
+            if let ev = controller.update(brightFraction: 0.25) { lastEV = ev }
+        }
+        let applied = try XCTUnwrap(lastEV)
+        XCTAssertLessThan(applied, 0.0)
+        XCTAssertGreaterThanOrEqual(applied, -2.0)
+
+        // Preserve user EV within hardware bounds
+        let range = try XCTUnwrap(AdjustmentRange(-8, 8))
+        let eff = controller.effectiveBias(userBias: 0.5, range: range)
+        XCTAssertEqual(eff, 0.5 + controller.autoOffsetEV, accuracy: 1e-9)
+
+        // Recovery toward 0 when highlights drop below recovery floor
+        for _ in 0..<25 {
+            _ = controller.update(brightFraction: 0.0)
+        }
+        XCTAssertGreaterThan(controller.autoOffsetEV, applied)
+    }
+
+    func testPreviewAnalysisMathHistogramsZebrasAndPeaking() {
+        XCTAssertEqual(PreviewAnalysisMath.normalizedLuma(16, videoRange: true), 0.0, accuracy: 1e-6)
+        XCTAssertEqual(PreviewAnalysisMath.normalizedLuma(235, videoRange: true), 1.0, accuracy: 1e-6)
+        XCTAssertEqual(PreviewAnalysisMath.normalizedLuma(255, videoRange: false), 1.0, accuracy: 1e-6)
+
+        let gray = PreviewAnalysisMath.rgbFromYCbCr(y: 128, cb: 128, cr: 128, videoRange: false)
+        XCTAssertEqual(Int(gray.r), Int(gray.g), accuracy: 2)
+        XCTAssertEqual(Int(gray.g), Int(gray.b), accuracy: 2)
+
+        XCTAssertFalse(PreviewAnalysisMath.isHighlightZebra(luma: 0.99, threshold: .off))
+        XCTAssertTrue(PreviewAnalysisMath.isHighlightZebra(luma: 0.72, threshold: .p70))
+        XCTAssertFalse(PreviewAnalysisMath.isHighlightZebra(luma: 0.85, threshold: .p90))
+        XCTAssertTrue(PreviewAnalysisMath.isHighlightZebra(luma: 0.96, threshold: .p95))
+        XCTAssertTrue(PreviewAnalysisMath.isShadowWarning(luma: 0.02, enabled: true))
+        XCTAssertFalse(PreviewAnalysisMath.isShadowWarning(luma: 0.10, enabled: true))
+
+        // Low-light noise floor (< 0.08) rejects false edges
+        XCTAssertFalse(PreviewAnalysisMath.isPeakingEdge(centerLuma: 0.05, left: 0.0, right: 0.5, up: 0.0, down: 0.5, sensitivity: 1.0))
+        // Clear edge in midtones triggers peaking
+        XCTAssertTrue(PreviewAnalysisMath.isPeakingEdge(centerLuma: 0.5, left: 0.2, right: 0.8, up: 0.5, down: 0.5, sensitivity: 0.5))
+        // Flat region does not trigger peaking
+        XCTAssertFalse(PreviewAnalysisMath.isPeakingEdge(centerLuma: 0.5, left: 0.5, right: 0.5, up: 0.5, down: 0.5, sensitivity: 1.0))
+    }
+
+    func testIntervalometerSchedulingEffectiveIntervalAndStopReasons() {
+        var state = IntervalometerState()
+        let cfg = IntervalometerConfig(intervalSeconds: 3.0, frameLimit: 2, initialDelaySeconds: 5, lockAEAF: true)
+        _ = state.start(config: cfg)
+        XCTAssertTrue(state.isRunning)
+        XCTAssertEqual(state.initialDelayRemaining, 5)
+
+        // Cycle took 4.2s (> requested 3.0s) -> effectiveInterval adapts
+        XCTAssertFalse(state.recordFrame(actualCycleSeconds: 4.2))
+        XCTAssertEqual(state.capturedFrames, 1)
+        XCTAssertEqual(state.effectiveInterval, 4.2, accuracy: 1e-6)
+        XCTAssertTrue(state.isRunning)
+
+        // Second frame completes target count
+        XCTAssertTrue(state.recordFrame(actualCycleSeconds: 3.0))
+        XCTAssertFalse(state.isRunning)
+        XCTAssertEqual(state.stopReason, .completed)
+
+        // Continuous mode stops cleanly on thermal critical
+        _ = state.start(config: IntervalometerConfig(intervalSeconds: 2.0, frameLimit: nil, initialDelaySeconds: 0, lockAEAF: false))
+        XCTAssertFalse(state.recordFrame(actualCycleSeconds: 2.0))
+        state.stop(reason: .thermalCritical)
+        XCTAssertFalse(state.isRunning)
+        XCTAssertEqual(state.stopReason, .thermalCritical)
+    }
+
+    func testCaptureIndexReconciliationGroupingAndMissingAssetRecovery() throws {
+        try withStore { store in
+            let dngBytes = Data([0x49, 0x49, 0x2A, 0x00])
+            let jpgBytes = Data([0xFF, 0xD8, 0xFF, 0xE0])
+            var record = metadata(count: dngBytes.count, exposure: 0.01)
+            record.captureFormat = .rawAndJPEG
+            record.renderDiagnostics = RenderDiagnostics(
+                decoderVersion: "8", workingColorSpace: "kCGColorSpaceExtendedLinearSRGB (RGBAh)",
+                renderDurationSeconds: 0.35, outputWidth: 4032, outputHeight: 3024,
+                jpegByteCount: jpgBytes.count, recipe: ProcessingRecipe.defaultRecipe(for: .authentic)
+            )
+            // Save legacy/unindexed folder directly without touching index.json
+            let saved = try store.save(dng: dngBytes, jpeg: jpgBytes, metadata: record, logJSON: true)
+            let reconciled = store.reconcileIndex()
+            XCTAssertEqual(reconciled.count, 1)
+            let item = try XCTUnwrap(reconciled.first)
+            XCTAssertEqual(item.id, record.captureID)
+            XCTAssertEqual(item.format, .rawAndJPEG)
+            XCTAssertEqual(item.profile, .authentic)
+            XCTAssertTrue(item.hasLocalDNG)
+            XCTAssertTrue(item.hasLocalJPEG)
+
+            // Simulate external deletion of the JPEG -> DNG still recovered gracefully
+            try FileManager.default.removeItem(at: try XCTUnwrap(saved.jpeg))
+            let afterPartial = store.reconcileIndex()
+            XCTAssertEqual(afterPartial.count, 1)
+            XCTAssertTrue(afterPartial[0].hasLocalDNG)
+            XCTAssertFalse(afterPartial[0].hasLocalJPEG)
+
+            // Delete via store removes local folder and index entry
+            let afterDelete = try store.deleteLocalCapture(afterPartial[0])
+            XCTAssertTrue(afterDelete.isEmpty)
+        }
+    }
+
+    func testExtendedShutterRangeRespectsHardwareBounds() throws {
+        let shortRange = try XCTUnwrap(AdjustmentRange(1.0 / 8000, 1.0))
+        XCTAssertEqual(ShutterSpeedScale.snapIfClose(5.0, in: shortRange), 1.0, accuracy: 1e-9)
+
+        let longRange = try XCTUnwrap(AdjustmentRange(1.0 / 8000, 10.0))
+        XCTAssertEqual(ShutterSpeedScale.snapIfClose(3.95, in: longRange), 4.0, accuracy: 1e-9)
+        XCTAssertEqual(ShutterSpeedScale.format(4.0), "4.0\"")
+    }
 }

@@ -1,37 +1,41 @@
 import SwiftUI
 import UIKit
 
+private enum ReviewVariant: String, CaseIterable {
+    case jpeg = "JPEG"
+    case raw = "RAW"
+}
+
 struct CaptureReviewView: View {
     @ObservedObject var camera: CameraController
-    let shot: SavedShot
+    let record: CaptureRecord
     @Environment(\.dismiss) private var dismiss
 
+    @State private var variant: ReviewVariant = .jpeg
     @State private var previewImage: UIImage?
     @State private var previewKindLabel = "Loading preview…"
     @State private var showMetadata = true
+    @State private var showJSON = false
+    @State private var jsonText: String = ""
+    @State private var confirmDelete = false
 
     @State private var scale: CGFloat = 1.0
     @State private var lastScale: CGFloat = 1.0
     @State private var offset: CGSize = .zero
     @State private var lastOffset: CGSize = .zero
 
-    private var record: CaptureMetadata { shot.record }
-    private var currentShot: SavedShot {
-        if camera.state.lastCapture?.record.captureID == shot.record.captureID,
-           let latest = camera.state.lastCapture {
-            return latest
-        }
-        return shot
-    }
+    private var dngURL: URL? { camera.store.resolveURL(relativePath: record.dngRelativePath) }
+    private var jpegURL: URL? { camera.store.resolveURL(relativePath: record.jpegRelativePath) }
+    private var jsonURL: URL? { camera.store.resolveURL(relativePath: record.jsonRelativePath) }
+    private var hasBoth: Bool { dngURL != nil && jpegURL != nil }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            // Zoomable & pannable image surface
             GeometryReader { geo in
                 Group {
-                    if let img = previewImage ?? camera.state.thumbnail {
+                    if let img = previewImage {
                         Image(uiImage: img)
                             .resizable()
                             .scaledToFit()
@@ -80,35 +84,59 @@ struct CaptureReviewView: View {
                             }
                     } else {
                         VStack(spacing: 10) {
-                            Image(systemName: "photo").font(.largeTitle).foregroundStyle(.white.opacity(0.4))
-                            Text("Preview unavailable").font(.caption).foregroundStyle(.white.opacity(0.6))
+                            Image(systemName: record.savedToPhotos && !record.hasLocalFiles ? "photo.on.rectangle" : "photo")
+                                .font(.largeTitle)
+                                .foregroundStyle(.white.opacity(0.4))
+                            Text(record.savedToPhotos && !record.hasLocalFiles
+                                 ? "Saved to Apple Photos only (no local copy stored)"
+                                 : "Preview unavailable")
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.65))
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 28)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
             }
 
-            // Top & bottom chrome
             VStack {
-                HStack(spacing: 12) {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Label("Camera", systemImage: "chevron.left")
+                HStack(spacing: 10) {
+                    Button { dismiss() } label: {
+                        Label("Back", systemImage: "chevron.left")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 12).padding(.vertical, 7)
-                            .background(.black.opacity(0.65), in: Capsule())
+                            .background(.black.opacity(0.68), in: Capsule())
                     }
                     .buttonStyle(.plain)
 
                     Spacer()
 
-                    Text(previewKindLabel)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(CameraStyle.accent)
-                        .padding(.horizontal, 10).padding(.vertical, 5)
-                        .background(.black.opacity(0.65), in: Capsule())
+                    if hasBoth {
+                        HStack(spacing: 2) {
+                            ForEach(ReviewVariant.allCases, id: \.self) { v in
+                                Button(v.rawValue) {
+                                    guard variant != v else { return }
+                                    variant = v
+                                    loadPreview()
+                                }
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(variant == v ? .black : .white.opacity(0.8))
+                                .padding(.horizontal, 9).padding(.vertical, 5)
+                                .background(variant == v ? CameraStyle.accent : .clear, in: Capsule())
+                            }
+                        }
+                        .padding(2)
+                        .background(.black.opacity(0.68), in: Capsule())
+                        .buttonStyle(.plain)
+                    } else {
+                        Text(previewKindLabel)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(CameraStyle.accent)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(.black.opacity(0.68), in: Capsule())
+                    }
 
                     Button {
                         withAnimation(.easeInOut(duration: 0.15)) { showMetadata.toggle() }
@@ -116,76 +144,82 @@ struct CaptureReviewView: View {
                         Image(systemName: showMetadata ? "info.circle.fill" : "info.circle")
                             .foregroundStyle(.white)
                             .frame(width: 34, height: 34)
-                            .background(.black.opacity(0.65), in: Circle())
+                            .background(.black.opacity(0.68), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(showMetadata ? "Hide capture metadata" : "Show capture metadata")
+                    .accessibilityLabel(showMetadata ? "Hide metadata" : "Show metadata")
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
+
+                if hasBoth {
+                    Text(previewKindLabel)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(CameraStyle.accent)
+                        .padding(.horizontal, 10).padding(.vertical, 3)
+                        .background(.black.opacity(0.65), in: Capsule())
+                }
 
                 Spacer()
 
                 if showMetadata {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 14) {
-                            metaCell("LENS", "\(record.lens.name) (\(record.lens.focalLengthLabel))")
-                            metaCell("ISO", isoDisplay)
-                            metaCell("SHUTTER", shutterDisplay)
-                            metaCell("SIZE", resolutionDisplay)
+                            metaCell("LENS", "\(record.lensName) (\(record.lensFocalLength))")
+                            metaCell("ISO", record.iso.map { String(format: "%.0f", $0) } ?? "—")
+                            metaCell("SHUTTER", ShutterSpeedScale.format(record.exposureSeconds))
+                            metaCell("WB", record.kelvin.map { String(format: "%.0fK", $0) } ?? "—")
                         }
 
                         HStack(spacing: 14) {
-                            metaCell("FORMAT", record.captureFormat?.rawValue ?? "RAW")
-                            if let diag = record.renderDiagnostics {
-                                metaCell("PROFILE", diag.recipe.profile.rawValue)
-                                metaCell("DECODER", "RAW \(diag.decoderVersion)")
-                                metaCell("RENDER", "\(Int((diag.renderDurationSeconds * 1000).rounded())) ms")
+                            metaCell("FORMAT", record.format.rawValue)
+                            metaCell("SIZE", record.rawWidth > 0 ? "\(record.rawWidth)×\(record.rawHeight)" : "—")
+                            if let profile = record.profile { metaCell("PROFILE", profile.rawValue) }
+                            if let dec = record.decoderVersion { metaCell("DECODER", "RAW \(dec)") }
+                            if let sec = record.renderDurationSeconds {
+                                metaCell("RENDER", "\(Int((sec * 1000).rounded())) ms")
                             }
                         }
 
-                        if !currentShot.message.isEmpty {
-                            Text(currentShot.message)
-                                .font(.caption2)
-                                .foregroundStyle(.white.opacity(0.72))
-                        }
-
-                        HStack(spacing: 10) {
-                            if let dng = currentShot.shareableDNG {
-                                ShareLink(item: dng) {
-                                    Label("Export DNG", systemImage: "square.and.arrow.up")
+                        HStack(spacing: 8) {
+                            if let dngURL {
+                                ShareLink(item: dngURL) {
+                                    Label("DNG", systemImage: "square.and.arrow.up")
                                         .font(.caption.weight(.semibold))
-                                        .padding(.horizontal, 12).padding(.vertical, 8)
+                                        .padding(.horizontal, 11).padding(.vertical, 7)
                                         .background(Color.white.opacity(0.12), in: Capsule())
                                 }
                             }
-                            if let jpg = currentShot.shareableJPEG {
-                                ShareLink(item: jpg) {
-                                    Label("Export JPEG", systemImage: "square.and.arrow.up")
+                            if let jpegURL {
+                                ShareLink(item: jpegURL) {
+                                    Label("JPEG", systemImage: "square.and.arrow.up")
                                         .font(.caption.weight(.semibold))
-                                        .padding(.horizontal, 12).padding(.vertical, 8)
+                                        .padding(.horizontal, 11).padding(.vertical, 7)
                                         .background(CameraStyle.accent, in: Capsule())
                                         .foregroundStyle(.black)
                                 }
                             }
-                            if let json = currentShot.sidecar {
-                                ShareLink(item: json) {
+                            if let jsonURL {
+                                Button {
+                                    jsonText = (try? String(contentsOf: jsonURL)) ?? "Unable to read JSON sidecar."
+                                    showJSON = true
+                                } label: {
                                     Label("JSON", systemImage: "doc.text")
                                         .font(.caption.weight(.semibold))
-                                        .padding(.horizontal, 10).padding(.vertical, 8)
-                                        .background(Color.white.opacity(0.10), in: Capsule())
-                                }
-                            } else {
-                                Button {
-                                    camera.exportLastMetadata()
-                                } label: {
-                                    Label("Save JSON", systemImage: "doc.badge.plus")
-                                        .font(.caption.weight(.semibold))
-                                        .padding(.horizontal, 10).padding(.vertical, 8)
+                                        .padding(.horizontal, 10).padding(.vertical, 7)
                                         .background(Color.white.opacity(0.10), in: Capsule())
                                 }
                             }
                             Spacer()
+                            Button {
+                                confirmDelete = true
+                            } label: {
+                                Image(systemName: "trash")
+                                    .foregroundStyle(.red.opacity(0.9))
+                                    .padding(8)
+                                    .background(Color.white.opacity(0.08), in: Circle())
+                            }
+                            .accessibilityLabel("Delete local capture")
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(.white)
@@ -197,7 +231,40 @@ struct CaptureReviewView: View {
             }
         }
         .preferredColorScheme(.dark)
-        .onAppear { loadPreview() }
+        .onAppear {
+            variant = jpegURL != nil ? .jpeg : .raw
+            loadPreview()
+        }
+        .sheet(isPresented: $showJSON) {
+            NavigationStack {
+                ScrollView {
+                    Text(jsonText)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                }
+                .navigationTitle("Diagnostics JSON")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) { Button("Done") { showJSON = false } }
+                    if let jsonURL {
+                        ToolbarItem(placement: .primaryAction) {
+                            ShareLink(item: jsonURL) { Image(systemName: "square.and.arrow.up") }
+                        }
+                    }
+                }
+            }
+            .preferredColorScheme(.dark)
+        }
+        .confirmationDialog("Delete this local PureRAW capture?", isPresented: $confirmDelete, titleVisibility: .visible) {
+            Button("Delete from PureRAW Files", role: .destructive) {
+                camera.deleteRecords([record])
+                dismiss()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Deletes local files in PureRAW’s Files folder. Copies already saved to Apple Photos are untouched.")
+        }
     }
 
     private func metaCell(_ title: String, _ value: String) -> some View {
@@ -212,33 +279,13 @@ struct CaptureReviewView: View {
         }
     }
 
-    private var isoDisplay: String {
-        if let exifISO = record.isoSpeedRatings?.first {
-            return String(format: "%.0f", exifISO)
-        }
-        if let devISO = record.deviceAtRequest?.iso {
-            return String(format: "%.0f", devISO)
-        }
-        return "—"
-    }
-
-    private var shutterDisplay: String {
-        ShutterSpeedScale.format(record.exposureSeconds ?? record.deviceAtRequest?.seconds)
-    }
-
-    private var resolutionDisplay: String {
-        if let diag = record.renderDiagnostics {
-            return "\(diag.outputWidth)×\(diag.outputHeight)"
-        }
-        return "\(record.rawWidth)×\(record.rawHeight)"
-    }
-
     private func loadPreview() {
-        let jpegURL = currentShot.shareableJPEG
-        let dngURL = currentShot.shareableDNG
-        let profileName = record.renderDiagnostics?.recipe.profile.rawValue
+        let targetVariant = variant
+        let jURL = jpegURL
+        let dURL = dngURL
+        let profileName = record.profile?.rawValue
         DispatchQueue.global(qos: .userInitiated).async {
-            if let jpegURL, let data = try? Data(contentsOf: jpegURL),
+            if targetVariant == .jpeg, let jURL, let data = try? Data(contentsOf: jURL),
                let img = autoreleasepool(invoking: { ThumbnailCache.thumbnail(from: data, maxPixelSize: 1800) }) {
                 let label = profileName.map { "Rendered JPEG · \($0)" } ?? "Rendered JPEG"
                 DispatchQueue.main.async {
@@ -247,7 +294,7 @@ struct CaptureReviewView: View {
                 }
                 return
             }
-            if let dngURL, let data = try? Data(contentsOf: dngURL),
+            if let dURL, let data = try? Data(contentsOf: dURL),
                let img = autoreleasepool(invoking: { ThumbnailCache.thumbnail(from: data, maxPixelSize: 1600) }) {
                 DispatchQueue.main.async {
                     self.previewImage = img
@@ -256,7 +303,8 @@ struct CaptureReviewView: View {
                 return
             }
             DispatchQueue.main.async {
-                self.previewKindLabel = record.captureFormat == .raw ? "RAW Preview" : "Capture Preview"
+                self.previewImage = nil
+                self.previewKindLabel = record.savedToPhotos ? "Saved in Photos" : "Preview Unavailable"
             }
         }
     }
