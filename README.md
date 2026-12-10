@@ -2,19 +2,19 @@
 
 PureRAW is a local Bayer RAW still camera for iPhone. The first hardware target is the iPhone 12 Pro running iOS 16 or later. The portrait viewfinder uses a physical rear camera. Each successful shutter request saves AVFoundation’s original DNG bytes and a matching JSON sidecar in Files.
 
-## Verification status at handoff
+## Verification
 
 | Evidence | Status |
 | --- | --- |
 | Windows source checks | Swift syntax parsed. XcodeGen and workflow YAML, target paths, property list, icon and packaging shell syntax checked. |
-| macOS unit tests and iOS compilation | Awaiting the first GitHub Actions run. The source delivery contains no compiled IPA. |
-| Physical-device acceptance | Pending. Bayer support, preview, lens switching, file delivery and installation need testing on an actual handset. |
+| macOS unit tests and iOS compilation | Check the Actions run for the commit you intend to install. Its green build job and downloadable IPA are the evidence for that revision. |
+| Physical-device acceptance | Pending on iPhone 12 Pro running iOS 27.0.1. The acceptance checks below cover preview, lens routing, DNG delivery and file export. |
 
 ## Build from a Windows workstation
 
 GitHub Actions performs all compilation. The repository root must contain `project.yml` and `.github/workflows/ios.yml` side by side with the `App` and `Core` directories. If using the source ZIP, extract it and open the inner `PureRAW` directory. When importing it into a repository, include the hidden `.github` directory.
 
-1. When ready to publish the source, place these files at the root of your GitHub repository on `main` and enable Actions. The workflow runs on pushes and pull requests targeting `main`. Once it exists on the default branch, you can also select **Actions → PureRAW unsigned iOS build → Run workflow**.
+1. Push the source to `main` with Actions enabled. The workflow starts on pushes and pull requests targeting `main`. To rebuild the branch manually, select **Actions → PureRAW unsigned iOS build → Run workflow → main**.
 2. Open the workflow run. The standard `macos-15` job prints its Xcode, SDK, Swift and XcodeGen versions, tests the Foundation core with `swift test`, and generates the project with `xcodegen generate --spec project.yml`. The Xcode project is generated afresh for each build. [XcodeGen](https://github.com/yonaskolb/XcodeGen) · [GitHub runner images](https://github.com/actions/runner-images)
 3. The job builds the `PureRAW` scheme in Release with `iphoneos`, `generic/platform=iOS`, `ARCHS=arm64` and signing disabled. The packaging script creates `Payload/PureRAW.app`, reopens the IPA, and checks the executable, device platform, architecture, signature and provisioning state.
 4. After a successful run, download **PureRAW-V0.1-unsigned-arm64** under **Artifacts**. Extract the outer ZIP to obtain `PureRAW-V0.1-unsigned.ipa`. Compare its SHA-256 to the run summary using PowerShell.
@@ -25,14 +25,14 @@ Get-FileHash .\PureRAW-V0.1-unsigned.ipa -Algorithm SHA256
 
 The job needs repository read access and GitHub’s artifact service. Signing keys, provisioning profiles and Apple accounts belong outside CI. A green run establishes that the core tests passed and that the packaged app compiled for iPhone. Camera acceptance requires the checks below.
 
-## Install the IPA from Windows
+## Install on iPhone using Sideloadly for Windows
 
-An iPhone requires a personally signed and provisioned copy. AltServer for Windows can sign the IPA during installation using a free Apple Account.
+Sideloadly signs the unsigned device IPA on your PC for your iPhone. A free Apple Account is sufficient. [Sideloadly installation and FAQ](https://sideloadly.io/)
 
-1. Set up AltServer on Windows using its prerequisites for Apple device support. Connect the unlocked iPhone over USB and trust the computer. [AltServer Windows setup](https://faq.altstore.io/altstore-classic/how-to-install-altstore-windows)
-2. With AltServer running, hold **Shift** as you click its notification-area icon. Choose **Sideload .ipa…**, select your iPhone and the extracted `PureRAW-V0.1-unsigned.ipa`, and follow the Apple Account signing prompts. [AltServer direct IPA installation](https://faq.altstore.io/release-notes/altserver)
-3. On iOS 16 or later, enable **Settings → Privacy & Security → Developer Mode** and confirm the restart if prompted. If iOS asks for developer trust, open **Settings → General → VPN & Device Management** and trust your own developer profile. Launch PureRAW and tap **Allow Camera**. [Device setup and trust](https://faq.altstore.io/altstore-classic/how-to-install-altstore-windows)
-4. Development provisioning expires. Free-account installs normally need refreshing after seven days. Keep the same account and app identifier for refreshes, and copy important captures out of Files before deleting the app. [AltStore signing and refresh](https://faq.altstore.io/altstore-classic/your-altstore)
+1. Sign in to GitHub, download the artifact from the successful run, and extract the outer ZIP on Windows. Install Sideloadly and the Apple web versions of iTunes and iCloud linked by its Windows installer. [Sideloadly for Windows](https://sideloadly.io/)
+2. Connect the unlocked iPhone over USB, tap **Trust** on the phone, then select the iPhone in Sideloadly. Drag `PureRAW-V0.1-unsigned.ipa` into its window. Use the default Apple ID sideload mode, enter your Apple Account, click **Start**, and complete the authentication prompts in Sideloadly. [Sideloadly](https://sideloadly.io/)
+3. After installation, enable **Settings → Privacy & Security → Developer Mode** if prompted. Restart and confirm on the phone. If iOS prompts for developer trust, open **Settings → General → VPN & Device Management** and trust the profile for your signing account. [Apple Developer Mode](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device/)
+4. Open PureRAW and tap **Allow Camera**. Follow the acceptance table for each discovered lens. With a free Apple Account, refresh the installation within seven days using Sideloadly. Keep the same account and app identifier to retain access to your captures. [Sideloadly refresh FAQ](https://sideloadly.io/)
 
 ## Use the camera
 
