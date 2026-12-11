@@ -1,15 +1,15 @@
-# PureRAW Signature Generation 3 — Pilot Complete (Pending Human Visual Review)
+# PureRAW Signature Generation 3.1 — Development Evaluation Complete (Awaiting Human Review)
 
-- **Branch:** `research/signature-gen3` (production `milestone/v0.7.2`, Astra `codex/signature-gen2`, and iOS V0.5 remain untouched).
-- **Completed:**
-  - Creative diagnosis of Gen 2.1 conservatism (`CREATIVE_DIAGNOSIS.md`).
-  - Targeted Gen 3 extensions (`signature_g3.py`: un-choked gating, expanded safe bounds, smooth black anchor, halo-free Guided-Filter microcontrast, optional natural optical falloff & bounded split-tone).
-  - Controlled `0×`–`4×` strength sweep and `A`–`E` component ablations on the 5 pilot development captures (`#07, #08, #11, #15, #16`).
-  - Native 100% 12MP microcontrast & candidate texture crops (`crops_100pct/`, `microcontrast_guided_100pct/`).
-  - Three genuinely differentiated candidate directions (`PureRAW Documentary`, `PureRAW Classic`, `PureRAW Character`) in `signature_g3_candidates.json`, plus anonymous blind sheets (`blind_review/`) with separated key (`blind_key_open_last/99_Reveal_Key.txt`).
-  - Numerical regression verification (`verify_g3.py` + unmodified V2 oracle) passed.
-- **Not Yet Performed (Intentionally Gated on Human Review):**
-  - Full 21-capture rendering.
-  - Any access to the 6 reserved evaluation captures (`0 / 6` touched).
-  - Any production PureRAW Lab or iOS integration.
-- **Review Package:** `build/PureRAW-Signature-Gen3-Pilot.zip` (excluded from Git).
+- **Branch:** `research/signature-gen3` (production `milestone/v0.7.2` @ `0c26ab1`, Astra `codex/signature-gen2` @ `bb3acf5`, and iOS V0.5 untouched).
+- **Preserved Baseline:** `G3.0` (`signature_g3_candidates.json`) remains completely intact alongside `G3.1` (`signature_g3_1_candidates.json`).
+- **Completed in G3.1:**
+  - Full 15-scene G3.0 baseline audit (`g30_baseline_15/`) and `#07` sensor CFA clipping confirmation (`2.15%` clipped at sensor capture).
+  - Isolated 4-factor portrait study (`portrait_study/` on `#08` & `#09`).
+  - Evidence-guided `G3.1` refinement of `Documentary`, `Classic`, and `Character` (`G3_1_REFINEMENT_NOTES.md`).
+  - Full 15-scene `G3.1` technical comparisons, 18 randomized anonymous `G3.0 vs G3.1` sheets + separated reveal key, `-1` to `+1 EV` exposure robustness with 4-stage clipping telemetry, 6 native 100% 12MP crops, and 12 individual full-resolution 12MP JPEGs.
+  - Unmodified V2 reference oracle & `verify_g3.py` (both G3.0 and G3.1) passed with zero regressions.
+- **Not Yet Performed (Strictly Awaiting Human Review):**
+  - Zero reserved captures accessed (`0 / 6`).
+  - No profiles frozen yet and no winning profile declared (PureRAW will offer Neutral, Documentary, Classic, and Character).
+  - No production Lab or iOS integration performed.
+- **Review Package:** `build/PureRAW-Signature-Gen3.1-Development.zip` (excluded from Git).
