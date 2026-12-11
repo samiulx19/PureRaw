@@ -35,6 +35,7 @@ from pureraw_lab.comparison import (
     save_preference_note,
 )
 from pureraw_lab.contracts import ENGINE_V2_STAGE_CONTRACTS, STAGE_CONTRACTS
+from pureraw_lab.dataset import DatasetInventory, DiscoveredCapture, discover_captures
 from pureraw_lab.decoder import DEMOSAIC_ALGORITHMS, libraw_version_string
 from pureraw_lab.decoder_v2 import BoundedV2DecodeCache, DecodedRec2020V2
 from pureraw_lab.engine_v2 import (
@@ -143,9 +144,9 @@ def get_v2_decode_cache() -> BoundedV2DecodeCache:
     return BoundedV2DecodeCache(max_entries=2)
 
 
-def _list_dng_files() -> list[Path]:
+def _discover_originals_inventory() -> DatasetInventory:
     ORIGINALS_DIR.mkdir(parents=True, exist_ok=True)
-    return sorted([p for p in ORIGINALS_DIR.iterdir() if p.is_file() and p.suffix.lower() == ".dng"])
+    return discover_captures(ORIGINALS_DIR)
 
 
 def _list_reference_images() -> list[Path]:
@@ -279,10 +280,26 @@ def main() -> None:
                 dest.write_bytes(uploaded_dng.getvalue())
                 st.success(f"Imported {uploaded_dng.name}")
 
-        dng_files = _list_dng_files()
-        source_choices = ["Synthetic Reference Test Chart (Built-in)"] + [p.name for p in dng_files]
+        inventory = _discover_originals_inventory()
+        label_counts: dict[str, int] = {}
+        for cap in inventory.unique_captures:
+            label_counts[cap.display_label] = label_counts.get(cap.display_label, 0) + 1
+
+        capture_by_label: dict[str, DiscoveredCapture] = {}
+        source_choices = ["Synthetic Reference Test Chart (Built-in)"]
+        for cap in inventory.unique_captures:
+            lbl = cap.display_label if label_counts[cap.display_label] == 1 else f"{cap.display_label} — {cap.dng_rel_path}"
+            capture_by_label[lbl] = cap
+            source_choices.append(lbl)
+
         selected_label = st.selectbox("Active source", source_choices)
-        active_dng: Path | None = None if selected_label == source_choices[0] else (ORIGINALS_DIR / selected_label)
+        active_capture: DiscoveredCapture | None = capture_by_label.get(selected_label)
+        active_dng: Path | None = active_capture.dng_path if active_capture is not None else None
+        st.caption(
+            f"Recursive scan: {len(inventory.unique_captures)} unique DNGs · "
+            f"{inventory.captures_with_jpeg} matched JPEGs · {inventory.captures_with_json} JSON sidecars · "
+            f"{inventory.duplicate_file_count} SHA-256 duplicates"
+        )
 
         preview_res = st.select_slider(
             "Interactive preview long edge (px)",
@@ -332,7 +349,10 @@ def main() -> None:
 
     if active_dng is not None:
         try:
-            inspection = inspect_raw_file(active_dng)
+            inspection = inspect_raw_file(
+                active_dng,
+                sidecar_json_path=active_capture.json_path if active_capture is not None else None,
+            )
             source_sha = inspection.sha256
             if is_v2:
                 decoded_v2 = v2_cache.get_or_decode(active_dng, source_sha256=source_sha)
@@ -469,6 +489,10 @@ def main() -> None:
                 st.subheader("Sensor & DNG Metadata")
                 st.json({
                     "file_name": inspection.file_name,
+                    "dng_rel_path": active_capture.dng_rel_path if active_capture else inspection.file_name,
+                    "matched_jpeg_rel_path": active_capture.jpeg_rel_path if active_capture else None,
+                    "matched_json_rel_path": active_capture.json_rel_path if active_capture else None,
+                    "sha256_duplicates": active_capture.duplicate_rel_paths if active_capture else [],
                     "sha256": inspection.sha256,
                     "lens_model": inspection.lens_model,
                     "dng_version": inspection.dng_version,
@@ -482,6 +506,50 @@ def main() -> None:
                     "color_matrix_1": inspection.color_matrix_1,
                     "color_matrix_2": inspection.color_matrix_2,
                 })
+                if inspection.sidecar_json:
+                    with st.expander("Matched PureRAW JSON Sidecar", expanded=False):
+                        st.json(inspection.sidecar_json)
+
+        with st.expander(
+            f"Dataset Inventory & SHA-256 Deduplication ({len(inventory.unique_captures)} unique / {inventory.total_dng_files_scanned} scanned)",
+            expanded=False,
+        ):
+            d1, d2, d3, d4 = st.columns(4)
+            d1.metric("Unique DNG Captures", len(inventory.unique_captures))
+            d2.metric("Matched RAW+JPEG", inventory.captures_with_jpeg)
+            d3.metric("Matched JSON Sidecars", inventory.captures_with_json)
+            d4.metric("SHA-256 Duplicates", inventory.duplicate_file_count)
+            if inventory.duplicate_groups:
+                st.warning(
+                    f"Detected {inventory.duplicate_file_count} duplicate DNG file(s) across "
+                    f"{len(inventory.duplicate_groups)} SHA-256 group(s). Original directory structure preserved read-only."
+                )
+                st.json([g.to_dict() for g in inventory.duplicate_groups])
+            if inventory.unique_captures:
+                st.dataframe(
+                    [
+                        {
+                            "Capture ID": c.capture_id,
+                            "DNG Path": c.dng_rel_path,
+                            "JPEG": "Yes" if c.has_jpeg else "No",
+                            "JSON": "Yes" if c.has_json else "No",
+                            "Lens": c.lens_name or "—",
+                            "ISO": int(round(c.iso)) if c.iso is not None else "—",
+                            "Profile": c.sidecar_profile or "—",
+                            "Duplicates": len(c.duplicate_rel_paths),
+                            "SHA-256 (12)": c.sha256[:12],
+                        }
+                        for c in inventory.unique_captures
+                    ],
+                    width="stretch",
+                    hide_index=True,
+                )
+            if st.button("Export Dataset Inventory JSON to workspace/outputs/"):
+                OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+                ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                inv_path = OUTPUTS_DIR / f"dataset-inventory-{ts}.json"
+                inv_path.write_text(inventory.to_json(), encoding="utf-8")
+                st.success(f"Saved `{inv_path.name}`")
 
         with st.expander("Engine Stage Contracts"):
             st.json([c.to_dict() for c in (ENGINE_V2_STAGE_CONTRACTS if is_v2 else STAGE_CONTRACTS)])
@@ -635,7 +703,7 @@ def main() -> None:
             "V2: PureRAW Signature",
             "V2: PureRAW Monochrome",
             "Legacy V0.6: Active Recipe",
-            "Imported Camera JPEG Reference",
+            "Matched / Imported Camera JPEG Reference",
         ]
         c_sel_a, c_sel_b, c_mode = st.columns([1.2, 1.2, 1.0])
         left_choice = c_sel_a.selectbox("Left Candidate", candidate_options, index=1)
@@ -643,15 +711,25 @@ def main() -> None:
         blind_mode = c_mode.checkbox("Blind Randomized A/B", value=False)
 
         ref_img_arr: np.ndarray | None = None
-        if "Imported Camera JPEG Reference" in (left_choice, right_choice):
-            up_ref = st.file_uploader("Upload camera JPEG / HEIC reference", type=["jpg", "jpeg", "png", "heic", "heif"])
+        ref_img_label = "Matched / Imported Camera Reference"
+        if "Matched / Imported Camera JPEG Reference" in (left_choice, right_choice):
+            ref_choices: list[tuple[str, Path]] = []
+            if active_capture is not None and active_capture.jpeg_path is not None:
+                prof_suffix = f" · {active_capture.sidecar_profile}" if active_capture.sidecar_profile else ""
+                ref_choices.append((f"Auto-matched: {active_capture.jpeg_rel_path}{prof_suffix}", active_capture.jpeg_path))
+            up_ref = st.file_uploader("Upload additional camera JPEG / HEIC reference", type=["jpg", "jpeg", "png", "heic", "heif"])
             if up_ref is not None:
                 REF_JPEGS_DIR.mkdir(parents=True, exist_ok=True)
                 (REF_JPEGS_DIR / up_ref.name).write_bytes(up_ref.getvalue())
-            refs = _list_reference_images()
-            if refs:
-                ref_pick = st.selectbox("Reference image", [p.name for p in refs])
-                ref_img_arr, _ = load_reference_image(REF_JPEGS_DIR / ref_pick)
+            for rp in _list_reference_images():
+                ref_choices.append((f"workspace/reference_jpegs/{rp.name}", rp))
+            if ref_choices:
+                ref_map = {lbl: path for lbl, path in ref_choices}
+                ref_pick = st.selectbox("Reference image", [lbl for lbl, _ in ref_choices])
+                ref_img_arr, _ = load_reference_image(ref_map[ref_pick])
+                if ref_img_arr is not None and max(ref_img_arr.shape[:2]) > preview_res:
+                    ref_img_arr = downsample_linear(ref_img_arr, preview_res)
+                ref_img_label = ref_pick
 
         def build_candidate(choice: str) -> tuple[np.ndarray | None, str]:
             if choice == "V2: Active Recipe":
@@ -675,7 +753,7 @@ def main() -> None:
             if choice == "Legacy V0.6: Active Recipe":
                 r = render_active_legacy(legacy_recipe)
                 return r.srgb, f"Legacy V0.6 ({legacy_recipe.profile_name}) · {r.total_duration_ms:.1f} ms"
-            return ref_img_arr, "Imported Camera Reference"
+            return ref_img_arr, ref_img_label
 
         img_left, lbl_left = build_candidate(left_choice)
         img_right, lbl_right = build_candidate(right_choice)
@@ -754,19 +832,24 @@ def main() -> None:
                 out_p = export_jpeg(sheet, OUTPUTS_DIR / f"{stem}-exposure-bracket-{ts}.jpg", quality=95, protected_source=active_dng)
                 st.image(srgb_float_to_uint8(sheet), caption=f"Saved {out_p.name}", width="stretch")
                 st.success(f"Exported contact sheet: `{out_p}`")
-            if b_col2.button("Export Profile Comparison Sheet (V2 Neutral / Signature / Mono / Legacy)"):
+            if b_col2.button("Export Profile Comparison Sheet (Matched JPEG / V2 Neutral / Signature / Mono)"):
                 OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
                 ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
                 stem = active_dng.stem if active_dng else "synthetic_chart"
                 ev_cur = float(v2_recipe.exposure.ev)
                 panels = []
+                if active_capture is not None and active_capture.jpeg_path is not None:
+                    matched_arr, _ = load_reference_image(active_capture.jpeg_path)
+                    prof_lbl = active_capture.sidecar_profile or "Original"
+                    panels.append((matched_arr, f"Matched Capture JPEG ({prof_lbl})"))
                 for pname in ("PureRAW Neutral", "PureRAW Signature", "PureRAW Monochrome"):
                     r_tmp = copy.deepcopy(v2_profiles[pname])
                     r_tmp.exposure.ev = ev_cur
                     panels.append((render_active_v2(r_tmp, full_res=False).srgb, f"V2 {pname} ({ev_cur:+.2f} EV)"))
-                leg_tmp = copy.deepcopy(legacy_recipe)
-                leg_tmp.exposure.exposure_ev = ev_cur
-                panels.append((render_active_legacy(leg_tmp, full_res=False).srgb, f"Legacy V0.6 ({ev_cur:+.2f} EV)"))
+                if len(panels) < 4:
+                    leg_tmp = copy.deepcopy(legacy_recipe)
+                    leg_tmp.exposure.exposure_ev = ev_cur
+                    panels.append((render_active_legacy(leg_tmp, full_res=False).srgb, f"Legacy V0.6 ({ev_cur:+.2f} EV)"))
                 sheet = build_labelled_contact_sheet(
                     panels, cols=2, tile_max_edge=900,
                     title=f"PureRAW Profile Comparison - {stem} - {ev_cur:+.2f} EV",

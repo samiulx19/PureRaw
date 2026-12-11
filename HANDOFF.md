@@ -28,17 +28,20 @@
 - Documented publicly accessible sources (DPReview Leica M11/Q3, Xiaomi 14/15 Ultra, RAW.PIXLS.US CC0, Samsung S7-ISP, MIT-Adobe FiveK, ZRR, RAISE) and separated visual-inspiration galleries from legally cleared quantitative fitting cohorts.
 - **Fitting Blocker (Honest Status):** No legally cleared, matched RAW + Xiaomi Leica Authentic / Leica M11 / Q3 JPEG dataset is publicly licensed for numerical optimization; therefore `fit_pairs_v2` was NOT run on proprietary third-party photos and zero coefficients were fabricated.
 
-### 4. Evaluation Workflow & Launcher Polish
-- Added `baseline_exposure_ev` parsing (`ingestion.py`), `build_labelled_contact_sheet` (`export.py`), synchronized 100% crop comparison and one-click exposure bracket (`0, +0.457, +0.5, +1.0, +1.5, +2.0 EV`) + Reference/Neutral/Signature/Monochrome contact-sheet export in `lab/app.py`.
+### 4. Evaluation Workflow, Recursive Captures Discovery & Launcher Polish
+- Implemented `lab/pureraw_lab/dataset.py` (`discover_captures`) for recursive read-only discovery of PureRAW `Captures/<UUID>/` subfolders and standalone DNGs, automatic companion `.jpg`/`.jpeg`/`.heic`/`.png` and `.json` matching, SHA-256 duplicate detection (preferring richer bundles while preserving original files untouched), and safe ignoring of `__MACOSX` / AppleDouble `._*` artifacts.
+- Integrated recursive capture discovery, matched sidecar inspection, Dataset Inventory & SHA-256 Duplicate Report, and automatic matched-JPEG comparison into `lab/app.py`.
+- Verified against the local private dataset in `lab/workspace/originals/` (excluded from Git): **21 unique DNGs scanned** (**20 matched `RAW+JPEG+JSON` daylight bundles** inside `Captures/<UUID>/` — 16 Wide, 4 Telephoto — plus **1 standalone DNG**, **0 SHA-256 duplicates**, `__MACOSX` & `index.json` ignored cleanly).
+- Added `baseline_exposure_ev` parsing (`ingestion.py`), `build_labelled_contact_sheet` (`export.py`), synchronized 100% crop comparison and one-click exposure bracket (`0, +0.457, +0.5, +1.0, +1.5, +2.0 EV`) + Matched JPEG / Neutral / Signature / Monochrome contact-sheet export in `lab/app.py`.
 - Updated `Launch-PureRAW-Lab.bat` to V0.7.1 with `chcp 65001 >nul`, `PYTHONUTF8=1`, and clean ASCII box banner.
 - Exported local verification contact sheets (gitignored):
   - `lab/workspace/outputs/49AE229D-exposure-bracket-contact-sheet.jpg`
   - `lab/workspace/outputs/49AE229D-v2-profiles-contact-sheet.jpg`
 
 ## Verification & CI Status
-- **Automated Tests (`pytest -v tests/`):** **27 / 27 passed** in `10.03s` (all 16 V0.6 + 9 V0.7 + 2 new V0.7.1 orientation/exposure/contact-sheet tests, plus unmodified Engine 2.0 oracle).
+- **Automated Tests (`pytest -v tests/`):** **29 / 29 passed** in `9.45s` (16 V0.6 + 9 V0.7 + 2 V0.7.1 orientation/exposure + 2 recursive Captures discovery/SHA-256 dedup tests, plus unmodified Engine 2.0 oracle).
 - **Live Local Server:** Verified `127.0.0.1` Streamlit `/_stcore/health` -> `200 ok`.
-- **GitHub Actions Python CI (`.github/workflows/lab-python.yml`, commit `b56123e`):** https://github.com/samiulx19/PureRaw/actions/runs/48636656440 (`completed / success`).
+- **GitHub Actions Python CI (`.github/workflows/lab-python.yml`):** Pushing recursive Captures discovery update to `milestone/v0.7.1` to confirm green CI.
 
 ## Next Step (After V0.7.1)
 - Capture a balanced daylight/mixed-lighting iPhone 12 Pro Bayer DNG cohort (with ColorChecker / neutral grey target and optional matched reference JPEGs) before running quantitative calibration or refining `PureRAW Signature`.
