@@ -19,7 +19,7 @@ import streamlit as st
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from pureraw_lab import ENGINE_V2_VERSION, ENGINE_VERSION, __version__
+from pureraw_lab import ENGINE_V2_VERSION, ENGINE_VERSION, SIGNATURE_G31_ENGINE_VERSION, __version__
 from pureraw_lab.calibration import (
     load_reference_chart_json,
     run_calibration_evaluation,
@@ -86,6 +86,17 @@ from pureraw_lab.recipes import (
     LAB_PRESETS,
     LabRecipe,
     preset_neutral,
+)
+from pureraw_lab.signature_g31 import (
+    DEFAULT_FROZEN_PROFILE_ID,
+    FROZEN_PROFILE_SPECS,
+    FROZEN_PROFILES_BY_ID,
+    FROZEN_PROFILES_BY_NAME,
+    FrozenG31Recipe,
+    get_frozen_profile_parameters,
+    profile_parameters_sha256,
+    render_frozen_g31,
+    sample_g31_tone_curve,
 )
 from pureraw_lab.tone import compute_clipping_stats, render_clipping_overlay, sample_curve_for_plot
 
@@ -163,9 +174,11 @@ def _list_reference_images() -> list[Path]:
 
 def _init_session_state() -> None:
     if "engine_mode" not in st.session_state:
-        st.session_state.engine_mode = "Imaging Engine 2.0"
+        st.session_state.engine_mode = "Imaging Engine 2.0 (Frozen G3.1)"
     if "v2_decoder_policy" not in st.session_state:
         st.session_state.v2_decoder_policy = DECODER_POLICY_V2_R2.policy_id
+    if "g31_recipe" not in st.session_state:
+        st.session_state.g31_recipe = FrozenG31Recipe(profile_id=DEFAULT_FROZEN_PROFILE_ID)
     if "legacy_recipe" not in st.session_state:
         st.session_state.legacy_recipe = preset_neutral()
     if "v2_recipe" not in st.session_state:
@@ -247,6 +260,31 @@ def _plot_v2_tone_curve(recipe: EngineV2Recipe) -> plt.Figure:
     return fig
 
 
+def _plot_g31_tone_curve(profile_id: str) -> plt.Figure:
+    stops, t_lin, t_srgb = sample_g31_tone_curve(profile_id)
+    mid_idx = int(np.argmin(np.abs(stops)))
+    grey_srgb = float(t_srgb[mid_idx])
+    spec = FROZEN_PROFILES_BY_ID[profile_id]
+
+    fig, ax = plt.subplots(figsize=(4.6, 3.5), facecolor="#121417")
+    ax.set_facecolor("#121417")
+    ax.plot(stops, t_srgb, color="#E0B870", linewidth=2.2, label=f"{spec.display_name} sRGB")
+    ax.plot(stops, t_lin, color="#7AA2F7", linewidth=1.3, linestyle="--", label="Display Linear Y")
+    ax.axvline(0.0, color="#4B5263", linestyle=":", linewidth=1.0)
+    ax.scatter([0.0], [grey_srgb], color="#E0B870", s=34, zorder=5, label=f"18% Grey → sRGB {grey_srgb:.4f}")
+    ax.set_xlim(-6.0, 5.0)
+    ax.set_ylim(0, 1.03)
+    ax.set_xlabel("Scene Exposure Relative to 18% Grey (EV stops)", color="#9AA0A6", fontsize=8)
+    ax.set_ylabel("Display Output", color="#9AA0A6", fontsize=8)
+    ax.grid(color="#23262D", linewidth=0.6)
+    ax.tick_params(colors="#9AA0A6", labelsize=8)
+    for spine in ax.spines.values():
+        spine.set_color("#2A2D34")
+    ax.legend(loc="lower right", fontsize=7.2, frameon=False, labelcolor="#D0D4DA")
+    fig.tight_layout(pad=0.5)
+    return fig
+
+
 def main() -> None:
     st.set_page_config(
         page_title=f"PureRAW Lab v{__version__}",
@@ -262,18 +300,26 @@ def main() -> None:
     # --- Sidebar ---
     with st.sidebar:
         st.title("PureRAW Lab")
-        st.caption(f"v{__version__} · {ENGINE_V2_VERSION} · {libraw_version_string()}")
+        st.caption(f"v{__version__} · {SIGNATURE_G31_ENGINE_VERSION} · {libraw_version_string()}")
         st.caption("Localhost-only · Offline · Originals read-only")
 
         st.divider()
         st.subheader("1. Processing Engine")
+        engine_choices = [
+            "Imaging Engine 2.0 (Frozen G3.1)",
+            "Imaging Engine 2.0 (V2 Experimental)",
+            "Legacy V0.6",
+        ]
+        cur_eng_idx = engine_choices.index(st.session_state.engine_mode) if st.session_state.engine_mode in engine_choices else 0
         st.session_state.engine_mode = st.radio(
             "Active engine",
-            ["Imaging Engine 2.0", "Legacy V0.6"],
-            index=0 if st.session_state.engine_mode == "Imaging Engine 2.0" else 1,
-            help="Switch between approved PureRAW-engine-2.0-r1 and frozen Legacy V0.6.",
+            engine_choices,
+            index=cur_eng_idx,
+            help="Switch between Frozen G3.1 production profiles, V2 Experimental parameter editor, and Legacy V0.6.",
         )
-        is_v2 = st.session_state.engine_mode == "Imaging Engine 2.0"
+        is_g31 = st.session_state.engine_mode == "Imaging Engine 2.0 (Frozen G3.1)"
+        is_v2_exp = st.session_state.engine_mode == "Imaging Engine 2.0 (V2 Experimental)"
+        is_v2 = is_g31 or is_v2_exp
         if is_v2:
             policy_ids = list(DECODER_POLICIES_V2.keys())
             cur_pol_idx = policy_ids.index(st.session_state.v2_decoder_policy) if st.session_state.v2_decoder_policy in policy_ids else 0
@@ -335,8 +381,24 @@ def main() -> None:
         )
 
         st.divider()
-        if is_v2:
-            st.subheader("3. Engine 2.0 Profiles")
+        if is_g31:
+            st.subheader("3. Frozen G3.1 Profiles")
+            g31_names = [s.display_name for s in FROZEN_PROFILE_SPECS]
+            cur_g31_name = st.session_state.g31_recipe.display_name
+            cur_g31_idx = g31_names.index(cur_g31_name) if cur_g31_name in g31_names else 0
+            picked_g31 = st.selectbox(
+                "Frozen profile (Documentary = provisional default)",
+                g31_names,
+                index=cur_g31_idx,
+            )
+            picked_spec = FROZEN_PROFILES_BY_NAME[picked_g31]
+            if picked_spec.profile_id != st.session_state.g31_recipe.profile_id:
+                st.session_state.g31_recipe.profile_id = picked_spec.profile_id
+            st.caption(picked_spec.role_summary)
+            st.caption(f"Profile ID: `{picked_spec.profile_id}` · SHA: `{profile_parameters_sha256(picked_spec.profile_id)[:12]}`")
+            st.caption(f"V2 decode cache: {len(v2_cache)} entries (hits: {v2_cache.hits}, misses: {v2_cache.misses})")
+        elif is_v2_exp:
+            st.subheader("3. Engine 2.0 Experimental Profiles")
             prof_names = list(v2_profiles.keys())
             picked_v2 = st.selectbox("Experimental V2 profile", prof_names, index=1 if "PureRAW Signature" in prof_names else 0)
             c1, c2 = st.columns(2)
@@ -365,6 +427,7 @@ def main() -> None:
     decoded_v2: DecodedRec2020V2 | None = None
     decoded_legacy = None
 
+    g31_recipe: FrozenG31Recipe = st.session_state.g31_recipe
     v2_recipe: EngineV2Recipe = st.session_state.v2_recipe
     legacy_recipe: LabRecipe = st.session_state.legacy_recipe
 
@@ -391,6 +454,29 @@ def main() -> None:
         decoded_v2.exif_orientation if decoded_v2 is not None else (inspection.orientation if inspection else 1),
         orientation_override,
     )
+
+    active_iso = float(inspection.iso) if (inspection is not None and inspection.iso is not None) else 100.0
+    g31_recipe.iso = active_iso
+    g31_recipe.decoder_policy_id = st.session_state.v2_decoder_policy
+    g31_recipe.orientation_override = orientation_override
+
+    def render_active_g31(rec: FrozenG31Recipe, *, full_res: bool = False) -> Any:
+        if decoded_v2 is not None:
+            src_arr = decoded_v2.linear_rec2020 if full_res else downsample_linear(decoded_v2.linear_rec2020, preview_res)
+            return render_frozen_g31(
+                src_arr,
+                rec,
+                tile_rows=256,
+                orientation=effective_orientation,
+                decoder_info=decoded_v2.diagnostics_dict(),
+            )
+        return render_frozen_g31(
+            _make_synthetic_test_rec2020(),
+            rec,
+            tile_rows=256,
+            orientation=effective_orientation if orientation_override != "Auto (EXIF)" else 1,
+            decoder_info={"decoder_version": "synthetic-rec2020-chart (no DNG loaded)"},
+        )
 
     def render_active_v2(rec: EngineV2Recipe, *, full_res: bool = False) -> Any:
         if decoded_v2 is not None:
@@ -504,8 +590,12 @@ def main() -> None:
                     e3.metric("DNG BaselineExposure", f"{inspection.baseline_exposure_ev:+.3f} EV" if inspection.baseline_exposure_ev is not None else "—")
                     e4.metric("Highlight Headroom (p99)", f"{exp_rec.stats.headroom_stops_p99:+.2f} EV")
                     if st.button(f"Apply Experimental EV Suggestion ({exp_rec.recommended_ev:+.2f} EV)"):
-                        v2_recipe.exposure.ev = exp_rec.recommended_ev
-                        v2_recipe.exposure.provenance = f"experimental_global_ev ({exp_rec.recommended_ev:+.2f} EV on {decoded_v2.decoder_policy_id})"
+                        if is_g31:
+                            g31_recipe.ev = exp_rec.recommended_ev
+                            g31_recipe.exposure_provenance = f"experimental_global_ev ({exp_rec.recommended_ev:+.2f} EV on {decoded_v2.decoder_policy_id})"
+                        else:
+                            v2_recipe.exposure.ev = exp_rec.recommended_ev
+                            v2_recipe.exposure.provenance = f"experimental_global_ev ({exp_rec.recommended_ev:+.2f} EV on {decoded_v2.decoder_policy_id})"
                         st.rerun()
 
                     st.markdown("**Separated Clipping, Normalization & Exposure Distribution Diagnostics**")
@@ -599,7 +689,26 @@ def main() -> None:
     with tabs[1]:
         st.header(f"Colour Laboratory — {st.session_state.engine_mode}")
         col_ctrl, col_img = st.columns([1.0, 1.3])
-        if is_v2:
+        if is_g31:
+            with col_ctrl:
+                st.info(
+                    "Frozen G3.1 production mode delegates verbatim to the hash-locked `signature_g3.py` reference. "
+                    "Creative profile parameters are locked to prevent drift; exposure (EV) and profile selection remain live."
+                )
+                g31_recipe.ev = st.slider("User Exposure (EV)", EV_BOUNDS[0], EV_BOUNDS[1], float(g31_recipe.ev), 0.05, key="g31_ev_color")
+                st.caption(f"Active profile: **{g31_recipe.display_name}** (`{g31_recipe.profile_id}`) · ISO {g31_recipe.iso:.0f}")
+                with st.expander("Inspect locked frozen profile parameters (read-only)", expanded=False):
+                    st.json(get_frozen_profile_parameters(g31_recipe.profile_id))
+            with col_img:
+                g31_res = render_active_g31(g31_recipe)
+                st.image(
+                    srgb_float_to_uint8(g31_res.srgb),
+                    caption=f"{g31_recipe.display_name} ({g31_recipe.ev:+.2f} EV) · {g31_res.render_time_ms:.1f} ms (frozen float32 tiled)",
+                    alt=f"Frozen {g31_recipe.display_name} colour render preview",
+                    width="stretch",
+                )
+                st.pyplot(_plot_histograms(g31_res.srgb), clear_figure=True, alt=f"RGB and luminance histogram for {g31_recipe.display_name}")
+        elif is_v2_exp:
             with col_ctrl:
                 st.caption("Engine 2.0 uses Oklab periodic chroma lobes + neutral-ray C¹ gamut compression (no second 3×3 creative matrix).")
                 v2_recipe.exposure.ev = st.slider("User Exposure (EV)", EV_BOUNDS[0], EV_BOUNDS[1], float(v2_recipe.exposure.ev), 0.05)
@@ -644,7 +753,29 @@ def main() -> None:
     with tabs[2]:
         st.header(f"Tone Laboratory — {st.session_state.engine_mode}")
         tc_l, tc_r = st.columns([1.0, 1.3])
-        if is_v2:
+        if is_g31:
+            with tc_l:
+                g31_recipe.ev = st.slider("User Exposure (EV)", EV_BOUNDS[0], EV_BOUNDS[1], float(g31_recipe.ev), 0.05, key="g31_ev_tone")
+                show_clip_g31 = st.checkbox("Overlay display clipping (red/blue)", value=False, key="g31_clip")
+                stops_g, _, t_srgb_g = sample_g31_tone_curve(g31_recipe.profile_id)
+                grey_srgb_g = float(t_srgb_g[int(np.argmin(np.abs(stops_g)))])
+                st.metric("18% Scene Grey → Display sRGB Code", f"{grey_srgb_g:.4f} ({int(round(grey_srgb_g * 255))}/255)")
+                st.pyplot(_plot_g31_tone_curve(g31_recipe.profile_id), clear_figure=True, alt=f"Frozen {g31_recipe.display_name} photographic tone curve")
+            with tc_r:
+                g31_res = render_active_g31(g31_recipe)
+                disp = render_clipping_overlay(g31_res.srgb) if show_clip_g31 else g31_res.srgb
+                clip = compute_clipping_stats(g31_res.srgb)
+                st.image(
+                    srgb_float_to_uint8(disp),
+                    caption=f"{g31_recipe.display_name} Tone Render · {g31_res.render_time_ms:.1f} ms",
+                    alt=f"{g31_recipe.display_name} tone preview with optional clipping overlay",
+                    width="stretch",
+                )
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Display Highlight ≥99.6%", f"{clip.highlight_clipped_pct:.3f}%")
+                c2.metric("Display Shadow ≤0.4%", f"{clip.shadow_clipped_pct:.3f}%")
+                c3.metric("Linear Input Y > 1.0", f"{g31_res.clipping_telemetry['linear_input_y_gt_1_pct']:.3f}%")
+        elif is_v2_exp:
             with tc_l:
                 v2_recipe.tone.grey = st.slider("Middle-Grey Placement (g)", TONE_BOUNDS["grey"][0], TONE_BOUNDS["grey"][1], float(v2_recipe.tone.grey), 0.005)
                 v2_recipe.tone.slope = st.slider("Midtone Log Slope (s)", TONE_BOUNDS["slope"][0], TONE_BOUNDS["slope"][1], float(v2_recipe.tone.slope), 0.01)
@@ -683,7 +814,25 @@ def main() -> None:
     with tabs[3]:
         st.header(f"Texture Laboratory — {st.session_state.engine_mode}")
         tx_l, tx_r = st.columns([1.0, 1.4])
-        if is_v2:
+        if is_g31:
+            with tx_l:
+                st.info(
+                    "G3.1 creative profiles apply frozen edge-preserving Guided-Filter microcontrast "
+                    "(r_lo=2, r_hi=18 @ 4032px, zero step overshoot) with ISO-aware gating. V2 Neutral has zero spatial processing."
+                )
+                crop_x = st.slider("100% Crop X", 0.0, 1.0, 0.5, 0.02, key="g31_cx")
+                crop_y = st.slider("100% Crop Y", 0.0, 1.0, 0.5, 0.02, key="g31_cy")
+                crop_sz = st.select_slider("Crop size (native px)", options=[256, 384, 512], value=384, key="g31_csz")
+            with tx_r:
+                full_g31 = render_active_g31(g31_recipe, full_res=True)
+                neut_rec = FrozenG31Recipe(profile_id="pureraw.v2.neutral", ev=g31_recipe.ev, iso=g31_recipe.iso, decoder_policy_id=g31_recipe.decoder_policy_id)
+                full_neut = render_active_g31(neut_rec, full_res=True)
+                c_neut, box = extract_100_percent_crop(full_neut.srgb, crop_x, crop_y, crop_size=crop_sz)
+                c_act, _ = extract_100_percent_crop(full_g31.srgb, crop_x, crop_y, crop_size=crop_sz)
+                cc1, cc2 = st.columns(2)
+                cc1.image(srgb_float_to_uint8(c_neut), caption=f"V2 Neutral (Zero Spatial) {box}", alt="100 percent native crop of V2 Neutral", width="stretch")
+                cc2.image(srgb_float_to_uint8(c_act), caption=f"{g31_recipe.display_name} {box}", alt=f"100 percent native crop of {g31_recipe.display_name}", width="stretch")
+        elif is_v2_exp:
             with tx_l:
                 st.info("Per ENGINE_SPEC.md §5, all V2 default profiles use AHD with zero added grain, zero sharpening, and zero spatial NR.")
                 v2_recipe.optional_texture.flat_chroma_nr_enabled = st.checkbox(
@@ -737,18 +886,22 @@ def main() -> None:
     with tabs[4]:
         st.header("Comparison Workspace")
         candidate_options = [
-            "V2: Active Recipe",
+            "G3.1: Active Frozen Profile",
+            "G3.1: Documentary (Provisional Default)",
+            "G3.1: Classic",
+            "G3.1: Character",
             "V2: PureRAW Neutral",
-            "V2: PureRAW Signature",
             "V2: PureRAW Monochrome",
+            "V2: Active Experimental Recipe",
+            "V2: PureRAW Signature (Old V2)",
             "V2: Old Baseline Decoder (v2-r1 Neutral)",
             "V2: Qualified Decoder (v2-r2 Neutral)",
             "Legacy V0.6: Active Recipe",
             "Matched / Imported Camera JPEG Reference",
         ]
         c_sel_a, c_sel_b, c_mode = st.columns([1.2, 1.2, 1.0])
-        left_choice = c_sel_a.selectbox("Left Candidate", candidate_options, index=1)
-        right_choice = c_sel_b.selectbox("Right Candidate", candidate_options, index=2)
+        left_choice = c_sel_a.selectbox("Left Candidate", candidate_options, index=4)
+        right_choice = c_sel_b.selectbox("Right Candidate", candidate_options, index=1)
         blind_mode = c_mode.checkbox("Blind Randomized A/B", value=False)
 
         ref_img_arr: np.ndarray | None = None
@@ -772,29 +925,49 @@ def main() -> None:
                     ref_img_arr = downsample_linear(ref_img_arr, preview_res)
                 ref_img_label = ref_pick
 
+        active_ev = float(g31_recipe.ev if is_g31 else v2_recipe.exposure.ev)
+
         def build_candidate(choice: str) -> tuple[np.ndarray | None, str]:
-            if choice == "V2: Active Recipe":
+            if choice == "G3.1: Active Frozen Profile":
+                r = render_active_g31(g31_recipe)
+                return r.srgb, f"{g31_recipe.display_name} ({g31_recipe.ev:+.2f} EV) · {r.render_time_ms:.1f} ms"
+            g31_choice_map = {
+                "G3.1: Documentary (Provisional Default)": "pureraw.g3_1.documentary",
+                "G3.1: Classic": "pureraw.g3_1.classic",
+                "G3.1: Character": "pureraw.g3_1.character",
+            }
+            if choice in g31_choice_map:
+                rec = FrozenG31Recipe(
+                    profile_id=g31_choice_map[choice],
+                    ev=active_ev,
+                    iso=active_iso,
+                    decoder_policy_id=st.session_state.v2_decoder_policy,
+                    orientation_override=orientation_override,
+                )
+                r = render_active_g31(rec)
+                return r.srgb, f"{rec.display_name} ({active_ev:+.2f} EV) · {r.render_time_ms:.1f} ms"
+            if choice == "V2: Active Experimental Recipe":
                 r = render_active_v2(v2_recipe)
-                return r.srgb, f"V2 Active ({v2_recipe.profile_name}) · {r.render_time_ms:.1f} ms"
+                return r.srgb, f"V2 Experimental ({v2_recipe.profile_name}) · {r.render_time_ms:.1f} ms"
             if choice == "V2: PureRAW Neutral":
                 rec = copy.deepcopy(v2_profiles["PureRAW Neutral"])
-                rec.exposure.ev = v2_recipe.exposure.ev
+                rec.exposure.ev = active_ev
                 r = render_active_v2(rec)
-                return r.srgb, f"V2 Neutral · {r.render_time_ms:.1f} ms"
-            if choice == "V2: PureRAW Signature":
+                return r.srgb, f"V2 Neutral ({active_ev:+.2f} EV) · {r.render_time_ms:.1f} ms"
+            if choice == "V2: PureRAW Signature (Old V2)":
                 rec = copy.deepcopy(v2_profiles["PureRAW Signature"])
-                rec.exposure.ev = v2_recipe.exposure.ev
+                rec.exposure.ev = active_ev
                 r = render_active_v2(rec)
-                return r.srgb, f"V2 Signature · {r.render_time_ms:.1f} ms"
+                return r.srgb, f"Old V2 Signature ({active_ev:+.2f} EV) · {r.render_time_ms:.1f} ms"
             if choice == "V2: PureRAW Monochrome":
                 rec = copy.deepcopy(v2_profiles["PureRAW Monochrome"])
-                rec.exposure.ev = v2_recipe.exposure.ev
+                rec.exposure.ev = active_ev
                 r = render_active_v2(rec)
-                return r.srgb, f"V2 Monochrome · {r.render_time_ms:.1f} ms"
+                return r.srgb, f"V2 Monochrome ({active_ev:+.2f} EV) · {r.render_time_ms:.1f} ms"
             if choice in ("V2: Old Baseline Decoder (v2-r1 Neutral)", "V2: Qualified Decoder (v2-r2 Neutral)"):
                 pol = DECODER_POLICY_V2_R1 if "v2-r1" in choice else DECODER_POLICY_V2_R2
                 rec = copy.deepcopy(v2_profiles["PureRAW Neutral"])
-                rec.exposure.ev = v2_recipe.exposure.ev
+                rec.exposure.ev = active_ev
                 if active_dng is not None:
                     dec_cmp = v2_cache.get_or_decode(active_dng, source_sha256=source_sha, policy=pol)
                     src_cmp = downsample_linear(dec_cmp.linear_rec2020, preview_res)
@@ -985,7 +1158,63 @@ def main() -> None:
     # =========================================================================
     with tabs[6]:
         st.header(f"Recipes & Export — {st.session_state.engine_mode}")
-        if is_v2:
+        if is_g31:
+            st.caption(
+                f"Active frozen profile: **{g31_recipe.display_name}** (`{g31_recipe.profile_id}`) · "
+                f"EV {g31_recipe.ev:+.2f} · Decoder `{g31_recipe.decoder_policy_id}`"
+            )
+            rc1, rc2 = st.columns(2)
+            if rc1.button("Save Frozen G3.1 Recipe JSON to workspace/recipes/"):
+                RECIPES_DIR.mkdir(parents=True, exist_ok=True)
+                safe = g31_recipe.profile_id.replace(".", "_")
+                out_r = RECIPES_DIR / f"{safe}.g31.json"
+                g31_recipe.save(out_r)
+                st.success(f"Saved {out_r}")
+            up_g31 = rc2.file_uploader("Import Recipe JSON (Frozen G3.1 or Legacy V2)", type=["json"], key="import_g31_json")
+            if up_g31 is not None:
+                raw_txt = up_g31.getvalue().decode("utf-8")
+                try:
+                    parsed = json.loads(raw_txt)
+                    if parsed.get("schema_version") == g31_recipe.schema_version:
+                        st.session_state.g31_recipe = FrozenG31Recipe.from_dict(parsed)
+                        st.success("Imported & verified Frozen G3.1 recipe!")
+                        st.rerun()
+                    else:
+                        st.session_state.v2_recipe = EngineV2Recipe.from_json(raw_txt)
+                        st.session_state.engine_mode = "Imaging Engine 2.0 (V2 Experimental)"
+                        st.success("Imported backward-compatible Engine 2.0 experimental recipe!")
+                        st.rerun()
+                except Exception as exc:
+                    st.error(f"Rejected invalid recipe JSON: {exc}")
+
+            st.divider()
+            st.subheader("Full-Resolution Tiled Colour-Managed Export (256 rows/tile, Frozen G3.1)")
+            fmt_g31 = st.selectbox("Output format", ["sRGB JPEG (q95, 4:4:4, ICC)", "16-bit sRGB TIFF (ICC reference)"], key="fmt_g31")
+            if st.button("Render & Export Full Resolution (Frozen G3.1)", type="primary"):
+                OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+                ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                stem = active_dng.stem if active_dng else "synthetic_chart"
+                full_g31 = render_active_g31(g31_recipe, full_res=True)
+                tag = g31_recipe.profile_id.split(".")[-1]
+                if "JPEG" in fmt_g31:
+                    out_img = export_jpeg(full_g31.srgb, OUTPUTS_DIR / f"{stem}-g31-{tag}-{ts}.jpg", quality=95, protected_source=active_dng)
+                else:
+                    out_img = export_tiff_16bit(full_g31.srgb, OUTPUTS_DIR / f"{stem}-g31-{tag}-{ts}.tif", protected_source=active_dng)
+                out_diag = export_v2_render_diagnostics(
+                    full_g31,
+                    g31_recipe,
+                    source_sha,
+                    OUTPUTS_DIR / f"{stem}-g31-{tag}-{ts}.diagnostics.json",
+                    sensor_clipping=decoded_v2.sensor_clipping_pct if decoded_v2 else None,
+                )
+                st.success(
+                    f"Exported {full_g31.output_width}×{full_g31.output_height} ({g31_recipe.display_name}) "
+                    f"in {full_g31.render_time_ms:.1f} ms → `{out_img.name}` + `{out_diag.name}`"
+                )
+
+            with st.expander("Current Frozen G3.1 Recipe & Provenance JSON"):
+                st.code(g31_recipe.to_json(), language="json")
+        elif is_v2_exp:
             v2_recipe.profile_name = st.text_input("V2 Profile Name", value=v2_recipe.profile_name)
             rc1, rc2 = st.columns(2)
             if rc1.button("Save V2 Recipe JSON to workspace/recipes/"):

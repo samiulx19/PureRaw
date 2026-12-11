@@ -1,0 +1,1282 @@
+{
+  "byte_order": "little",
+  "engine_version": "PureRAW-Signature-G3.1",
+  "frozen_artifact_sha256": {
+    "lab/pureraw_lab/decoder_v2.py": "4d36e909507cad878ac0e9af87712dd622f221e17adb9d79ec3f2807a9fcb278",
+    "lab/pureraw_lab/engine_v2.py": "664c8472f7404afaf1f2c0be480becad0d90d8d25403860c7f0e644901663365",
+    "research/engine-v2/experimental_profiles.json": "ab7e6010ea3d00db6c47b90bc221c72156a426b97ab60be3dfa07628e017b429",
+    "research/engine-v2/reference_engine.py": "ed6a7388d89fcd74eb7ab1dce88e19a3322ea57e37d42b3c32bb324bf51ee6bd",
+    "research/signature-gen3/signature_g3.py": "06ed02eefe3fdf902076a488bac7c9af79c75d8b2f99903eaa9f831938951d8e",
+    "research/signature-gen3/signature_g3_1_candidates.json": "6389ae5acce342d427698574fa8d75cee99e1edf79cdbff556f3b9cf30b11ce5",
+    "research/signature-gen3/signature_g3_candidates.json": "8fae1f3feab8ad0984e0813e6342409ec431414602806e928e94948483967c9d",
+    "research/signature-gen3/verify_g3.py": "4ae74f0aafbf715506b92178abcfabf8d12589970904edef8f6ef29c2434b9c0"
+  },
+  "frozen_manifest_sha256": "4312624cd7ac5fa5c2008dbd3de924d1296ec16de81bfb8670536032835538d6",
+  "input_color_space": "Linear ITU-R BT.2020 D65 (decoder-relative, camera WB applied once)",
+  "layout": "row_major_C",
+  "orientation": 1,
+  "output_encoded_color_space": "sRGB IEC 61966-2-1 D65 (OETF encoded)",
+  "output_linear_color_space": "Display Linear sRGB IEC 61966-2-1 D65",
+  "precision": "ieee754_float32 (expected values computed in float64 oracle, serialized little-endian float32)",
+  "profile_parameters_sha256": {
+    "pureraw.g3_1.character": "c5600cdc7ef74aa4cb82335b67a56cc2c364c8837010cab4c20a5ba3a4aaccf2",
+    "pureraw.g3_1.classic": "0e5303e70f4ecf7a555db2406fe8a773fef89d69fcb2e246e8b61e8dade96a40",
+    "pureraw.g3_1.documentary": "813027cab81399d1b1fe7a2b7f941aa2a16e86338f4f96e751586c1be8a2d1e1",
+    "pureraw.v2.neutral": "765dd15c963ef1de7624ef301d404d5d1a36fa74f3423ef2eba0b7ab2bfb9d36"
+  },
+  "schema_version": "PureRAW-G3.1-Parity-Fixtures-v1",
+  "suites": {
+    "extreme_signed_hdr": {
+      "description": "256 extreme signed negatives (-0.5), zeros, 1e-12, pure Rec.2020 primaries, and +64.0 HDR inputs (V2 Neutral preserves signed Rec.2020 directly; G3.1 clamps negative Rec.2020 channels to 0.0 at its documented nonnegative decoder boundary).",
+      "input": {
+        "byte_length": 3072,
+        "byte_order": "little",
+        "dtype": "ieee754_float32",
+        "file": "s5_extreme_signed_hdr_256_in_rec2020.bin",
+        "layout": "row_major_C",
+        "max": 64.0,
+        "min": -0.5,
+        "sha256": "d6cacfac7d492063f9868419edb23a4e2a717430960b3e65cc921ae5274c82e9",
+        "shape": [
+          256,
+          3
+        ]
+      },
+      "profiles": {
+        "pureraw.g3_1.character": {
+          "linear_srgb": {
+            "byte_length": 3072,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s5_character_linear_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9999976,
+            "min": 0.0,
+            "sha256": "04ffef8471e7e6ab2bd2a9f0dbbf4595df767ab8a0a0d4f7a43c78599e766d8a",
+            "shape": [
+              256,
+              3
+            ]
+          },
+          "negative_channel_policy": "clamped_to_zero_at_g3_1_input_boundary",
+          "srgb": {
+            "byte_length": 3072,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s5_character_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9999989,
+            "min": 0.0,
+            "sha256": "65cf3df3182481292441598f88628d4123395f3175c1214fe67a26a585e49457",
+            "shape": [
+              256,
+              3
+            ]
+          }
+        },
+        "pureraw.g3_1.classic": {
+          "linear_srgb": {
+            "byte_length": 3072,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s5_classic_linear_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9999998,
+            "min": 0.0,
+            "sha256": "7117b6e36a745b5676157f9b3f0661018ef28bf808c7437f4ac8e5bc7daf2957",
+            "shape": [
+              256,
+              3
+            ]
+          },
+          "negative_channel_policy": "clamped_to_zero_at_g3_1_input_boundary",
+          "srgb": {
+            "byte_length": 3072,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s5_classic_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9999999,
+            "min": 0.0,
+            "sha256": "3369242db06895285ae5e061bc5a22957427fa6e5cee1ccc1c142e1e33b50ac6",
+            "shape": [
+              256,
+              3
+            ]
+          }
+        },
+        "pureraw.g3_1.documentary": {
+          "linear_srgb": {
+            "byte_length": 3072,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s5_documentary_linear_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9999999,
+            "min": 0.0,
+            "sha256": "fdc886d9553707e72f2cfbc2ee3ed34f575340d282206c35b7ba8e03b97f5c61",
+            "shape": [
+              256,
+              3
+            ]
+          },
+          "negative_channel_policy": "clamped_to_zero_at_g3_1_input_boundary",
+          "srgb": {
+            "byte_length": 3072,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s5_documentary_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9999999,
+            "min": 0.0,
+            "sha256": "a9024d061adf530dd64f7bbffbb0006fcf057ba9d73bb46f543ffd5cf6b03d8e",
+            "shape": [
+              256,
+              3
+            ]
+          }
+        },
+        "pureraw.v2.neutral": {
+          "linear_srgb": {
+            "byte_length": 3072,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s5_neutral_linear_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9999996,
+            "min": 0.0,
+            "sha256": "979bb6ed9e19049d05a5a1e0aedf4f86cf7d2f9c69a23e34fe2c74936bcf92db",
+            "shape": [
+              256,
+              3
+            ]
+          },
+          "negative_channel_policy": "signed_preserved",
+          "srgb": {
+            "byte_length": 3072,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s5_neutral_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9999998,
+            "min": 0.0,
+            "sha256": "b2471f12a971abf06c67fdfd038065b41d2a5f82a10a7130bd134f20bfb37ae5",
+            "shape": [
+              256,
+              3
+            ]
+          }
+        }
+      }
+    },
+    "guided_filter_edge_and_noise": {
+      "description": "128x128 synthetic step-edge and ISO 50/800 flat-noise luminance patches for Guided-Filter microcontrast parity (size=4032, amount=0.22, r_lo=2, r_hi=18).",
+      "flat_noise_iso50_in_y": {
+        "byte_length": 65536,
+        "byte_order": "little",
+        "dtype": "ieee754_float32",
+        "file": "s6_noise_iso50_128x128_in_y.bin",
+        "layout": "row_major_C",
+        "max": 0.1945179,
+        "min": 0.1638047,
+        "sha256": "403d806408671ac2b301a532bd7a88d75d9cc77bff80a9709aa020da0d1660f3",
+        "shape": [
+          128,
+          128
+        ]
+      },
+      "flat_noise_iso50_out_y": {
+        "byte_length": 65536,
+        "byte_order": "little",
+        "dtype": "ieee754_float32",
+        "file": "s6_noise_iso50_128x128_out_y.bin",
+        "layout": "row_major_C",
+        "max": 0.1945179,
+        "min": 0.1638047,
+        "sha256": "6854bceef8cc39c4cce39f8f249d80c1566e2e968b1bed81896b43fabc3d6721",
+        "shape": [
+          128,
+          128
+        ]
+      },
+      "flat_noise_iso800_in_y": {
+        "byte_length": 65536,
+        "byte_order": "little",
+        "dtype": "ieee754_float32",
+        "file": "s6_noise_iso800_128x128_in_y.bin",
+        "layout": "row_major_C",
+        "max": 0.1979456,
+        "min": 0.1640066,
+        "sha256": "2975b0a1c32a0d002cc9df404ca6cf55babb0c480fcb8b1c89bfa70fc13022f8",
+        "shape": [
+          128,
+          128
+        ]
+      },
+      "flat_noise_iso800_out_y": {
+        "byte_length": 65536,
+        "byte_order": "little",
+        "dtype": "ieee754_float32",
+        "file": "s6_noise_iso800_128x128_out_y.bin",
+        "layout": "row_major_C",
+        "max": 0.1979456,
+        "min": 0.1640066,
+        "sha256": "0cb08731e5655a739ec968c7f20636b4b068dcb26ec07baec9a51ffd42b278fb",
+        "shape": [
+          128,
+          128
+        ]
+      },
+      "measured_flat_noise_sd_ratio_iso50": 1.000031,
+      "measured_flat_noise_sd_ratio_iso800": 1.000015,
+      "measured_step_overshoot": 0.0,
+      "measured_step_undershoot": 0.0,
+      "parameters": {
+        "amount": 0.22,
+        "reference_size": 4032,
+        "sigma_hi": 18.0,
+        "sigma_lo": 2.0
+      },
+      "step_edge_in_y": {
+        "byte_length": 65536,
+        "byte_order": "little",
+        "dtype": "ieee754_float32",
+        "file": "s6_step_edge_128x128_in_y.bin",
+        "layout": "row_major_C",
+        "max": 0.65,
+        "min": 0.08,
+        "sha256": "acfbba71019d3679568527efa2b9915e9b189e4262f53fa6e5a4e989a0acaea6",
+        "shape": [
+          128,
+          128
+        ]
+      },
+      "step_edge_out_y": {
+        "byte_length": 65536,
+        "byte_order": "little",
+        "dtype": "ieee754_float32",
+        "file": "s6_step_edge_128x128_out_y.bin",
+        "layout": "row_major_C",
+        "max": 0.65,
+        "min": 0.08,
+        "sha256": "acfbba71019d3679568527efa2b9915e9b189e4262f53fa6e5a4e989a0acaea6",
+        "shape": [
+          128,
+          128
+        ]
+      }
+    },
+    "hue_boundary_spline": {
+      "description": "720 hue samples (0.5 deg step crossing -180/+180 deg and all 12 30-deg B-spline knots) at Y~0.18.",
+      "input": {
+        "byte_length": 8640,
+        "byte_order": "little",
+        "dtype": "ieee754_float32",
+        "file": "s4_hue_ring_720_in_rec2020.bin",
+        "layout": "row_major_C",
+        "max": 0.3692675,
+        "min": 0.0522126,
+        "sha256": "af05648c79ba7b0b1a938e3bc7402037926ed49dda31e7b1e083323a9676ecf1",
+        "shape": [
+          720,
+          3
+        ]
+      },
+      "profiles": {
+        "pureraw.g3_1.character": {
+          "bspline_deg_chr_den": {
+            "byte_length": 8640,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s4_character_bspline_deg_chr_den.bin",
+            "layout": "row_major_C",
+            "max": 4.4759068,
+            "min": -9.873457,
+            "sha256": "d4bf4982864683cbca221ff1c33b7a943e37ee18276a843c01155702789a67e8",
+            "shape": [
+              720,
+              3
+            ]
+          },
+          "linear_srgb": {
+            "byte_length": 8640,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s4_character_linear_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.4114056,
+            "min": 0.0288182,
+            "sha256": "456c624655b1eee3672cdbba88c545990c65e13c200767e045a12a0a27cb1d61",
+            "shape": [
+              720,
+              3
+            ]
+          },
+          "srgb": {
+            "byte_length": 8640,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s4_character_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.6736714,
+            "min": 0.1856837,
+            "sha256": "966d4bd829d38f644f5ec3ce2ecd28759f612a193a655239a61a298ef9774a43",
+            "shape": [
+              720,
+              3
+            ]
+          }
+        },
+        "pureraw.g3_1.classic": {
+          "bspline_deg_chr_den": {
+            "byte_length": 8640,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s4_classic_bspline_deg_chr_den.bin",
+            "layout": "row_major_C",
+            "max": 4.6918335,
+            "min": -2.0,
+            "sha256": "eb571ee56ef768e7b133d62cae100e1047222d4b7f3a47614cca55e4c2f79068",
+            "shape": [
+              720,
+              3
+            ]
+          },
+          "linear_srgb": {
+            "byte_length": 8640,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s4_classic_linear_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.3870267,
+            "min": 0.0111392,
+            "sha256": "dd9be8651a0f4ada66695d23256161537ea61fd127b03098db6b65e22a0acd91",
+            "shape": [
+              720,
+              3
+            ]
+          },
+          "srgb": {
+            "byte_length": 8640,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s4_classic_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.6553589,
+            "min": 0.1069724,
+            "sha256": "830bed78894a477f45be2c3e257847d7f82fdb0acb4755a4171a9da31d1b315e",
+            "shape": [
+              720,
+              3
+            ]
+          }
+        },
+        "pureraw.g3_1.documentary": {
+          "bspline_deg_chr_den": {
+            "byte_length": 8640,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s4_documentary_bspline_deg_chr_den.bin",
+            "layout": "row_major_C",
+            "max": 3.4256048,
+            "min": -1.2320493,
+            "sha256": "35f0e636cddef8e6ac2be60e3b933962e6198a7b2d935b76f1cd8b20930879c2",
+            "shape": [
+              720,
+              3
+            ]
+          },
+          "linear_srgb": {
+            "byte_length": 8640,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s4_documentary_linear_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.4071535,
+            "min": 0.0141435,
+            "sha256": "c86b406aa0ec18a17e693495d8a4a46993739c166f1c441d6127d7306a2c5cf4",
+            "shape": [
+              720,
+              3
+            ]
+          },
+          "srgb": {
+            "byte_length": 8640,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s4_documentary_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.6705238,
+            "min": 0.1239171,
+            "sha256": "896a6ade8cdce73459563cb71230f02bc0bbf3ce18b3f63d1c4f826cab9ff4ee",
+            "shape": [
+              720,
+              3
+            ]
+          }
+        },
+        "pureraw.v2.neutral": {
+          "linear_srgb": {
+            "byte_length": 8640,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s4_neutral_linear_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.3927849,
+            "min": 0.0193837,
+            "sha256": "70349e9d8c85b5127ab510426f1dea737d62777433b45b91e7faa03c45581119",
+            "shape": [
+              720,
+              3
+            ]
+          },
+          "srgb": {
+            "byte_length": 8640,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s4_neutral_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.6597436,
+            "min": 0.1490256,
+            "sha256": "a2719ffaf4b0cc690385be1eb09d65858f8ac86ba9ae074accc84ccfc4ca214f",
+            "shape": [
+              720,
+              3
+            ]
+          }
+        }
+      }
+    },
+    "luminance_rays_96": {
+      "description": "96 chromaticity rays \u00d7 64 monotonically increasing luminance steps for ray luminance monotonicity checks.",
+      "input": {
+        "byte_length": 73728,
+        "byte_order": "little",
+        "dtype": "ieee754_float32",
+        "file": "s3_luminance_rays_96x64_in_rec2020.bin",
+        "layout": "row_major_C",
+        "max": 66.0818176,
+        "min": 1.16e-05,
+        "sha256": "2fb0f8dab5254aea66849342c5368ad2ceba64428c8c19b1f1774effddc1ae20",
+        "shape": [
+          96,
+          64,
+          3
+        ]
+      },
+      "profiles": {
+        "pureraw.g3_1.character": {
+          "linear_srgb": {
+            "byte_length": 73728,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s3_character_linear_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9999951,
+            "min": 1e-07,
+            "sha256": "4552782b6bdb7aab236fed8dd4ba66d8309a2581cd931eb4b7b6883b517870e5",
+            "shape": [
+              96,
+              64,
+              3
+            ]
+          },
+          "measured_min_ray_dy": 1.936685056021654e-06,
+          "srgb": {
+            "byte_length": 73728,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s3_character_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9999979,
+            "min": 9e-07,
+            "sha256": "94890af3058ec87f231035ce5889589cb8eda7368437b9d4e3c1308d7674724d",
+            "shape": [
+              96,
+              64,
+              3
+            ]
+          }
+        },
+        "pureraw.g3_1.classic": {
+          "linear_srgb": {
+            "byte_length": 73728,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s3_classic_linear_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9999992,
+            "min": 0.0,
+            "sha256": "4e376eb3b888fe217af07f88e43321e903d072a58090f3d5ce2108f5493a0bf6",
+            "shape": [
+              96,
+              64,
+              3
+            ]
+          },
+          "measured_min_ray_dy": 1.954830898573032e-07,
+          "srgb": {
+            "byte_length": 73728,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s3_classic_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9999996,
+            "min": 1e-07,
+            "sha256": "1d2bcd8c4eab75f891175c5ac93731a18a3edc5e7b8556b5b0322c5d51dd7238",
+            "shape": [
+              96,
+              64,
+              3
+            ]
+          }
+        },
+        "pureraw.g3_1.documentary": {
+          "linear_srgb": {
+            "byte_length": 73728,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s3_documentary_linear_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9999996,
+            "min": 0.0,
+            "sha256": "9ac997130e2150008cf65175cd6e7a596b2e5cdad8737f8b7f706ea7f04dbed7",
+            "shape": [
+              96,
+              64,
+              3
+            ]
+          },
+          "measured_min_ray_dy": 9.596530813273114e-07,
+          "srgb": {
+            "byte_length": 73728,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s3_documentary_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9999998,
+            "min": 4e-07,
+            "sha256": "d139b65268b3a9b6e31be2a47a84edceb5f7bb1ddefc45875bf2d393408a3f75",
+            "shape": [
+              96,
+              64,
+              3
+            ]
+          }
+        },
+        "pureraw.v2.neutral": {
+          "linear_srgb": {
+            "byte_length": 73728,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s3_neutral_linear_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9999989,
+            "min": 5e-07,
+            "sha256": "28e63289628393b33c62b1652cd35ed950147fb084d9f8f77ea22852764059ed",
+            "shape": [
+              96,
+              64,
+              3
+            ]
+          },
+          "measured_min_ray_dy": 8.467389802913559e-06,
+          "srgb": {
+            "byte_length": 73728,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s3_neutral_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9999995,
+            "min": 6.6e-06,
+            "sha256": "50fdcf929e004569be81413afb5c48788b69fe71ea574e9994a06855e1cea854",
+            "shape": [
+              96,
+              64,
+              3
+            ]
+          }
+        }
+      }
+    },
+    "neutral_axis_ramp": {
+      "description": "512 neutral-axis (R=G=B) linear Rec.2020 samples including exact 0.0 and 0.18 middle grey.",
+      "input": {
+        "byte_length": 6144,
+        "byte_order": "little",
+        "dtype": "ieee754_float32",
+        "file": "s2_neutral_ramp_512_in_rec2020.bin",
+        "layout": "row_major_C",
+        "max": 16.0,
+        "min": 0.0,
+        "sha256": "bc7f023c2650f263b906b63e315139045c8f144d44d2f095486c0502f4079383",
+        "shape": [
+          512,
+          3
+        ]
+      },
+      "profiles": {
+        "pureraw.g3_1.character": {
+          "linear_srgb": {
+            "byte_length": 6144,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s2_character_linear_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.966987,
+            "min": 0.0,
+            "sha256": "4f235cb59d9884b26e9f86b97830c91068e7b9f68e529eeacbe32710e86a8601",
+            "shape": [
+              512,
+              3
+            ]
+          },
+          "measured_max_channel_spread": 0.02631507537367428,
+          "srgb": {
+            "byte_length": 6144,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s2_character_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9853458,
+            "min": 0.0,
+            "sha256": "fd2ee38111c4cbe211f26ab3611ce8331cdf36213a7beaea0ebae4083df40044",
+            "shape": [
+              512,
+              3
+            ]
+          }
+        },
+        "pureraw.g3_1.classic": {
+          "linear_srgb": {
+            "byte_length": 6144,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s2_classic_linear_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9922186,
+            "min": 0.0,
+            "sha256": "d5267eee77ebd0440b9fdd2e73d6336806b9e2fe5973fa5e42d86b6a875b65bd",
+            "shape": [
+              512,
+              3
+            ]
+          },
+          "measured_max_channel_spread": 2.1007581219034677e-07,
+          "srgb": {
+            "byte_length": 6144,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s2_classic_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9965716,
+            "min": 0.0,
+            "sha256": "6ad067d471ee8970a18a7bb6e20282f72c73ba462ee86198f56df941d58dd450",
+            "shape": [
+              512,
+              3
+            ]
+          }
+        },
+        "pureraw.g3_1.documentary": {
+          "linear_srgb": {
+            "byte_length": 6144,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s2_documentary_linear_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9925225,
+            "min": 0.0,
+            "sha256": "c902fb0e5ba462e9f78e3c03c46d14786ae90132224ae465dcb1c2452c908947",
+            "shape": [
+              512,
+              3
+            ]
+          },
+          "measured_max_channel_spread": 2.0422997837332701e-07,
+          "srgb": {
+            "byte_length": 6144,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s2_documentary_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9967058,
+            "min": 0.0,
+            "sha256": "7563146a1d453305a9e4fe483caa35ab800c0bd799c7a3d7f13b49b10c028e5b",
+            "shape": [
+              512,
+              3
+            ]
+          }
+        },
+        "pureraw.v2.neutral": {
+          "linear_srgb": {
+            "byte_length": 6144,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s2_neutral_linear_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9863857,
+            "min": 0.0,
+            "sha256": "f8a30d41877ce78f47b7688ab3ff4ce0b8ee4380c5c0028080149ee4ec7190a5",
+            "shape": [
+              512,
+              3
+            ]
+          },
+          "measured_max_channel_spread": 8.881784197001252e-16,
+          "srgb": {
+            "byte_length": 6144,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s2_neutral_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9939914,
+            "min": 0.0,
+            "sha256": "c4c2e730e0e5e14af4b95130a61f505a30a58cd57f4d5be136492f25de147d60",
+            "shape": [
+              512,
+              3
+            ]
+          }
+        }
+      }
+    },
+    "random_hdr_8192": {
+      "description": "8,192 random high-dynamic-range linear Rec.2020/D65 pixels (0.0 .. ~25.0) with intermediate and final stages.",
+      "input": {
+        "byte_length": 98304,
+        "byte_order": "little",
+        "dtype": "ieee754_float32",
+        "file": "s1_random_hdr_8192_in_rec2020.bin",
+        "layout": "row_major_C",
+        "max": 25.1345444,
+        "min": 0.0001745,
+        "sha256": "9b959fccac6af98d4b6fb76d4a8726a52f1be68737948a41cfc98837bc175ef1",
+        "shape": [
+          8192,
+          3
+        ]
+      },
+      "profiles": {
+        "pureraw.g3_1.character": {
+          "outputs": {
+            "stage1_y_rec2020": {
+              "byte_length": 32768,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_character_stage1_y_rec2020.bin",
+              "layout": "row_major_C",
+              "max": 24.3993092,
+              "min": 0.0008742,
+              "sha256": "af4029d58c12e249feb040620a6438a3d9d8d22d64dc75577cf305e79f49872d",
+              "shape": [
+                8192
+              ]
+            },
+            "stage2_oklab_norm": {
+              "byte_length": 98304,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_character_stage2_oklab_norm.bin",
+              "layout": "row_major_C",
+              "max": 0.616355,
+              "min": -0.4372041,
+              "sha256": "9021d67d5586bf8b2e87bc347d82330d9aaa9f16a6461258f67f231376f6260e",
+              "shape": [
+                8192,
+                3
+              ]
+            },
+            "stage3_tone_base": {
+              "byte_length": 32768,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_character_stage3_tone_base.bin",
+              "layout": "row_major_C",
+              "max": 0.9777942,
+              "min": 0.0002239,
+              "sha256": "59ea5eee1acd0f37858917ba18141db023ed30c780f75ea505dc2b2bf750d5b0",
+              "shape": [
+                8192
+              ]
+            },
+            "stage3b_bspline_deg_chr_den": {
+              "byte_length": 98304,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_character_stage3b_bspline_deg_chr_den.bin",
+              "layout": "row_major_C",
+              "max": 4.4759588,
+              "min": -9.8735371,
+              "sha256": "64aa6ba43e4b83d427855b18b2e3fe3633ca88067405cf949c5df8747e859c12",
+              "shape": [
+                8192,
+                3
+              ]
+            },
+            "stage4_pre_gamut_linear_srgb": {
+              "byte_length": 98304,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_character_stage4_pre_gamut_linear_srgb.bin",
+              "layout": "row_major_C",
+              "max": 6.4071651,
+              "min": -0.6142576,
+              "sha256": "be5d5db7ce68c6ba90d03c4ba57c68010b07bb91f50301be68d0e6a700936567",
+              "shape": [
+                8192,
+                3
+              ]
+            },
+            "stage5_post_gamut_linear_srgb": {
+              "byte_length": 98304,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_character_stage5_post_gamut_linear_srgb.bin",
+              "layout": "row_major_C",
+              "max": 0.9999876,
+              "min": 6.7e-06,
+              "sha256": "451b0d679ed6536626aec33fc65012add3d37ca2b99931b2719c02e6151eff6f",
+              "shape": [
+                8192,
+                3
+              ]
+            },
+            "stage6_srgb_encoded": {
+              "byte_length": 98304,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_character_stage6_srgb_encoded.bin",
+              "layout": "row_major_C",
+              "max": 0.9999946,
+              "min": 8.67e-05,
+              "sha256": "becbf47594f07ebd7b2eb8492b617df1dedbb36b7021cf13abcf37fbaebdb41d",
+              "shape": [
+                8192,
+                3
+              ]
+            }
+          },
+          "verified_python_float32_max_linear_err": 1.6241065682987e-05
+        },
+        "pureraw.g3_1.classic": {
+          "outputs": {
+            "stage1_y_rec2020": {
+              "byte_length": 32768,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_classic_stage1_y_rec2020.bin",
+              "layout": "row_major_C",
+              "max": 24.3993092,
+              "min": 0.0008742,
+              "sha256": "af4029d58c12e249feb040620a6438a3d9d8d22d64dc75577cf305e79f49872d",
+              "shape": [
+                8192
+              ]
+            },
+            "stage2_oklab_norm": {
+              "byte_length": 98304,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_classic_stage2_oklab_norm.bin",
+              "layout": "row_major_C",
+              "max": 0.616355,
+              "min": -0.4372041,
+              "sha256": "9021d67d5586bf8b2e87bc347d82330d9aaa9f16a6461258f67f231376f6260e",
+              "shape": [
+                8192,
+                3
+              ]
+            },
+            "stage3_tone_base": {
+              "byte_length": 32768,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_classic_stage3_tone_base.bin",
+              "layout": "row_major_C",
+              "max": 0.9958534,
+              "min": 5.18e-05,
+              "sha256": "848b3f67a1ab99d991efa86a407f08f9f56f8c96669d346d79c02586265edb60",
+              "shape": [
+                8192
+              ]
+            },
+            "stage3b_bspline_deg_chr_den": {
+              "byte_length": 98304,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_classic_stage3b_bspline_deg_chr_den.bin",
+              "layout": "row_major_C",
+              "max": 4.6918359,
+              "min": -2.0,
+              "sha256": "e0df46cdbd6f721b3a9774804131086b13e533500a39a9426c03474332a72b5d",
+              "shape": [
+                8192,
+                3
+              ]
+            },
+            "stage4_pre_gamut_linear_srgb": {
+              "byte_length": 98304,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_classic_stage4_pre_gamut_linear_srgb.bin",
+              "layout": "row_major_C",
+              "max": 6.5864058,
+              "min": -0.6207192,
+              "sha256": "ce07c0b475b987759f2c091cb15e29cbac3110ee64dbd5176da803e065dd3a96",
+              "shape": [
+                8192,
+                3
+              ]
+            },
+            "stage5_post_gamut_linear_srgb": {
+              "byte_length": 98304,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_classic_stage5_post_gamut_linear_srgb.bin",
+              "layout": "row_major_C",
+              "max": 0.9999983,
+              "min": 2.9e-06,
+              "sha256": "38523abbe1a6dad0983d9af38b213353f5fa2a5187d81e77e9dc020d1958f439",
+              "shape": [
+                8192,
+                3
+              ]
+            },
+            "stage6_srgb_encoded": {
+              "byte_length": 98304,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_classic_stage6_srgb_encoded.bin",
+              "layout": "row_major_C",
+              "max": 0.9999993,
+              "min": 3.75e-05,
+              "sha256": "55ed9aba3b107b8513ed14632ec926d72a54884471608743dd5b4f5ec7af0fb3",
+              "shape": [
+                8192,
+                3
+              ]
+            }
+          },
+          "verified_python_float32_max_linear_err": 1.0489689469594943e-05
+        },
+        "pureraw.g3_1.documentary": {
+          "outputs": {
+            "stage1_y_rec2020": {
+              "byte_length": 32768,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_documentary_stage1_y_rec2020.bin",
+              "layout": "row_major_C",
+              "max": 24.3993092,
+              "min": 0.0008742,
+              "sha256": "af4029d58c12e249feb040620a6438a3d9d8d22d64dc75577cf305e79f49872d",
+              "shape": [
+                8192
+              ]
+            },
+            "stage2_oklab_norm": {
+              "byte_length": 98304,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_documentary_stage2_oklab_norm.bin",
+              "layout": "row_major_C",
+              "max": 0.616355,
+              "min": -0.4372041,
+              "sha256": "9021d67d5586bf8b2e87bc347d82330d9aaa9f16a6461258f67f231376f6260e",
+              "shape": [
+                8192,
+                3
+              ]
+            },
+            "stage3_tone_base": {
+              "byte_length": 32768,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_documentary_stage3_tone_base.bin",
+              "layout": "row_major_C",
+              "max": 0.9961289,
+              "min": 0.0001428,
+              "sha256": "a708a9c84a902fdc9f690e7afca2fe6ba38f3d4f645c677e39af589bcd2e4b0a",
+              "shape": [
+                8192
+              ]
+            },
+            "stage3b_bspline_deg_chr_den": {
+              "byte_length": 98304,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_documentary_stage3b_bspline_deg_chr_den.bin",
+              "layout": "row_major_C",
+              "max": 3.4256568,
+              "min": -1.2320485,
+              "sha256": "3be51d2f50d7c2cf14bf6706c2983353100400196e75f003acab85afbcfb025b",
+              "shape": [
+                8192,
+                3
+              ]
+            },
+            "stage4_pre_gamut_linear_srgb": {
+              "byte_length": 98304,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_documentary_stage4_pre_gamut_linear_srgb.bin",
+              "layout": "row_major_C",
+              "max": 6.6245093,
+              "min": -0.6104906,
+              "sha256": "179143d8db145826e503034a399b36c579992fc097749dd62da0f24970050392",
+              "shape": [
+                8192,
+                3
+              ]
+            },
+            "stage5_post_gamut_linear_srgb": {
+              "byte_length": 98304,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_documentary_stage5_post_gamut_linear_srgb.bin",
+              "layout": "row_major_C",
+              "max": 0.9999991,
+              "min": 4.6e-06,
+              "sha256": "4488464844f516d0dede336b07dd8c9e0a8b7118dc961e724c6c5819f0f6d29a",
+              "shape": [
+                8192,
+                3
+              ]
+            },
+            "stage6_srgb_encoded": {
+              "byte_length": 98304,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_documentary_stage6_srgb_encoded.bin",
+              "layout": "row_major_C",
+              "max": 0.9999996,
+              "min": 5.94e-05,
+              "sha256": "74d396f3394cd4287441a63f8d3e3233a1cdfa81082cefa1408ecee35ec4e230",
+              "shape": [
+                8192,
+                3
+              ]
+            }
+          },
+          "verified_python_float32_max_linear_err": 1.179459304723185e-05
+        },
+        "pureraw.v2.neutral": {
+          "outputs": {
+            "stage1_y_rec2020": {
+              "byte_length": 32768,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_neutral_stage1_y_rec2020.bin",
+              "layout": "row_major_C",
+              "max": 24.3993092,
+              "min": 0.0008742,
+              "sha256": "af4029d58c12e249feb040620a6438a3d9d8d22d64dc75577cf305e79f49872d",
+              "shape": [
+                8192
+              ]
+            },
+            "stage5_post_gamut_linear_srgb": {
+              "byte_length": 98304,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_neutral_stage5_post_gamut_linear_srgb.bin",
+              "layout": "row_major_C",
+              "max": 0.9999975,
+              "min": 1.23e-05,
+              "sha256": "19a3996d906e92b0353a9c78aa7802f50ffffc450c27feb840859a598565f22c",
+              "shape": [
+                8192,
+                3
+              ]
+            },
+            "stage6_srgb_encoded": {
+              "byte_length": 98304,
+              "byte_order": "little",
+              "dtype": "ieee754_float32",
+              "file": "s1_neutral_stage6_srgb_encoded.bin",
+              "layout": "row_major_C",
+              "max": 0.9999989,
+              "min": 0.0001585,
+              "sha256": "38d654b393e6998b7377e13db861410efe330f66ed39d938298d0ac05b85b049",
+              "shape": [
+                8192,
+                3
+              ]
+            }
+          },
+          "verified_python_float32_max_linear_err": 8.625602001544053e-07
+        }
+      }
+    },
+    "tile_boundary_and_border": {
+      "description": "320x96x3 synthetic 2D linear Rec.2020 image with sharp structure crossing row-256 tile seam and border strips (ISO 100).",
+      "input": {
+        "byte_length": 368640,
+        "byte_order": "little",
+        "dtype": "ieee754_float32",
+        "file": "s7_tile_border_320x96_in_rec2020.bin",
+        "layout": "row_major_C",
+        "max": 1.0618285,
+        "min": 0.002,
+        "sha256": "60338c42acc92aa5729921bb0a56a0d5489964dec66ac309828014e6ac9189a1",
+        "shape": [
+          320,
+          96,
+          3
+        ]
+      },
+      "iso": 100.0,
+      "profiles": {
+        "pureraw.g3_1.character": {
+          "linear_srgb": {
+            "byte_length": 368640,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s7_character_linear_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9922192,
+            "min": 0.0001293,
+            "sha256": "1d6d3f25916f68f9893ec9b3075c33734013ba389dc3614289eaabac059bd2e8",
+            "shape": [
+              320,
+              96,
+              3
+            ]
+          },
+          "measured_tile256_vs_fullframe_max_err": 0.0,
+          "srgb": {
+            "byte_length": 368640,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s7_character_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9965718,
+            "min": 0.0016703,
+            "sha256": "1c46c47f81844f36b0a85c3446f330fbd958a90d1961a86d1417d723a614a721",
+            "shape": [
+              320,
+              96,
+              3
+            ]
+          }
+        },
+        "pureraw.g3_1.classic": {
+          "linear_srgb": {
+            "byte_length": 368640,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s7_classic_linear_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9912202,
+            "min": 0.0001625,
+            "sha256": "205d041d6eda1db98ca7c395d61bd5c9a092184ceb5310abe0d5112a1ec88116",
+            "shape": [
+              320,
+              96,
+              3
+            ]
+          },
+          "measured_tile256_vs_fullframe_max_err": 0.0,
+          "srgb": {
+            "byte_length": 368640,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s7_classic_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9961305,
+            "min": 0.0020993,
+            "sha256": "c7df44974caab5d8f3e6850e777246d4fef48fd3f1b9b12eca2f209da9f8fb12",
+            "shape": [
+              320,
+              96,
+              3
+            ]
+          }
+        },
+        "pureraw.g3_1.documentary": {
+          "linear_srgb": {
+            "byte_length": 368640,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s7_documentary_linear_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9938366,
+            "min": 0.0001477,
+            "sha256": "ed1a4218ff3019feb791617e5a32ab3536ec5dd0dded591ce2c002b49c390091",
+            "shape": [
+              320,
+              96,
+              3
+            ]
+          },
+          "measured_tile256_vs_fullframe_max_err": 0.0,
+          "srgb": {
+            "byte_length": 368640,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s7_documentary_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9972858,
+            "min": 0.001908,
+            "sha256": "ef302eb65c2c5a99c4ebd34c94a30aa8c2eb915e6fd36a56d6f212abcba30629",
+            "shape": [
+              320,
+              96,
+              3
+            ]
+          }
+        },
+        "pureraw.v2.neutral": {
+          "linear_srgb": {
+            "byte_length": 368640,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s7_neutral_linear_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9835795,
+            "min": 0.0001874,
+            "sha256": "0ca0fccaf349c4d45cd7739649b74fbc69b0d2db10f2795e8c90a631e8f9aa17",
+            "shape": [
+              320,
+              96,
+              3
+            ]
+          },
+          "measured_tile256_vs_fullframe_max_err": 0.0,
+          "srgb": {
+            "byte_length": 368640,
+            "byte_order": "little",
+            "dtype": "ieee754_float32",
+            "file": "s7_neutral_srgb.bin",
+            "layout": "row_major_C",
+            "max": 0.9927469,
+            "min": 0.0024213,
+            "sha256": "0713ea638d605dc8dcc2b9239abf374f91236448b936a9ec4a21c488491a47a3",
+            "shape": [
+              320,
+              96,
+              3
+            ]
+          }
+        }
+      },
+      "tile_rows": 256
+    }
+  },
+  "tolerances": {
+    "float32_max_linear_abs_err": 3e-05,
+    "guided_filter_flat_noise_sd_ratio_iso50_max": 1.03,
+    "guided_filter_flat_noise_sd_ratio_iso800_max": 1.02,
+    "guided_filter_step_overshoot_max": 0.01,
+    "guided_filter_step_undershoot_max": 0.01,
+    "hue_monotonicity_min_slope": 0.3,
+    "max_8bit_srgb_code_err": 1,
+    "min_luminance_ray_dy": -1e-12,
+    "neutral_max_spread_character_split_tone": 0.06,
+    "neutral_max_spread_neutral_doc_classic": 3e-06,
+    "tile_vs_fullframe_err_mc_off": 0.0,
+    "tile_vs_fullframe_err_mc_on_with_halo": 0.0002
+  }
+}

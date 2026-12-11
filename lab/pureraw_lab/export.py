@@ -8,6 +8,7 @@ Safety invariants:
 
 from __future__ import annotations
 
+import functools
 import json
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from .recipes import LabRecipe, preset_authentic_inspired, preset_monochrome, pr
 from .tone import apply_exposure_linear, apply_tone_stage
 
 
+@functools.lru_cache(maxsize=1)
 def srgb_icc_bytes() -> bytes:
     profile = ImageCms.createProfile("sRGB")
     return ImageCms.ImageCmsProfile(profile).tobytes()

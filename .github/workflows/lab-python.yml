@@ -2,10 +2,12 @@ name: PureRAW Lab Python tests
 
 on:
   push:
-    branches: [main, milestone/v0.6, milestone/v0.7, milestone/v0.7.1, milestone/v0.7.2]
+    branches: [main, milestone/v0.6, milestone/v0.7, milestone/v0.7.1, milestone/v0.7.2, integration/g3.1-phase1]
     paths:
       - 'lab/**'
+      - 'fixtures/**'
       - 'research/engine-v2/**'
+      - 'research/signature-gen3/**'
       - '.github/workflows/lab-python.yml'
   pull_request:
     branches: [main]
@@ -38,9 +40,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Verify unmodified Engine 2.0 research oracle
+      - name: Verify unmodified Engine 2.0 research oracle and frozen G3.1 suite
         run: |
           python -B research/engine-v2/reference_engine.py
+          python -B research/signature-gen3/verify_g3.py
 
       - name: Run all V0.6 and V0.7 deterministic tests
         working-directory: lab

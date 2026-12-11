@@ -204,6 +204,12 @@ struct SettingsView: View {
                     if let url = camera.state.lastReport {
                         ShareLink(item: url) { Label("Share capabilities JSON", systemImage: "square.and.arrow.up") }
                     }
+
+                    NavigationLink {
+                        DecoderQualificationView(camera: camera)
+                    } label: {
+                        Label("RAW Decoder Qualification (Spike)", systemImage: "waveform.path.ecg")
+                    }
                 } header: {
                     Text("Diagnostics")
                 } footer: {
