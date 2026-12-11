@@ -2,7 +2,7 @@ import AVFoundation
 import CoreImage
 import Foundation
 import ImageIO
-import os.proc
+import os
 import UIKit
 
 struct QualificationBundleResult {
