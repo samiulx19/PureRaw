@@ -885,7 +885,7 @@ final class G31MetalRenderer {
         float L = lab.x;
         float a = lab.y;
         float b = lab.z;
-        float c = hypot(a, b);
+        float c = length(float2(a, b));
         float hueDeg = atan2(b, a) * (180.0f / M_PI_F);
 
         float base = tone_g3(yWork, u.grey, u.slope, u.toe, u.shoulder, u.blackAnchor);

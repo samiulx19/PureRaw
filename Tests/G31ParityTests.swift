@@ -139,13 +139,17 @@ final class G31ParityTests: XCTestCase {
             XCTAssertLessThan(maxAbsDiff(s1Y, try loadFloat32("s1_\(prefix)_stage1_y_rec2020.bin")), Self.float32Tol)
             XCTAssertLessThan(maxAbsDiff(s2Lab, try loadFloat32("s1_\(prefix)_stage2_oklab_norm.bin")), Self.float32Tol)
             XCTAssertLessThan(maxAbsDiff(s3Tone, try loadFloat32("s1_\(prefix)_stage3_tone_base.bin")), Self.float32Tol)
-            XCTAssertLessThan(maxAbsDiff(s3bSpline, try loadFloat32("s1_\(prefix)_stage3b_bspline_deg_chr_den.bin")), 1.0e-4)
+            // stage3b channel 0 is in degrees (up to 10.5 deg); float32 atan2 near c~1e-4 varies by ~0.00026 deg (< 5e-4 deg)
+            XCTAssertLessThan(maxAbsDiff(s3bSpline, try loadFloat32("s1_\(prefix)_stage3b_bspline_deg_chr_den.bin")), 5.0e-4)
             XCTAssertLessThan(maxAbsDiff(s4Pre, try loadFloat32("s1_\(prefix)_stage4_pre_gamut_linear_srgb.bin")), 1.0e-4)
 
             let expPost = try loadFloat32("s1_\(prefix)_stage5_post_gamut_linear_srgb.bin")
             let expSRGB = try loadFloat32("s1_\(prefix)_stage6_srgb_encoded.bin")
-            XCTAssertLessThan(maxAbsDiff(s5Post, expPost), Self.float32Tol, "\(prefix) stage5 linear max err")
-            XCTAssertLessThan(maxAbsDiff(s6SRGB, expSRGB), Self.float32Tol, "\(prefix) stage6 sRGB max err")
+            let errPost = maxAbsDiff(s5Post, expPost)
+            let errSRGB = maxAbsDiff(s6SRGB, expSRGB)
+            print("[G31 CPU Suite 1] \(prefix): linear_max_err=\(errPost), srgb_max_err=\(errSRGB)")
+            XCTAssertLessThan(errPost, Self.float32Tol, "\(prefix) stage5 linear max err")
+            XCTAssertLessThan(errSRGB, Self.float32Tol, "\(prefix) stage6 sRGB max err")
             XCTAssertLessThanOrEqual(max8BitCodeDiff(s6SRGB, expSRGB), Self.max8BitCodeErr)
         }
 
@@ -253,11 +257,12 @@ final class G31ParityTests: XCTestCase {
     // MARK: - Suite 4: 720 Hue Boundary & Periodic Spline Continuity
 
     func testSuite4HueBoundarySplineContinuityAndMonotonicity() throws {
-        let input = try loadFloat32("s4_hue_boundary_720_in_rec2020.bin")
+        let input = try loadFloat32("s4_hue_ring_720_in_rec2020.bin")
         let n = 720
         for (pid, prefix) in [(G31ProfileID.documentary, "documentary"), (.classic, "classic"), (.character, "character")] {
             let params = G31ProfileParameters.frozen(pid)
             let coefs = params.splineCoefs
+            var bsp = [Float](repeating: 0, count: n * 3)
             var lin = [Float](repeating: 0, count: n * 3)
             var srgb = [Float](repeating: 0, count: n * 3)
 
@@ -273,13 +278,27 @@ final class G31ParityTests: XCTestCase {
 
                 let px = SIMD3<Float>(input[i * 3], input[i * 3 + 1], input[i * 3 + 2])
                 let r = G31CPUEngine.developPixelG31(rec2020: px, profile: params, coefs: coefs)
+                bsp[i * 3] = r.stage3bBSpline.x; bsp[i * 3 + 1] = r.stage3bBSpline.y; bsp[i * 3 + 2] = r.stage3bBSpline.z
                 lin[i * 3] = r.stage5PostGamutLinearSRGB.x; lin[i * 3 + 1] = r.stage5PostGamutLinearSRGB.y; lin[i * 3 + 2] = r.stage5PostGamutLinearSRGB.z
                 srgb[i * 3] = r.stage6SRGBEncoded.x; srgb[i * 3 + 1] = r.stage6SRGBEncoded.y; srgb[i * 3 + 2] = r.stage6SRGBEncoded.z
             }
             XCTAssertGreaterThanOrEqual(minSlope, 0.30, "Hue slope folded for \(prefix): \(minSlope)")
+            XCTAssertLessThan(maxAbsDiff(bsp, try loadFloat32("s4_\(prefix)_bspline_deg_chr_den.bin")), 5.0e-4)
             XCTAssertLessThan(maxAbsDiff(lin, try loadFloat32("s4_\(prefix)_linear_srgb.bin")), Self.float32Tol)
             XCTAssertLessThan(maxAbsDiff(srgb, try loadFloat32("s4_\(prefix)_srgb.bin")), Self.float32Tol)
         }
+
+        // Also check V2 Neutral on Suite 4 hue ring
+        var nLin = [Float](repeating: 0, count: n * 3)
+        var nSRGB = [Float](repeating: 0, count: n * 3)
+        for i in 0..<n {
+            let px = SIMD3<Float>(input[i * 3], input[i * 3 + 1], input[i * 3 + 2])
+            let r = G31CPUEngine.developPixelV2Neutral(rec2020: px)
+            nLin[i * 3] = r.linearSRGB.x; nLin[i * 3 + 1] = r.linearSRGB.y; nLin[i * 3 + 2] = r.linearSRGB.z
+            nSRGB[i * 3] = r.srgb.x; nSRGB[i * 3 + 1] = r.srgb.y; nSRGB[i * 3 + 2] = r.srgb.z
+        }
+        XCTAssertLessThan(maxAbsDiff(nLin, try loadFloat32("s4_neutral_linear_srgb.bin")), Self.float32Tol)
+        XCTAssertLessThan(maxAbsDiff(nSRGB, try loadFloat32("s4_neutral_srgb.bin")), Self.float32Tol)
     }
 
     // MARK: - Suite 5: 256 Extreme Signed & +64 HDR Inputs
@@ -457,6 +476,7 @@ final class G31ParityTests: XCTestCase {
         }
 
         let renderer = try G31MetalRenderer(device: dev)
+        print("[G31 Metal GPU] Device: \(dev.name)")
 
         // 1. Suite 1 (8192 x 1 pointwise) + Suite 5 (extreme signed/HDR) + Suite 7 (320 x 96 2D tiled with Guided Filter & vignette)
         let s1In = try loadFloat32("s1_random_hdr_8192_in_rec2020.bin")
@@ -468,13 +488,15 @@ final class G31ParityTests: XCTestCase {
                 rec2020: s1In, width: 8192, height: 1, profileID: pid,
                 apply2DEffects: false, outputEncodedSRGB: true
             )
-            XCTAssertLessThan(maxAbsDiff(gpuS1, try loadFloat32("s1_\(prefix)_stage6_srgb_encoded.bin")), Self.float32Tol, "Metal Suite 1 failed for \(prefix)")
+            let errS1 = maxAbsDiff(gpuS1, try loadFloat32("s1_\(prefix)_stage6_srgb_encoded.bin"))
+            XCTAssertLessThan(errS1, Self.float32Tol, "Metal Suite 1 failed for \(prefix)")
 
             let gpuS5 = try renderer.renderFloatArray(
                 rec2020: s5In, width: 256, height: 1, profileID: pid,
                 apply2DEffects: false, outputEncodedSRGB: true
             )
-            XCTAssertLessThan(maxAbsDiff(gpuS5, try loadFloat32("s5_\(prefix)_srgb.bin")), Self.float32Tol, "Metal Suite 5 failed for \(prefix)")
+            let errS5 = maxAbsDiff(gpuS5, try loadFloat32("s5_\(prefix)_srgb.bin"))
+            XCTAssertLessThan(errS5, Self.float32Tol, "Metal Suite 5 failed for \(prefix)")
 
             let gpuS7 = try renderer.renderFloatArray(
                 rec2020: s7In, width: 96, height: 320, profileID: pid,
@@ -482,8 +504,11 @@ final class G31ParityTests: XCTestCase {
                 apply2DEffects: true, outputEncodedSRGB: true
             )
             let expS7 = try loadFloat32("s7_\(prefix)_srgb.bin")
-            XCTAssertLessThan(maxAbsDiff(gpuS7, expS7), Self.float32Tol, "Metal Suite 7 2D tiled failed for \(prefix)")
-            XCTAssertLessThanOrEqual(max8BitCodeDiff(gpuS7, expS7), Self.max8BitCodeErr)
+            let errS7 = maxAbsDiff(gpuS7, expS7)
+            let codeS7 = max8BitCodeDiff(gpuS7, expS7)
+            print("[G31 Metal GPU] \(prefix): S1_srgb_err=\(errS1), S5_srgb_err=\(errS5), S7_2D_srgb_err=\(errS7), max_8bit_code_err=\(codeS7)")
+            XCTAssertLessThan(errS7, Self.float32Tol, "Metal Suite 7 2D tiled failed for \(prefix)")
+            XCTAssertLessThanOrEqual(codeS7, Self.max8BitCodeErr)
         }
 
         // 2. Verify CIRenderDestination(isFlipped: true) + destOrigin=(0, inTex.height - stripH)
