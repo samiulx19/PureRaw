@@ -1,28 +1,30 @@
 # PureRAW — Engineering Handoff
 
 ## Current Status
-- **Active Branch:** `integration/g3.1-phase1`
-- **Active Milestone:** **PureRAW V0.5.3 — Exposure Reliability & Preview Consistency** (v0.5.3, Build `8`, Bundle ID `org.pureraw.camera`, Min iOS `16.0`).
+- **Active Branch:** `milestone/v0.6.0-native-g3.1`
+- **Active Milestone:** **PureRAW V0.6.0 — Native G3.1 Swift/Metal Rendering Engine** (v0.6.0, Build `9`, Bundle ID `org.pureraw.camera`, Min iOS `16.0`).
 - **Completed Implementation:**
-  - **Auto Exposure (`Balanced RAW` default, midtone-guarded `Highlight Priority`, `Standard Auto`):** Added midtone floor guard preventing backlit windows from crushing indoor rooms, bounded `[−1.0, +0.7] EV` scene-adaptive assist with `0.0 EV` on balanced scenes (zero universal fixed boost), preserved user EV bias, and fixed Auto tap-to-focus to also re-meter `exposurePointOfInterest`.
-  - **Manual Exposure Reliability:** Added real-time `AVCaptureDevice.exposureTargetOffset` meter bar (`−3..0..+3 EV`) in `ControlStrip.swift`, explicit user-triggered `"0 EV"` Match Meter action (never automatic), stopped silently restoring stale cross-session `manualISO`/`manualSeconds` across launches, and preserved exact user-selected exposure without silent compensation.
-  - **Exposure-Aware Live Preview Prototype:** Enabled ISP local-tone-mapping reduction (`isGlobalToneMappingEnabled = true`, `isVideoHDREnabled = false`, toggleable in Pro Tools & Settings), built zero-copy GPU Metal live preview (`App/UI/MetalPreviewSurface.swift` using `MTKView` + `CVMetalTextureCache` + 1-frame semaphore + retained texture handles), and wired live preview telemetry (`p10/p50/p90/mean`, shadow/highlight fractions, GTM/HDR state, preview mode) into `CaptureMetadata.previewAtRequest` (JSON schema v4).
-  - **Rendering Headroom Consistency:** Enabled qualified `CIRAWFilter` `extendedDynamicRangeAmount = 1.0` + pure highlight-only C¹ Metal shoulder (`LinearHighlightShoulderProcessor`, 100% identity on `[0.0, 0.85]`, smooth compression above `0.85`) without shifting shadows or midtones; recorded `extendedDynamicRangeAmount` and `baselineExposureEV` in `RenderDiagnostics`.
-  - **Documentation & Tests:** Wrote `docs/V053_EXPOSURE_RELIABILITY_AND_PREVIEW_REPORT.md` (including 7-condition physical-device validation protocol) and added V0.5.3 Swift core regression tests in `Tests/CoreTests.swift`.
+  - **Native Swift Float32 Reference (`Core/G31Engine.swift`) & Metal GPU Compute Pipeline (`Core/G31MetalRenderer.swift`):** Complete authoritative port of frozen `V2 Neutral`, `G3.1 Documentary` (provisional default), `G3.1 Classic`, and `G3.1 Character` strictly in 32-bit float (separable `BORDER_REFLECT_101` Guided Filter + range clamp + fused Oklab/B-spline/tone/gamut/sRGB kernel + reusable `G31MetalTilePool` ~82 MB at 12MP).
+  - **Qualified Decoder & Fallback Routing (`App/Imaging/RawEngine.swift`):** Pre-RAW-9 `CIRAWFilter` (`boost=0`, `EDR=1.0`, `isGamutMappingEnabled=false`, `isLensCorrectionEnabled=true`, `RGBAf` linear Rec.2020/D65 tiled direct to GPU with zero double-processing); explicit `G31QualificationPolicy` fallback to Legacy Engine 1.0 for unqualified Ultra Wide / Telephoto / ISO > 800 unless opted in.
+  - **Per-Capture Diagnostics & 4-Profile Single-DNG Export (`Core/Imaging.swift`, `Core/CaptureStore.swift`, `App/UI/CaptureReviewView.swift`, `App/UI/SettingsView.swift`, `App/UI/CameraView.swift`, `App/UI/MetalPreviewSurface.swift`):** Records decode/GPU/encode/total latency, `phys_footprint` memory MB, thermal state, clipping %, qualification/fallback provenance; adds **`4×G3.1`** single-DNG batch export in Gallery review and Settings DNG importer.
+  - **Report:** `docs/V060_NATIVE_G31_ENGINE_REPORT.md`.
 - **Preserved Checkpoints & Constraints:**
+  - Tagged V0.5.3 baseline: `v0.5.3 @ ac43b7d` (`integration/g3.1-phase1` preserved untouched).
   - Production V0.7.2 baseline: `milestone/v0.7.2 @ 0c26ab1` (untouched).
-  - Frozen G3.1 validation baseline: `research/signature-gen3 @ ad68a5c` (untouched).
-  - All 8 frozen G3.1 artifact SHA-256 hashes in `research/signature-gen3/FROZEN_MANIFEST_G3_1.json` verified intact (40/40 pytest passed).
-  - G3.1 creative parameters untouched; full native G3.1 Metal renderer intentionally deferred pending physical V0.5.3 exposure validation.
+  - Frozen G3.1 research baseline: `research/signature-gen3 @ ad68a5c` (untouched).
+  - All **8/8 frozen G3.1 artifact SHA-256 hashes** verified intact before and after implementation.
 
-## Verification Status
-- **Verified V0.5.3 Build Commit:** `b6507d7` on `integration/g3.1-phase1`.
-- **Local Desktop Lab (`pytest -v lab/tests/`):** **40/40 PASSED** (including 8/8 frozen G3.1 artifact SHA-256 hashes & parity).
-- **macOS-15 iOS CI (`PureRAW unsigned iOS build`):** **PASSED** — https://github.com/samiulx19/PureRaw/actions/runs/48768287170
-  - `swift test`: **30/30 PASSED** (`CoreTests` 26/26 + `DecoderQualificationTests` 4/4).
+## Verified Builds & Parity Results
+- **Verified V0.6.0 Build Commit:** `a5b02f4` on `milestone/v0.6.0-native-g3.1`.
+- **Windows Python CI (`PureRAW Lab Python tests`):** **40/40 PASSED** — https://github.com/samiulx19/PureRaw/actions/runs/48778335987
+- **macOS-15 iOS CI (`PureRAW unsigned iOS build`):** **PASSED** — https://github.com/samiulx19/PureRaw/actions/runs/48780557617
+  - `swift test`: **40/40 PASSED** (`CoreTests` 26/26, `DecoderQualificationTests` 4/4, `G31ParityTests` 10/10 across all 79 portable fixture binaries).
+  - Live Metal GPU (`Apple Paravirtual device`) 2D tiled Suite 7 sRGB max errors: Neutral `1.10e-6`, Documentary `3.26e-6`, Classic `3.78e-6`, Character `3.77e-6` (`max_8bit_code_err = 1`, contract `< 3.0e-5`).
   - Xcode 16.4 / iOS 18.5 SDK Release `arm64` compilation & IPA verification: **PASSED**.
 - **Installable Unsigned IPA (local, gitignored):**
-  - Path: `build/PureRAW-V0.5.3-unsigned.ipa` (`1,001,288 bytes`)
-  - SHA-256: `4e8de34634bf86d69b75891814b497ec305f704a7edb962048a986dee4ee4cc9`
-  - Verified `Info.plist`: `org.pureraw.camera`, Version `0.5.3` (Build `8`), `MinimumOSVersion 16.0`, unsigned (`_CodeSignature` absent).
-- **Physical-Device Validation:** **Pending** on-device testing on iPhone 12 Pro (iOS 27.0.1) using `docs/V053_EXPOSURE_RELIABILITY_AND_PREVIEW_REPORT.md` Section 5.
+  - Path: `build/PureRAW-V0.6.0-G3.1-Beta-unsigned.ipa` (`1,097,166 bytes`)
+  - SHA-256: `e5882b5854e71b02a24a94461a83a30b6cec7e3447faed212d6d9736e82de730`
+  - Verified `Info.plist`: `org.pureraw.camera`, Version `0.6.0` (Build `9`), `MinimumOSVersion 16.0`, unsigned (`_CodeSignature` absent).
+
+## Pending Next Gate (Awaiting Physical iPhone 12 Pro Evidence)
+- Install `build/PureRAW-V0.6.0-G3.1-Beta-unsigned.ipa` via Sideloadly and execute `docs/V060_NATIVE_G31_ENGINE_REPORT.md` Section 6 to measure real A14 Bionic latency/memory/thermals and review 4-profile photographic output before any creative refinement or release.
