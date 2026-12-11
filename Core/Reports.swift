@@ -67,7 +67,7 @@ struct CapabilityReport: Encodable {
 }
 
 struct CaptureMetadata: Encodable {
-    let schemaVersion = 3
+    let schemaVersion = 4
     let captureID: UUID
     let requestID: Int64
     let requestedAt: Date
@@ -83,6 +83,7 @@ struct CaptureMetadata: Encodable {
     let focalLengthMM: Double?
     let orientation: Int?
     var deviceAtRequest: CameraReadings?
+    var previewAtRequest: PreviewFrameTelemetry?
     var captureFormat: CaptureFormat?
     var renderDiagnostics: RenderDiagnostics?
 }

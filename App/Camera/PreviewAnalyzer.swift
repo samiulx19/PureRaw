@@ -9,12 +9,15 @@ import UIKit
 final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     @Published private(set) var histogram = HistogramData()
     @Published private(set) var overlayImage: CGImage?
+    @Published private(set) var telemetry: PreviewFrameTelemetry?
 
     private let output = AVCaptureVideoDataOutput()
-    private let samples = DispatchQueue(label: "org.pureraw.preview.analysis", qos: .utility)
+    private let samples = DispatchQueue(label: "org.pureraw.preview.analysis", qos: .userInteractive)
     private let stateLock = NSLock()
     private var settings = AnalysisSettings()
     private var thermalConstrained = false
+    private var deviceMeta = (gtmSupported: false, gtmEnabled: false, hdrSupported: false, hdrEnabled: false, colorSpace: "sRGB", mode: PreviewPipelineMode.standardISP)
+    private var latestTelemetry: PreviewFrameTelemetry?
 
     private var lastAnalysisTime: Double = -Double.infinity
     private var lastFrameTime: Double = 0
@@ -28,8 +31,26 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
     private var rgbaBuffer: [UInt8]
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
 
-    var onBrightFraction: ((Double) -> Void)?
+    var onExposureMetrics: ((Double, Double) -> Void)? // (brightFraction, medianLuma)
     var onMetrics: ((Double, Double, Int) -> Void)?
+    var onPreviewFrame: ((CVPixelBuffer) -> Void)?
+
+    func currentTelemetrySnapshot() -> PreviewFrameTelemetry? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return latestTelemetry
+    }
+
+    func updateDevicePreviewMetadata(
+        gtmSupported: Bool, gtmEnabled: Bool,
+        hdrSupported: Bool, hdrEnabled: Bool,
+        colorSpaceName: String,
+        previewMode: PreviewPipelineMode
+    ) {
+        stateLock.lock()
+        deviceMeta = (gtmSupported, gtmEnabled, hdrSupported, hdrEnabled, colorSpaceName, previewMode)
+        stateLock.unlock()
+    }
 
     override init() {
         rgbaBuffer = [UInt8](repeating: 0, count: 160 * 120 * 4)
@@ -131,17 +152,23 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
         stateLock.lock()
         let active = settings
         let constrained = thermalConstrained
+        let devMeta = deviceMeta
         stateLock.unlock()
 
         guard active.needsVideoFeed else { return }
+        guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
-        let minInterval: Double = constrained ? 0.33 : (active.needsOverlayImage ? 0.11 : 0.20)
+        // Forward live CVPixelBuffer at full camera frame rate when Exposure-Aware Metal preview is active.
+        if active.metalPreviewActive {
+            onPreviewFrame?(buffer)
+        }
+
+        let minInterval: Double = constrained ? 0.33 : (active.needsOverlayImage ? 0.11 : 0.18)
         guard now - lastAnalysisTime >= minInterval else { return }
         lastAnalysisTime = now
 
         let analysisStart = ProcessInfo.processInfo.systemUptime
-        guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer),
-              CVPixelBufferGetPlaneCount(buffer) == 2 else { return }
+        guard CVPixelBufferGetPlaneCount(buffer) == 2 else { return }
         guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
 
@@ -157,11 +184,15 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
         let uvH = CVPixelBufferGetHeightOfPlane(buffer, 1)
         let uvRow = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
 
-        let videoRange = CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        let fmtCode = CVPixelBufferGetPixelFormatType(buffer)
+        let videoRange = fmtCode == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
 
-        // 1. Histograms + Highlight Priority bright fraction
+        // 1. Histograms + Exposure Telemetry (mean, p10, p50, p90, shadow & highlight fractions)
         var histData = HistogramData()
+        var lumaBins256 = [Int](repeating: 0, count: 256)
+        var lumaSum = 0.0
         var brightPixels = 0
+        var shadowPixels = 0
         var totalSampled = 0
         let wantsRGB = active.histogramMode == .rgb && uvPtr != nil
         if active.histogramMode == .luma {
@@ -172,7 +203,8 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
             histData.blue = [Int](repeating: 0, count: PreviewLuma.binCount)
         }
 
-        if active.histogramMode.isEnabled || active.highlightPriorityActive {
+        let needsMeterStats = active.histogramMode.isEnabled || active.highlightPriorityActive || active.balancedRAWActive || active.metalPreviewActive
+        if needsMeterStats {
             let stepY = max(1, yH / 48)
             let stepX = max(1, yW / 64)
             for y in stride(from: 0, to: yH, by: stepY) {
@@ -181,11 +213,13 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
                 let uvRowOffset = uvY * uvRow
                 for x in stride(from: 0, to: yW, by: stepX) {
                     let ySample = yPtr[rowOffset + x]
+                    let norm = PreviewAnalysisMath.normalizedLuma(ySample, videoRange: videoRange)
                     totalSampled += 1
-                    if active.highlightPriorityActive {
-                        let norm = PreviewAnalysisMath.normalizedLuma(ySample, videoRange: videoRange)
-                        if norm >= 0.94 { brightPixels += 1 }
-                    }
+                    lumaSum += norm
+                    let b256 = min(255, max(0, Int((norm * 255.0).rounded())))
+                    lumaBins256[b256] += 1
+                    if norm >= 0.94 { brightPixels += 1 }
+                    if norm <= 0.06 { shadowPixels += 1 }
                     if active.histogramMode == .luma {
                         histData.luma[PreviewLuma.bin(ySample, videoRange: videoRange)] += 1
                     } else if wantsRGB, let uvPtr {
@@ -199,6 +233,17 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
                     }
                 }
             }
+        }
+
+        func percentileLuma(_ q: Double) -> Double {
+            guard totalSampled > 0 else { return 0 }
+            let target = Int(Double(totalSampled) * q)
+            var acc = 0
+            for i in 0..<256 {
+                acc += lumaBins256[i]
+                if acc >= target { return Double(i) / 255.0 }
+            }
+            return 1.0
         }
 
         // 2. Focus Peaking + Exposure Zebras overlay into reused 160x120 RGBA buffer
@@ -270,9 +315,35 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
         let fps = smoothedFPS
         let drops = droppedCount
         let brightFraction = totalSampled > 0 ? Double(brightPixels) / Double(totalSampled) : 0
+        let shadowFraction = totalSampled > 0 ? Double(shadowPixels) / Double(totalSampled) : 0
+        let meanLuma = totalSampled > 0 ? lumaSum / Double(totalSampled) : 0
+        let p50Luma = percentileLuma(0.50)
 
-        if active.highlightPriorityActive {
-            onBrightFraction?(brightFraction)
+        let frameTel: PreviewFrameTelemetry? = totalSampled > 0 ? PreviewFrameTelemetry(
+            meanLuma: meanLuma,
+            p10Luma: percentileLuma(0.10),
+            p50Luma: p50Luma,
+            p90Luma: percentileLuma(0.90),
+            shadowFraction: shadowFraction,
+            highlightFraction: brightFraction,
+            videoRange: videoRange,
+            pixelFormatFourCC: PixelFormat(fmtCode).fourCC,
+            activeColorSpace: devMeta.colorSpace,
+            globalToneMappingSupported: devMeta.gtmSupported,
+            globalToneMappingEnabled: devMeta.gtmEnabled,
+            videoHDRSupported: devMeta.hdrSupported,
+            videoHDREnabled: devMeta.hdrEnabled,
+            previewMode: devMeta.mode
+        ) : nil
+
+        if let frameTel {
+            stateLock.lock()
+            latestTelemetry = frameTel
+            stateLock.unlock()
+        }
+
+        if active.highlightPriorityActive || active.balancedRAWActive {
+            onExposureMetrics?(brightFraction, p50Luma)
         }
         onMetrics?(fps, elapsedMs, drops)
 
@@ -282,6 +353,9 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
             }
             if active.needsOverlayImage {
                 self.overlayImage = builtOverlay
+            }
+            if let frameTel {
+                self.telemetry = frameTel
             }
         }
     }

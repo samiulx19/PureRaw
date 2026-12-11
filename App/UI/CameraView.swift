@@ -88,7 +88,9 @@ struct CameraView: View {
             peakingSensitivity: peakingSensitivity,
             zebraThreshold: zebraThreshold,
             shadowWarning: shadowWarning,
-            highlightPriorityActive: state.mode == .auto && state.exposureStrategy == .highlightPriority
+            highlightPriorityActive: state.mode == .auto && state.exposureStrategy == .highlightPriority,
+            balancedRAWActive: state.mode == .auto && state.exposureStrategy == .balancedRAW,
+            metalPreviewActive: state.previewMode == .exposureAwareMetal
         )
     }
 
@@ -115,6 +117,7 @@ struct CameraView: View {
                                     limits: limits,
                                     hapticsEnabled: hapticsEnabled,
                                     onModeChange: { camera.setMode($0, lensID: caps.lens.id) },
+                                    onMatchMeter: { camera.matchManualToMeter(lensID: caps.lens.id) },
                                     apply: { camera.adjust($0, lensID: caps.lens.id) }
                                 )
                                 .id(caps.lens.id)
@@ -183,17 +186,32 @@ struct CameraView: View {
 
     private var viewfinderStack: some View {
         ZStack {
-            CameraPreview(
-                session: camera.session,
-                guide: state.phase == .running ? guide : .none,
-                overlayImage: state.phase == .running ? analyzer.overlayImage : nil,
-                interfaceOrientation: interfaceOrientation,
-                hapticsEnabled: hapticsEnabled,
-                focusPoint: tapAction,
-                lockPoint: lockAction,
-                verticalEVDrag: verticalEVAction
-            )
-            .accessibilityLabel("Live camera preview")
+            if state.previewMode == .exposureAwareMetal && state.phase == .running {
+                MetalCameraPreview(
+                    analyzer: analyzer,
+                    activeProfile: colorProfile,
+                    guide: guide,
+                    overlayImage: analyzer.overlayImage,
+                    interfaceOrientation: interfaceOrientation,
+                    hapticsEnabled: hapticsEnabled,
+                    focusPoint: tapAction,
+                    lockPoint: lockAction,
+                    verticalEVDrag: verticalEVAction
+                )
+                .accessibilityLabel("Exposure-aware Metal live camera preview")
+            } else {
+                CameraPreview(
+                    session: camera.session,
+                    guide: state.phase == .running ? guide : .none,
+                    overlayImage: state.phase == .running ? analyzer.overlayImage : nil,
+                    interfaceOrientation: interfaceOrientation,
+                    hapticsEnabled: hapticsEnabled,
+                    focusPoint: tapAction,
+                    lockPoint: lockAction,
+                    verticalEVDrag: verticalEVAction
+                )
+                .accessibilityLabel("Live camera preview")
+            }
 
             if shutterFlash {
                 Color.black.opacity(0.65).allowsHitTesting(false)
@@ -223,8 +241,18 @@ struct CameraView: View {
                             .buttonStyle(.plain)
                         }
 
-                        if state.mode == .auto && state.exposureStrategy == .highlightPriority && state.phase == .running {
-                            Text(String(format: "HL %+.1f EV", state.highlightOffsetEV))
+                        if state.previewMode == .exposureAwareMetal && state.phase == .running {
+                            Text("METAL PREVIEW · EST.")
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .foregroundStyle(CameraStyle.accent)
+                                .padding(.horizontal, 8).padding(.vertical, 4)
+                                .background(.black.opacity(0.68), in: Capsule())
+                        }
+
+                        if state.mode == .auto && state.phase == .running &&
+                           (state.exposureStrategy == .highlightPriority ||
+                            (state.exposureStrategy == .balancedRAW && abs(state.highlightOffsetEV) >= 0.05)) {
+                            Text(String(format: "%@ %+.1f EV", state.exposureStrategy.shortLabel, state.highlightOffsetEV))
                                 .font(.caption2.monospacedDigit().weight(.bold))
                                 .foregroundStyle(CameraStyle.accent)
                                 .padding(.horizontal, 8).padding(.vertical, 4)
@@ -251,7 +279,18 @@ struct CameraView: View {
                     Spacer()
 
                     if histogramMode.isEnabled && state.analysisActive && state.phase == .running {
-                        HistogramView(analyzer: analyzer, mode: histogramMode)
+                        VStack(alignment: .trailing, spacing: 3) {
+                            HistogramView(analyzer: analyzer, mode: histogramMode)
+                            if let t = analyzer.telemetry {
+                                Text(String(format: "p50 %d%% · HL %d%%",
+                                            Int((t.p50Luma * 100).rounded()),
+                                            Int((t.highlightFraction * 100).rounded())))
+                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.75))
+                                    .padding(.horizontal, 5).padding(.vertical, 2)
+                                    .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 4))
+                            }
+                        }
                     }
                 }
                 .padding(10)
@@ -325,6 +364,7 @@ struct CameraView: View {
                     limits: limits,
                     hapticsEnabled: hapticsEnabled,
                     onModeChange: { camera.setMode($0, lensID: caps.lens.id) },
+                    onMatchMeter: { camera.matchManualToMeter(lensID: caps.lens.id) },
                     apply: { camera.adjust($0, lensID: caps.lens.id) }
                 )
                 .id(caps.lens.id)
@@ -440,7 +480,8 @@ struct CameraView: View {
     private var hasActiveProTools: Bool {
         peakingColor.isEnabled || zebraThreshold.isEnabled || shadowWarning ||
         histogramMode.isEnabled || levelEnabled || guide != .none ||
-        state.exposureStrategy == .highlightPriority || state.intervalState.isRunning
+        state.exposureStrategy != .standard || state.previewMode == .exposureAwareMetal ||
+        state.intervalState.isRunning
     }
 
     private var quickToolsButton: some View {

@@ -2,25 +2,20 @@
 
 ## Current Status
 - **Active Branch:** `integration/g3.1-phase1`
-- **Completed Stage:** Production Integration Phase 1 + Phase 2 + **V0.5.2 Physical-Device Exposure & Decoder Qualification Investigation** (`docs/V052_EXPOSURE_AND_DECODER_INVESTIGATION_REPORT.md`).
-  - Proven & fixed V0.5.1 256-row strip vertical-inversion bug (`Core/DecoderQualification.swift`, `App/Imaging/DecoderQualifier.swift`, asymmetric multi-strip Swift & Python regression tests).
-  - Proven physical iPhone 12 Pro (iOS 27.0.1) `CIRAWFilter` Decoder 8 (`EDR = 1.0`, neutral) matches `LibRaw v2-r2 + DNG FixVignetteRadial` to **`-0.0008 EV` to `-0.0034 EV`**, `WB < 0.0017 EV`, `Oklab ΔE = 0.0059–0.0070`.
-  - Proven indoor midtone darkness was >95% physical sensor underexposure (`ISO 32, 1/287 s, EV100 = 11.16` facing sunlit window) masked by Apple `AVCaptureVideoPreviewLayer` ISP Local Tone Mapping, NOT Engine 1.0 tone/matrix/encoding.
-  - Upgraded `DecoderQualificationView.swift` with multi-capture DNG library picker, source thumbnail/filename/timestamp/SHA-256 verification card, and verbatim original DNG export.
-- **Preserved Checkpoints:**
-  - Production V0.7.2 baseline: `milestone/v0.7.2 @ 0c26ab1` (untouched)
-  - Frozen G3.1 validation baseline: `research/signature-gen3 @ ad68a5c` (untouched)
-  - All 8 frozen artifact SHA-256 hashes in `research/signature-gen3/FROZEN_MANIFEST_G3_1.json` verified intact.
-  - Existing iOS V0.5 production renderer (`App/Imaging/RawEngine.swift`), bundle ID (`org.pureraw.camera`), and iOS 16.0 floor preserved untouched.
+- **Active Milestone:** **PureRAW V0.5.3 — Exposure Reliability & Preview Consistency** (v0.5.3, Build `8`, Bundle ID `org.pureraw.camera`, Min iOS `16.0`).
+- **Completed Implementation:**
+  - **Auto Exposure (`Balanced RAW` default, midtone-guarded `Highlight Priority`, `Standard Auto`):** Added midtone floor guard preventing backlit windows from crushing indoor rooms, bounded `[−1.0, +0.7] EV` scene-adaptive assist with `0.0 EV` on balanced scenes (zero universal fixed boost), preserved user EV bias, and fixed Auto tap-to-focus to also re-meter `exposurePointOfInterest`.
+  - **Manual Exposure Reliability:** Added real-time `AVCaptureDevice.exposureTargetOffset` meter bar (`−3..0..+3 EV`) in `ControlStrip.swift`, explicit user-triggered `"0 EV"` Match Meter action (never automatic), stopped silently restoring stale cross-session `manualISO`/`manualSeconds` across launches, and preserved exact user-selected exposure without silent compensation.
+  - **Exposure-Aware Live Preview Prototype:** Enabled ISP local-tone-mapping reduction (`isGlobalToneMappingEnabled = true`, `isVideoHDREnabled = false`, toggleable in Pro Tools & Settings), built zero-copy GPU Metal live preview (`App/UI/MetalPreviewSurface.swift` using `MTKView` + `CVMetalTextureCache` + 1-frame semaphore + retained texture handles), and wired live preview telemetry (`p10/p50/p90/mean`, shadow/highlight fractions, GTM/HDR state, preview mode) into `CaptureMetadata.previewAtRequest` (JSON schema v4).
+  - **Rendering Headroom Consistency:** Enabled qualified `CIRAWFilter` `extendedDynamicRangeAmount = 1.0` + pure highlight-only C¹ Metal shoulder (`LinearHighlightShoulderProcessor`, 100% identity on `[0.0, 0.85]`, smooth compression above `0.85`) without shifting shadows or midtones; recorded `extendedDynamicRangeAmount` and `baselineExposureEV` in `RenderDiagnostics`.
+  - **Documentation & Tests:** Wrote `docs/V053_EXPOSURE_RELIABILITY_AND_PREVIEW_REPORT.md` (including 7-condition physical-device validation protocol) and added V0.5.3 Swift core regression tests in `Tests/CoreTests.swift`.
+- **Preserved Checkpoints & Constraints:**
+  - Production V0.7.2 baseline: `milestone/v0.7.2 @ 0c26ab1` (untouched).
+  - Frozen G3.1 validation baseline: `research/signature-gen3 @ ad68a5c` (untouched).
+  - All 8 frozen G3.1 artifact SHA-256 hashes in `research/signature-gen3/FROZEN_MANIFEST_G3_1.json` verified intact (40/40 pytest passed).
+  - G3.1 creative parameters untouched; full native G3.1 Metal renderer intentionally deferred pending physical V0.5.3 exposure validation.
 
-## Verified Builds & Artifacts
-- **Windows Python CI (`PureRAW Lab Python tests`):** PASSED — https://github.com/samiulx19/PureRaw/actions/runs/48754334218 (V2 oracle + frozen G3.1 verification + 39/39 pytest).
-- **macOS-15 iOS CI (`PureRAW unsigned iOS build`):** PASSED — https://github.com/samiulx19/PureRaw/actions/runs/48754985411 (26/26 `swift test` + Release arm64 compile + IPA verification).
-- **Diagnostic Unsigned IPA:** `build/PureRAW-V0.5.1-DecoderQual-unsigned.ipa` (`897,261 bytes`, SHA-256 `1beeb19a46b919f0920ec93bf0274b92b8a3eacd689524838bdfab1c9bd8fddf`).
-- **Phase 1 Review Package:** `build/PureRAW-Production-Integration-Phase1.zip` (non-private artifacts only; excluded from Git).
-
-## Pending Next Gate (Awaiting Physical iPhone 12 Pro Results)
-1. Owner installs `build/PureRAW-V0.5.1-DecoderQual-unsigned.ipa` via Sideloadly (`org.pureraw.camera`).
-2. Owner runs **Settings → Diagnostics → RAW Decoder Qualification (Spike)** on 3–5 real iPhone 12 Pro DNGs (following `docs/PHYSICAL_DEVICE_DECODER_QUALIFICATION_GUIDE.md`) and exports the `.zip` qualification bundles locally.
-3. Run `lab/compare_ios_decoder.py` against the matching original DNGs to quantify exact `CIRAWFilter` vs `LibRaw v2-r2` exposure, WB, highlight, colour-space, and Float16 deltas.
-4. Only after physical-device decoder qualification measurements are reviewed, begin full native Swift/Metal G3.1 implementation.
+## Verification Status
+- **Local Desktop Lab (`pytest -v lab/tests/`):** 40/40 PASSED (including 8/8 frozen G3.1 hashes & parity).
+- **CI Workflows & Unsigned V0.5.3 IPA:** Triggered on push to `integration/g3.1-phase1` (details updated below once CI finishes).
+- **Physical-Device Validation:** Pending on-device execution on iPhone 12 Pro (iOS 27.0.1) using `docs/V053_EXPOSURE_RELIABILITY_AND_PREVIEW_REPORT.md` Section 5.

@@ -20,7 +20,9 @@ struct ImportedRender {
 struct CameraState {
     var phase: CameraPhase = .checking
     var mode: CameraMode = .auto
-    var exposureStrategy: ExposureStrategy = .standard
+    var exposureStrategy: ExposureStrategy = .balancedRAW
+    var previewMode: PreviewPipelineMode = .standardISP
+    var reduceISPToneMapping: Bool = true
     var highlightOffsetEV: Double = 0
     var lenses: [Lens] = []
     var completedDiscovery = false
@@ -112,8 +114,8 @@ final class CameraController: ObservableObject {
         static let mode = "cameraMode"
         static let lensType = "lastLensDeviceType"
         static let exposureStrategy = "exposureStrategy"
-        static let manualISO = "persistedManualISO"
-        static let manualSeconds = "persistedManualSeconds"
+        static let previewMode = "previewPipelineMode"
+        static let reduceISPToneMapping = "reduceISPToneMapping"
         static let manualKelvin = "persistedManualKelvin"
     }
 
@@ -129,18 +131,25 @@ final class CameraController: ObservableObject {
            let restoredStrat = ExposureStrategy(rawValue: rawStrat) {
             current.exposureStrategy = restoredStrat
         }
+        if let rawPreview = defaults.string(forKey: PrefKey.previewMode),
+           let restoredPreview = PreviewPipelineMode(rawValue: rawPreview) {
+            current.previewMode = restoredPreview
+        }
+        if defaults.object(forKey: PrefKey.reduceISPToneMapping) != nil {
+            current.reduceISPToneMapping = defaults.bool(forKey: PrefKey.reduceISPToneMapping)
+        }
         persistedLensType = defaults.string(forKey: PrefKey.lensType)
-        let savedISO = defaults.object(forKey: PrefKey.manualISO) as? Double
-        let savedSec = defaults.object(forKey: PrefKey.manualSeconds) as? Double
+        // V0.5.3: Never silently restore stale cross-session Manual ISO or shutter speed across launches.
+        // Only preserve manual WB preference; exposure always seeds fresh from live metering on launch.
         let savedK = defaults.object(forKey: PrefKey.manualKelvin) as? Double
-        manualTargets = ManualTargets(iso: savedISO, seconds: savedSec, focus: nil, kelvin: savedK)
+        manualTargets = ManualTargets(iso: nil, seconds: nil, focus: nil, kelvin: savedK)
         updateThermalState()
         current.metrics.availableStorageBytes = store.availableStorageBytes()
         state = current
 
-        analyzer.onBrightFraction = { [weak self] fraction in
+        analyzer.onExposureMetrics = { [weak self] brightFraction, medianLuma in
             self?.enqueue { camera in
-                camera.handleHighlightPriority(brightFraction: fraction)
+                camera.handleAutoExposureAssist(brightFraction: brightFraction, medianLuma: medianLuma)
             }
         }
         analyzer.onMetrics = { [weak self] fps, analysisMs, drops in
@@ -228,6 +237,8 @@ final class CameraController: ObservableObject {
     private func effectiveAnalysisSettings() -> AnalysisSettings {
         var s = analysisSettings
         s.highlightPriorityActive = (current.mode == .auto && current.exposureStrategy == .highlightPriority && !current.aeafLocked)
+        s.balancedRAWActive = (current.mode == .auto && current.exposureStrategy == .balancedRAW && !current.aeafLocked)
+        s.metalPreviewActive = (current.previewMode == .exposureAwareMetal)
         return s
     }
 
@@ -445,13 +456,14 @@ final class CameraController: ObservableObject {
             refresh(lens, device: device, probe: probe)
             setPhase(.running)
             if current.mode == .manual, let limits = current.selected?.controls {
+                // V0.5.3: Always seed fresh from live device metering when activating a lens or launching,
+                // preventing stale outdoor ISO/shutter from silently underexposing indoor rooms.
                 let readings = DeviceControls.read(device)
-                let prefs = CameraPreferences(
-                    persistedManualISO: manualTargets.iso,
-                    persistedManualSeconds: manualTargets.seconds,
-                    persistedManualKelvin: manualTargets.kelvin
-                )
-                manualTargets = prefs.clampedManualTargets(for: limits, fallback: readings)
+                var seeded = ManualTargets.seeded(from: readings, limits: limits)
+                if let savedK = manualTargets.kelvin, let kRange = limits.kelvin {
+                    seeded.kelvin = kRange.clamp(savedK)
+                }
+                manualTargets = seeded
                 enqueueAdjustment(.setMode(.manual), lensID: lens.id)
             } else {
                 sampleControls()
@@ -496,7 +508,82 @@ final class CameraController: ObservableObject {
             session.addOutput(photos)
         }
         if photos.isAppleProRAWEnabled { photos.isAppleProRAWEnabled = false }
+        DeviceControls.configurePreviewToneMapping(device, reduceISPToneMapping: current.reduceISPToneMapping)
+        publishPreviewDeviceMetadataLocked(device)
         applyConnectionRotationLocked()
+    }
+
+    private func publishPreviewDeviceMetadataLocked(_ device: AVCaptureDevice) {
+        let csName: String
+        switch device.activeColorSpace {
+        case .P3_D65: csName = "P3_D65"
+        case .HLG_BT2020: csName = "HLG_BT2020"
+        default: csName = "sRGB"
+        }
+        analyzer.updateDevicePreviewMetadata(
+            gtmSupported: device.activeFormat.isGlobalToneMappingSupported,
+            gtmEnabled: device.activeFormat.isGlobalToneMappingSupported ? device.isGlobalToneMappingEnabled : false,
+            hdrSupported: device.activeFormat.isVideoHDRSupported,
+            hdrEnabled: device.activeFormat.isVideoHDRSupported ? device.isVideoHDREnabled : false,
+            colorSpaceName: csName,
+            previewMode: current.previewMode
+        )
+    }
+
+    func setPreviewMode(_ mode: PreviewPipelineMode) {
+        enqueue { camera in
+            guard camera.current.previewMode != mode else { return }
+            camera.current.previewMode = mode
+            UserDefaults.standard.set(mode.rawValue, forKey: PrefKey.previewMode)
+            camera.analyzer.updateSettings(camera.effectiveAnalysisSettings(),
+                                           thermalConstrained: camera.current.thermalConstrained)
+            if camera.current.phase == .running, let device = camera.input?.device {
+                camera.publishPreviewDeviceMetadataLocked(device)
+                camera.syncAnalyzerAttachment(device: device)
+            }
+            camera.publish()
+        }
+    }
+
+    func setReduceISPToneMapping(_ enabled: Bool) {
+        enqueue { camera in
+            guard camera.current.reduceISPToneMapping != enabled else { return }
+            camera.current.reduceISPToneMapping = enabled
+            UserDefaults.standard.set(enabled, forKey: PrefKey.reduceISPToneMapping)
+            if let device = camera.input?.device {
+                DeviceControls.configurePreviewToneMapping(device, reduceISPToneMapping: enabled)
+                camera.publishPreviewDeviceMetadataLocked(device)
+                camera.sampleControls()
+            }
+            camera.publish()
+        }
+    }
+
+    // Explicit user-initiated Manual action: shifts shutter/ISO to zero out current exposureTargetOffset (never automatic).
+    func matchManualToMeter(lensID: String) {
+        enqueue { camera in
+            guard camera.foreground, camera.current.phase == .running, camera.current.mode == .manual,
+                  camera.pending == nil, camera.current.selected?.lens.id == lensID,
+                  let limits = camera.current.selected?.controls,
+                  let isoRange = limits.iso, let secRange = limits.seconds,
+                  let device = camera.input?.device else { return }
+            let offset = Double(device.exposureTargetOffset)
+            guard offset.isFinite, abs(offset) >= 0.08 else { return }
+            // Negative exposureTargetOffset means current exposure is darker than metered target -> need MORE light (scale > 1).
+            let neededScale = pow(2.0, -offset)
+            let curSec = device.exposureDuration.seconds
+            let curISO = Double(device.iso)
+            guard curSec > 0, curISO > 0 else { return }
+            // Prefer keeping shutter handholdable (<= 1/30s) when lifting, using ISO for remaining gain; when darkening, speed up shutter first.
+            let maxHandholdSec = min(secRange.high, max(curSec, 1.0 / 30.0))
+            var targetSec = secRange.clamp(curSec * neededScale)
+            if neededScale > 1.0 {
+                targetSec = min(targetSec, maxHandholdSec)
+            }
+            let remainingScale = neededScale / max(1e-9, targetSec / curSec)
+            let targetISO = isoRange.clamp(curISO * remainingScale)
+            camera.enqueueAdjustment(.manualExposure(iso: targetISO, seconds: targetSec), lensID: lensID)
+        }
     }
 
     private func refresh(_ lens: Lens, device: AVCaptureDevice, probe: VideoProbe) {
@@ -540,13 +627,15 @@ final class CameraController: ObservableObject {
         }
     }
 
-    private func handleHighlightPriority(brightFraction: Double) {
+    private func handleAutoExposureAssist(brightFraction: Double, medianLuma: Double) {
         guard foreground, current.phase == .running, current.mode == .auto,
-              current.exposureStrategy == .highlightPriority, !current.aeafLocked,
+              current.exposureStrategy != .standard, !current.aeafLocked,
               pending == nil, let selected = current.selected, let biasRange = selected.controls?.bias else { return }
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastHighlightApply >= 0.45 else { return }
-        guard let newOffset = highlightController.update(brightFraction: brightFraction) else { return }
+        guard let newOffset = highlightController.update(brightFraction: brightFraction,
+                                                         medianLuma: medianLuma,
+                                                         strategy: current.exposureStrategy) else { return }
         lastHighlightApply = now
         current.highlightOffsetEV = newOffset
         let targetBias = highlightController.effectiveBias(userBias: userBiasEV, range: biasRange)
@@ -803,7 +892,9 @@ final class CameraController: ObservableObject {
                                               processedFormat: nil, processedFileType: nil)
         settings.photoQualityPrioritization = .speed
         let delegate = RAWPhotoDelegate(requestID: settings.uniqueID, format: type, lens: selected.lens,
-                                        readings: DeviceControls.read(device), workQueue: fileQueue) { [weak self] result in
+                                        readings: DeviceControls.read(device),
+                                        previewTelemetry: analyzer.currentTelemetrySnapshot(),
+                                        workQueue: fileQueue) { [weak self] result in
             self?.enqueue { camera in
                 camera.pending = nil
                 camera.current.capturing = false
@@ -889,9 +980,8 @@ final class CameraController: ObservableObject {
     }
 
     private func persistManualTargets() {
+        // V0.5.3: Only persist manual WB kelvin; never persist stale manual ISO/shutter across sessions.
         let defaults = UserDefaults.standard
-        if let iso = manualTargets.iso { defaults.set(iso, forKey: PrefKey.manualISO) }
-        if let sec = manualTargets.seconds { defaults.set(sec, forKey: PrefKey.manualSeconds) }
         if let k = manualTargets.kelvin { defaults.set(k, forKey: PrefKey.manualKelvin) }
     }
 
@@ -899,7 +989,7 @@ final class CameraController: ObservableObject {
         enqueue { camera in
             guard let range = camera.current.selected?.controls?.bias else { return }
             camera.userBiasEV = range.clamp(bias)
-            let target = camera.current.exposureStrategy == .highlightPriority
+            let target = camera.current.exposureStrategy != .standard
                 ? camera.highlightController.effectiveBias(userBias: camera.userBiasEV, range: range)
                 : camera.userBiasEV
             camera.enqueueAdjustment(.bias(target), lensID: lensID)

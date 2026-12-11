@@ -136,7 +136,7 @@ final class CoreTests: XCTestCase {
 
             let exported = try store.export(record)
             let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: exported)) as? [String: Any])
-            XCTAssertEqual(json["schemaVersion"] as? Int, 3)
+            XCTAssertEqual(json["schemaVersion"] as? Int, 4)
             let device = try XCTUnwrap(json["deviceAtRequest"] as? [String: Any])
             XCTAssertEqual(device["iso"] as? Double, 100)
             XCTAssertEqual(device["kelvin"] as? Double, 5200)
@@ -537,5 +537,122 @@ final class CoreTests: XCTestCase {
         let longRange = try XCTUnwrap(AdjustmentRange(1.0 / 8000, 10.0))
         XCTAssertEqual(ShutterSpeedScale.snapIfClose(3.95, in: longRange), 4.0, accuracy: 1e-9)
         XCTAssertEqual(ShutterSpeedScale.format(4.0), "4.0\"")
+    }
+
+    func testManualExposureMeterReadingClassificationAndSafety() {
+        let balanced = ExposureMeterReading.from(exposureTargetOffset: 0.02)
+        XCTAssertEqual(balanced.severity, .balanced)
+        XCTAssertEqual(balanced.label, "0.0 EV")
+        XCTAssertEqual(balanced.clampedFraction, 0.02 / 3.0, accuracy: 1e-9)
+
+        let under = ExposureMeterReading.from(exposureTargetOffset: -0.9)
+        XCTAssertEqual(under.severity, .underexposed)
+        XCTAssertEqual(under.label, "-0.9 EV")
+
+        let severeUnder = ExposureMeterReading.from(exposureTargetOffset: -4.2)
+        XCTAssertEqual(severeUnder.severity, .underexposedSevere)
+        XCTAssertEqual(severeUnder.clampedFraction, -1.0, accuracy: 1e-9)
+
+        let over = ExposureMeterReading.from(exposureTargetOffset: 1.0)
+        XCTAssertEqual(over.severity, .overexposed)
+
+        let severeOver = ExposureMeterReading.from(exposureTargetOffset: 3.8)
+        XCTAssertEqual(severeOver.severity, .overexposedSevere)
+        XCTAssertEqual(severeOver.clampedFraction, 1.0, accuracy: 1e-9)
+
+        let nanMeter = ExposureMeterReading.from(exposureTargetOffset: .nan)
+        XCTAssertEqual(nanMeter.severity, .balanced)
+        XCTAssertEqual(nanMeter.offsetEV, 0.0)
+    }
+
+    func testBalancedRAWExposureStrategyGuardsMidtonesAndProtectsHighlights() throws {
+        var controller = HighlightPriorityController()
+
+        // 1. Balanced daylight/indoor scene: zero universal boost applied
+        XCTAssertNil(controller.update(brightFraction: 0.01, medianLuma: 0.38, strategy: .balancedRAW))
+        XCTAssertEqual(controller.autoOffsetEV, 0.0, accuracy: 1e-9)
+
+        // 2. Indoor room facing bright window (low midtones p50=0.20, bright=0.12):
+        // Midtone floor guard must refuse to darken the room further!
+        for _ in 0..<8 {
+            _ = controller.update(brightFraction: 0.12, medianLuma: 0.20, strategy: .balancedRAW)
+        }
+        XCTAssertGreaterThanOrEqual(controller.autoOffsetEV, 0.0)
+
+        // 3. Severe backlit underexposure trap (p50=0.10, bright=0.04):
+        // Bounded positive lift <= +0.7 EV
+        for _ in 0..<12 {
+            _ = controller.update(brightFraction: 0.04, medianLuma: 0.10, strategy: .balancedRAW)
+        }
+        XCTAssertGreaterThan(controller.autoOffsetEV, 0.0)
+        XCTAssertLessThanOrEqual(controller.autoOffsetEV, 0.7 + 1e-9)
+
+        // 4. Bright clipped outdoor sky with healthy midtones (p50=0.55, bright=0.25):
+        // Bounded negative highlight protection >= -1.0 EV
+        controller.reset()
+        for _ in 0..<12 {
+            _ = controller.update(brightFraction: 0.25, medianLuma: 0.55, strategy: .balancedRAW)
+        }
+        XCTAssertLessThan(controller.autoOffsetEV, 0.0)
+        XCTAssertGreaterThanOrEqual(controller.autoOffsetEV, -1.0 - 1e-9)
+
+        // 5. Standard Auto always resets offset to 0.0
+        let resetEV = controller.update(brightFraction: 0.25, medianLuma: 0.55, strategy: .standard)
+        XCTAssertEqual(resetEV, 0.0)
+        XCTAssertEqual(controller.autoOffsetEV, 0.0)
+    }
+
+    func testPreviewTelemetryAndEDRDiagnosticsSerialization() throws {
+        try withStore { store in
+            let telemetry = PreviewFrameTelemetry(
+                meanLuma: 0.36, p10Luma: 0.08, p50Luma: 0.32, p90Luma: 0.74,
+                shadowFraction: 0.04, highlightFraction: 0.02, videoRange: false,
+                pixelFormatFourCC: "420f", activeColorSpace: "sRGB",
+                globalToneMappingSupported: true, globalToneMappingEnabled: true,
+                videoHDRSupported: true, videoHDREnabled: false,
+                previewMode: .exposureAwareMetal
+            )
+            var record = metadata(count: 4, exposure: 1.0 / 60.0)
+            record.deviceAtRequest = CameraReadings(
+                iso: 200, seconds: 1.0 / 60.0, bias: 0.0, position: 0.5, kelvin: 5000,
+                aperture: 1.6, customExposure: true, automaticExposure: false,
+                lockedFocus: false, lockedWB: true,
+                exposureTargetOffset: -1.25,
+                globalToneMappingEnabled: true,
+                videoHDREnabled: false
+            )
+            record.previewAtRequest = telemetry
+            record.renderDiagnostics = RenderDiagnostics(
+                decoderVersion: "8", workingColorSpace: "kCGColorSpaceExtendedLinearSRGB (RGBAh)",
+                renderDurationSeconds: 0.31, outputWidth: 4032, outputHeight: 3024,
+                jpegByteCount: 1234, recipe: ProcessingRecipe.defaultRecipe(for: .authentic),
+                extendedDynamicRangeAmount: 1.0, baselineExposureEV: 0.457
+            )
+
+            let exported = try store.export(record)
+            let data = try Data(contentsOf: exported)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(json["schemaVersion"] as? Int, 4)
+
+            let preview = try XCTUnwrap(json["previewAtRequest"] as? [String: Any])
+            XCTAssertEqual(try XCTUnwrap(preview["p50Luma"] as? Double), 0.32, accuracy: 1e-6)
+            XCTAssertEqual(preview["globalToneMappingEnabled"] as? Bool, true)
+            XCTAssertEqual(preview["videoHDREnabled"] as? Bool, false)
+
+            let device = try XCTUnwrap(json["deviceAtRequest"] as? [String: Any])
+            XCTAssertEqual(try XCTUnwrap(device["exposureTargetOffset"] as? Double), -1.25, accuracy: 1e-6)
+
+            let render = try XCTUnwrap(json["renderDiagnostics"] as? [String: Any])
+            XCTAssertEqual(try XCTUnwrap(render["extendedDynamicRangeAmount"] as? Double), 1.0, accuracy: 1e-6)
+            XCTAssertEqual(try XCTUnwrap(render["baselineExposureEV"] as? Double), 0.457, accuracy: 1e-6)
+
+            var settings = AnalysisSettings()
+            XCTAssertFalse(settings.needsVideoFeed)
+            settings.balancedRAWActive = true
+            XCTAssertTrue(settings.needsVideoFeed)
+            settings.balancedRAWActive = false
+            settings.metalPreviewActive = true
+            XCTAssertTrue(settings.needsVideoFeed)
+        }
     }
 }

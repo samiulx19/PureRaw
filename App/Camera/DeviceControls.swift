@@ -82,11 +82,32 @@ enum DeviceControls {
         }
         return CameraReadings(iso: Double(d.iso), seconds: d.exposureDuration.seconds, bias: Double(d.exposureTargetBias),
                               position: Double(d.lensPosition), kelvin: temperature, aperture: Double(d.lensAperture),
+                              exposureTargetOffset: Double(d.exposureTargetOffset),
+                              globalToneMappingEnabled: d.activeFormat.isGlobalToneMappingSupported ? d.isGlobalToneMappingEnabled : false,
+                              videoHDREnabled: d.activeFormat.isVideoHDRSupported ? d.isVideoHDREnabled : false,
                               customExposure: d.exposureMode == .custom,
                               automaticExposure: d.exposureMode == .continuousAutoExposure || d.exposureMode == .autoExpose,
                               lockedExposure: d.exposureMode == .locked,
                               lockedFocus: d.focusMode == .locked,
                               lockedWB: d.whiteBalanceMode == .locked)
+    }
+
+    // Reduce Apple's live ISP Local Tone Mapping & Video HDR where public APIs allow,
+    // making the live preview more honest about single-frame Bayer RAW exposure.
+    static func configurePreviewToneMapping(_ d: AVCaptureDevice, reduceISPToneMapping: Bool) {
+        do {
+            try d.lockForConfiguration()
+            defer { d.unlockForConfiguration() }
+            if d.activeFormat.isVideoHDRSupported {
+                d.automaticallyAdjustsVideoHDREnabled = false
+                d.isVideoHDREnabled = !reduceISPToneMapping
+            }
+            if d.activeFormat.isGlobalToneMappingSupported {
+                d.isGlobalToneMappingEnabled = reduceISPToneMapping
+            }
+        } catch {
+            // Non-fatal: continue with default device tone mapping if configuration lock fails.
+        }
     }
 
     // Called on the session queue after a committed graph. Callback fires once all hardware acknowledgements complete.
@@ -177,10 +198,16 @@ enum DeviceControls {
             group.enter()
             d.setFocusModeLocked(lensPosition: Float(min(1, max(0, position)))) { _ in group.leave() }
         } else if let point = batch.focusPoint, limits.tapFocus, let mode = autofocus(d) {
-            if d.exposureMode == .locked, let exp = autoExposure(d) {
+            let cgPoint = CGPoint(x: point.x, y: point.y)
+            // In Auto mode (never Manual .custom), meter exposure at the tapped subject as well as focus
+            // so tapping a shadowed indoor wall avoids bright-window underexposure.
+            if d.exposureMode != .custom, let exp = autoExposure(d) {
+                if d.isExposurePointOfInterestSupported {
+                    d.exposurePointOfInterest = cgPoint
+                }
                 d.exposureMode = exp
             }
-            d.focusPointOfInterest = CGPoint(x: point.x, y: point.y)
+            d.focusPointOfInterest = cgPoint
             d.focusMode = mode
         }
 

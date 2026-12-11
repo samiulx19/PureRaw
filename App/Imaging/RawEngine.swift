@@ -2,8 +2,66 @@ import AVFoundation
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import ImageIO
+import Metal
 import UniformTypeIdentifiers
 import UIKit
+
+/// Pure highlight-only C¹ shoulder roll-off in linear RGB (identity on [0.0, 0.85], smoothly compresses > 0.85 into [0.85, 1.0)).
+/// Preserves CIRAWFilter EDR > 1.0 highlight headroom before sRGB display encoding without altering shadow/midtone exposure.
+private final class LinearHighlightShoulderProcessor: CIImageProcessorKernel {
+    private static let mslSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+    kernel void highlight_shoulder(
+        texture2d<float, access::read> inTex [[texture(0)]],
+        texture2d<float, access::write> outTex [[texture(1)]],
+        uint2 gid [[thread_position_in_grid]]) {
+        if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) return;
+        float4 px = inTex.read(gid);
+        float3 rgb = max(px.rgb, float3(0.0f));
+        float peak = max(rgb.r, max(rgb.g, rgb.b));
+        const float knee = 0.85f;
+        if (peak > knee) {
+            float span = 1.0f - knee;
+            float u = (peak - knee) / span;
+            float mappedPeak = knee + span * (u / (1.0f + u));
+            rgb *= (mappedPeak / peak);
+        }
+        outTex.write(float4(rgb, px.a), gid);
+    }
+    """
+
+    private static let pipelineCache: (device: MTLDevice, pipeline: MTLComputePipelineState)? = {
+        guard let dev = MTLCreateSystemDefaultDevice(),
+              let lib = try? dev.makeLibrary(source: mslSource, options: nil),
+              let fn = lib.makeFunction(name: "highlight_shoulder"),
+              let pso = try? dev.makeComputePipelineState(function: fn) else { return nil }
+        return (dev, pso)
+    }()
+
+    override class var outputFormat: CIFormat { .RGBAh }
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+
+    override class func process(with inputs: [CIImageProcessorInput]?, arguments: [String: Any]?, output: CIImageProcessorOutput) throws {
+        guard let input = inputs?.first,
+              let inTex = input.metalTexture,
+              let outTex = output.metalTexture,
+              let cmdBuf = output.metalCommandBuffer,
+              let pso = pipelineCache?.pipeline,
+              let enc = cmdBuf.makeComputeCommandEncoder() else { return }
+        enc.setComputePipelineState(pso)
+        enc.setTexture(inTex, index: 0)
+        enc.setTexture(outTex, index: 1)
+        let w = pso.threadExecutionWidth
+        let h = max(1, pso.maxTotalThreadsPerThreadgroup / w)
+        let threadsPerGroup = MTLSize(width: w, height: h, depth: 1)
+        let threadgroups = MTLSize(width: (outTex.width + w - 1) / w,
+                                   height: (outTex.height + h - 1) / h,
+                                   depth: 1)
+        enc.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
+        enc.endEncoding()
+    }
+}
 
 struct RenderedJPEG {
     let data: Data
@@ -50,6 +108,8 @@ final class RawEngine {
             }
 
             // Full native resolution; disable/minimize decoder-level sharpening, local tone mapping, and boost.
+            // Qualified on physical iPhone 12 Pro (V0.5.2): extendedDynamicRangeAmount = 1.0 preserves linear highlight
+            // headroom above 1.0 (up to ~1.84) instead of hard-clipping at 1.000, with 0.000% negative values.
             rawFilter.isDraftModeEnabled = false
             rawFilter.scaleFactor = 1.0
             rawFilter.boostAmount = 0.0
@@ -57,8 +117,11 @@ final class RawEngine {
             rawFilter.localToneMapAmount = 0.0
             rawFilter.sharpnessAmount = 0.0
             rawFilter.moireReductionAmount = 0.0
+            rawFilter.extendedDynamicRangeAmount = 1.0
             rawFilter.luminanceNoiseReductionAmount = Float(clamped.noiseReduction * 0.25)
             rawFilter.colorNoiseReductionAmount = Float(0.08 + clamped.noiseReduction * 0.22)
+            let appliedEDR = Double(rawFilter.extendedDynamicRangeAmount)
+            let appliedBaselineExp = Double(rawFilter.baselineExposure)
 
             guard var image = rawFilter.outputImage else {
                 throw CameraFailure("RAW decoder produced no image.")
@@ -93,7 +156,12 @@ final class RawEngine {
             // 3. Profile colour transformation (linear space).
             image = applyProfileColorTransform(to: image, recipe: clamped)
 
-            // 4. Photographic tone curve in perceptual sRGB tone space with gentle highlight compression.
+            // 4. Preserve EDR > 1.0 linear highlight headroom smoothly (identity below 0.85) before sRGB tone curve.
+            if let rolled = try? LinearHighlightShoulderProcessor.apply(withExtent: extent, inputs: [image], arguments: [:]) {
+                image = rolled
+            }
+
+            // 5. Photographic tone curve in perceptual sRGB tone space with gentle highlight compression.
             image = applyPhotographicToneCurve(to: image, recipe: clamped)
 
             // 5. Restrained saturation adjustment (skipped for monochrome).
@@ -136,6 +204,8 @@ final class RawEngine {
                 outputWidth: cgImage.width,
                 outputHeight: cgImage.height,
                 jpegByteCount: jpegData.count,
+                extendedDynamicRangeAmount: appliedEDR,
+                baselineExposureEV: appliedBaselineExp,
                 recipe: clamped
             )
             let preview = ThumbnailCache.thumbnail(from: jpegData)

@@ -173,5 +173,22 @@ struct RenderDiagnostics: Codable, Equatable {
     let outputWidth: Int
     let outputHeight: Int
     let jpegByteCount: Int
+    let extendedDynamicRangeAmount: Double?
+    let baselineExposureEV: Double?
     let recipe: ProcessingRecipe
+
+    init(decoderVersion: String, workingColorSpace: String, renderDurationSeconds: Double,
+         outputWidth: Int, outputHeight: Int, jpegByteCount: Int,
+         extendedDynamicRangeAmount: Double? = nil, baselineExposureEV: Double? = nil,
+         recipe: ProcessingRecipe) {
+        self.decoderVersion = decoderVersion
+        self.workingColorSpace = workingColorSpace
+        self.renderDurationSeconds = renderDurationSeconds
+        self.outputWidth = outputWidth
+        self.outputHeight = outputHeight
+        self.jpegByteCount = jpegByteCount
+        self.extendedDynamicRangeAmount = extendedDynamicRangeAmount
+        self.baselineExposureEV = baselineExposureEV
+        self.recipe = recipe
+    }
 }

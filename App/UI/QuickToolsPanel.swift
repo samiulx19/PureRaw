@@ -87,13 +87,26 @@ struct QuickToolsSheet: View {
                         get: { camera.state.exposureStrategy },
                         set: { camera.setExposureStrategy($0, lensID: activeLensID) }
                     )) {
-                        ForEach(ExposureStrategy.allCases) { s in Text(s.rawValue).tag(s) }
+                        ForEach(ExposureStrategy.allCases) { s in Text(s.shortLabel).tag(s) }
                     }
                     .pickerStyle(.segmented)
+
+                    Picker("Preview pipeline", selection: Binding(
+                        get: { camera.state.previewMode },
+                        set: { camera.setPreviewMode($0) }
+                    )) {
+                        ForEach(PreviewPipelineMode.allCases) { p in Text(p.shortLabel).tag(p) }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Toggle("Reduce ISP local tone mapping", isOn: Binding(
+                        get: { camera.state.reduceISPToneMapping },
+                        set: { camera.setReduceISPToneMapping($0) }
+                    ))
                 } header: {
-                    Text("Exposure Strategy (Auto Mode)")
+                    Text("Exposure & Preview Reliability")
                 } footer: {
-                    Text("Highlight Priority is an experimental preview-guided EV control that reduces exposure when large bright regions clip, while ignoring tiny specular highlights.")
+                    Text("Balanced RAW (RAW) guards midtone visibility while bounding highlight clipping. Highlight Priority (HL) protects large bright regions with a midtone floor. Exposure-Aware Metal (Beta) renders ISP YCbCr frames with reduced shadow lifting; it is a validated preview approximation, not exact linear sensor RAW.")
                 }
 
                 Section {

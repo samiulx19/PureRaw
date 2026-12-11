@@ -43,10 +43,66 @@ enum HistogramMode: String, CaseIterable, Identifiable, Codable {
 
 enum ExposureStrategy: String, CaseIterable, Identifiable, Codable {
     case standard = "Standard Auto"
+    case balancedRAW = "Balanced RAW"
     case highlightPriority = "Highlight Priority"
 
     var id: Self { self }
-    var shortLabel: String { self == .standard ? "Std" : "HL" }
+    var shortLabel: String {
+        switch self {
+        case .standard: return "Std"
+        case .balancedRAW: return "RAW"
+        case .highlightPriority: return "HL"
+        }
+    }
+}
+
+enum PreviewPipelineMode: String, CaseIterable, Identifiable, Codable {
+    case standardISP = "Standard Apple Preview"
+    case exposureAwareMetal = "Exposure-Aware Metal (Beta)"
+
+    var id: Self { self }
+    var shortLabel: String { self == .exposureAwareMetal ? "Metal" : "ISP" }
+}
+
+struct PreviewFrameTelemetry: Codable, Equatable {
+    let meanLuma: Double
+    let p10Luma: Double
+    let p50Luma: Double
+    let p90Luma: Double
+    let shadowFraction: Double
+    let highlightFraction: Double
+    let videoRange: Bool
+    let pixelFormatFourCC: String?
+    let activeColorSpace: String?
+    let globalToneMappingSupported: Bool
+    let globalToneMappingEnabled: Bool
+    let videoHDRSupported: Bool
+    let videoHDREnabled: Bool
+    let previewMode: PreviewPipelineMode
+}
+
+enum ExposureMeterSeverity: String, Equatable {
+    case balanced, underexposed, underexposedSevere, overexposed, overexposedSevere
+}
+
+struct ExposureMeterReading: Equatable {
+    let offsetEV: Double
+    let clampedFraction: Double // -1.0 (-3 EV) ... 0.0 ... +1.0 (+3 EV)
+    let severity: ExposureMeterSeverity
+    let label: String
+
+    static func from(exposureTargetOffset: Double) -> ExposureMeterReading {
+        let ev = exposureTargetOffset.isFinite ? exposureTargetOffset : 0.0
+        let clamped = min(1.0, max(-1.0, ev / 3.0))
+        let severity: ExposureMeterSeverity
+        if ev <= -1.5 { severity = .underexposedSevere }
+        else if ev <= -0.6 { severity = .underexposed }
+        else if ev >= 1.5 { severity = .overexposedSevere }
+        else if ev >= 0.6 { severity = .overexposed }
+        else { severity = .balanced }
+        let formatted = abs(ev) < 0.05 ? "0.0 EV" : String(format: "%+.1f EV", ev)
+        return ExposureMeterReading(offsetEV: ev, clampedFraction: clamped, severity: severity, label: formatted)
+    }
 }
 
 struct AnalysisSettings: Equatable, Codable {
@@ -56,10 +112,12 @@ struct AnalysisSettings: Equatable, Codable {
     var zebraThreshold: ZebraThreshold = .off
     var shadowWarning: Bool = false
     var highlightPriorityActive: Bool = false
+    var balancedRAWActive: Bool = false
+    var metalPreviewActive: Bool = false
 
     var needsVideoFeed: Bool {
         histogramMode.isEnabled || peakingColor.isEnabled || zebraThreshold.isEnabled ||
-        shadowWarning || highlightPriorityActive
+        shadowWarning || highlightPriorityActive || balancedRAWActive || metalPreviewActive
     }
 
     var needsOverlayImage: Bool {
@@ -74,16 +132,19 @@ struct HistogramData: Equatable {
     var blue: [Int] = []
 }
 
-// Deterministic preview-guided exposure compensation controller with smoothing, specular rejection, and hysteresis.
-// Note: Preview-guided exposure control estimates bright regions from preview luminance, not direct RAW metering.
+// Deterministic preview-guided exposure compensation controller with smoothing, specular rejection,
+// midtone floor protection, and hysteresis.
+// Note: Preview-guided exposure control estimates bright/midtone regions from preview luminance, not direct RAW metering.
 struct HighlightPriorityController: Equatable {
     private(set) var autoOffsetEV: Double = 0.0
-    var minOffsetEV: Double = -2.0
+    var minOffsetEV: Double = -1.5
     var maxOffsetEV: Double = 0.0
     // Ignore tiny specular highlights (< 1.5% of pixels) so small point lights don't underexpose the scene.
     var specularFloorFraction: Double = 0.015
     var targetUpperFraction: Double = 0.035
     var recoverFraction: Double = 0.008
+    // Midtone guard: do not keep pulling exposure down if the main scene midtones are already dark.
+    var midtoneFloorP50: Double = 0.22
     var smoothingFactor: Double = 0.35
     var deadbandEV: Double = 0.12
 
@@ -91,26 +152,63 @@ struct HighlightPriorityController: Equatable {
         autoOffsetEV = 0.0
     }
 
-    // Returns a new target EV offset only when the smoothed change exceeds hysteresis deadband.
+    // Legacy 1-arg overload preserved for compatibility (assumes adequate midtones).
     mutating func update(brightFraction: Double) -> Double? {
-        guard brightFraction.isFinite else { return nil }
-        let clampedFraction = min(1.0, max(0.0, brightFraction))
+        update(brightFraction: brightFraction, medianLuma: 0.45, strategy: .highlightPriority)
+    }
+
+    // Balanced RAW & midtone-guarded Highlight Priority update.
+    // Returns a new target EV offset only when the smoothed change exceeds hysteresis deadband.
+    mutating func update(brightFraction: Double, medianLuma: Double, strategy: ExposureStrategy) -> Double? {
+        guard brightFraction.isFinite, medianLuma.isFinite else { return nil }
+        let clampedBright = min(1.0, max(0.0, brightFraction))
+        let p50 = min(1.0, max(0.0, medianLuma))
+
+        let effectiveMin: Double
+        let effectiveMax: Double
+        let midFloor: Double
+        switch strategy {
+        case .standard:
+            if autoOffsetEV != 0 { autoOffsetEV = 0; return 0 }
+            return nil
+        case .balancedRAW:
+            effectiveMin = -1.0
+            effectiveMax = 0.7
+            midFloor = 0.28
+        case .highlightPriority:
+            effectiveMin = minOffsetEV
+            effectiveMax = maxOffsetEV
+            midFloor = midtoneFloorP50
+        }
+
         var desired = autoOffsetEV
 
-        if clampedFraction > targetUpperFraction {
-            // Excess bright area above specular floor -> pull exposure down proportionally.
-            let excess = clampedFraction - specularFloorFraction
-            let step = min(0.65, max(0.15, excess * 3.5))
-            desired = max(minOffsetEV, autoOffsetEV - step)
-        } else if clampedFraction < recoverFraction && autoOffsetEV < 0 {
+        if strategy == .balancedRAW && p50 < 0.16 && clampedBright < 0.08 {
+            // Severe backlit / dark indoor underexposure trap where highlights are not globally blown:
+            // gently recover midtones without applying a universal fixed boost.
+            let deficit = min(0.7, (0.18 - p50) * 4.5)
+            desired = min(effectiveMax, max(autoOffsetEV, deficit))
+        } else if clampedBright > targetUpperFraction && p50 > midFloor {
+            // Excess bright area above specular floor AND midtones have safe headroom -> pull down smoothly.
+            let headroomScale = min(1.0, (p50 - midFloor) / 0.22)
+            let excess = clampedBright - specularFloorFraction
+            let step = min(0.55, max(0.12, excess * 3.0)) * headroomScale
+            desired = max(effectiveMin, autoOffsetEV - step)
+        } else if p50 < midFloor * 0.85 && autoOffsetEV < 0 {
+            // Midtones dropped below floor while pulling down -> relax pull-down back toward 0.
+            desired = min(0.0, autoOffsetEV + 0.40)
+        } else if clampedBright < recoverFraction && autoOffsetEV < 0 {
             // Highlights safely below recovery threshold -> gently relax back toward 0.
-            desired = min(maxOffsetEV, autoOffsetEV + 0.45)
+            desired = min(0.0, autoOffsetEV + 0.40)
+        } else if p50 > 0.30 && autoOffsetEV > 0 {
+            // Midtones recovered in Balanced RAW -> relax positive nudge back toward 0.
+            desired = max(0.0, autoOffsetEV - 0.35)
         } else {
             return nil
         }
 
         let smoothed = autoOffsetEV + (desired - autoOffsetEV) * smoothingFactor
-        let bounded = min(maxOffsetEV, max(minOffsetEV, smoothed))
+        let bounded = min(effectiveMax, max(effectiveMin, smoothed))
         guard abs(bounded - autoOffsetEV) >= deadbandEV || (bounded == 0 && autoOffsetEV != 0) else {
             return nil
         }

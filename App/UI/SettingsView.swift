@@ -59,6 +59,13 @@ struct SettingsView: View {
                         if place.includesPhotos { camera.requestPhotosAccess() }
                     }
 
+                    Picker("Auto exposure strategy", selection: Binding(
+                        get: { camera.state.exposureStrategy },
+                        set: { camera.setExposureStrategy($0, lensID: camera.state.selected?.lens.id) }
+                    )) {
+                        ForEach(ExposureStrategy.allCases) { s in Text(s.rawValue).tag(s) }
+                    }
+
                     Picker("Self-timer", selection: $selfTimer) {
                         ForEach(SelfTimerOption.allCases) { opt in Text(opt.label).tag(opt) }
                     }
@@ -82,7 +89,17 @@ struct SettingsView: View {
                 }
 
                 // 2. DISPLAY
-                Section("Display") {
+                Section {
+                    Picker("Preview pipeline", selection: Binding(
+                        get: { camera.state.previewMode },
+                        set: { camera.setPreviewMode($0) }
+                    )) {
+                        ForEach(PreviewPipelineMode.allCases) { p in Text(p.rawValue).tag(p) }
+                    }
+                    Toggle("Reduce ISP tone mapping (GTM)", isOn: Binding(
+                        get: { camera.state.reduceISPToneMapping },
+                        set: { camera.setReduceISPToneMapping($0) }
+                    ))
                     Picker("Composition guide", selection: $guide) {
                         ForEach(CompositionGuide.allCases) { g in Text(g.rawValue).tag(g) }
                     }
@@ -98,6 +115,10 @@ struct SettingsView: View {
                     Toggle("Electronic level", isOn: $levelEnabled)
                     Toggle("Haptic feedback", isOn: $hapticsEnabled)
                     Toggle("Hide status bar in camera", isOn: $hideStatusBar)
+                } header: {
+                    Text("Display & Preview")
+                } footer: {
+                    Text("Enabling Global Tone Mapping (GTM) and disabling Video HDR reduces Apple ISP local shadow lifting. Exposure-Aware Metal (Beta) renders AVCaptureVideoDataOutput directly on the GPU for a more exposure-honest viewfinder, though processed ISP video cannot be inverted into exact linear Bayer RAW.")
                 }
 
                 // 3. PROCESSING
@@ -170,6 +191,17 @@ struct SettingsView: View {
 
                     DisclosureGroup("Performance diagnostics (measured)") {
                         let m = camera.state.metrics
+                        LabeledContent("Preview pipeline", value: camera.state.previewMode.rawValue)
+                        if let r = camera.readout.values {
+                            LabeledContent("Global tone mapping", value: r.globalToneMappingEnabled ? "On (ISP LTM reduced)" : "Off")
+                            LabeledContent("Video HDR", value: r.videoHDREnabled ? "On" : "Off")
+                            LabeledContent("Exposure target offset", value: ExposureMeterReading.from(exposureTargetOffset: r.exposureTargetOffset).label)
+                        }
+                        if let t = camera.analyzer.telemetry {
+                            LabeledContent("Preview p50 / mean", value: String(format: "%.0f%% / %.0f%%", t.p50Luma * 100, t.meanLuma * 100))
+                            LabeledContent("Preview shadow / HL", value: String(format: "%.1f%% / %.1f%%", t.shadowFraction * 100, t.highlightFraction * 100))
+                            LabeledContent("Preview format", value: "\(t.pixelFormatFourCC ?? "—") · \(t.activeColorSpace ?? "—")")
+                        }
                         LabeledContent("Preview FPS", value: m.previewFPS > 0 ? String(format: "%.1f fps", m.previewFPS) : "— (analysis off)")
                         LabeledContent("Overlay analysis", value: m.overlayAnalysisMs > 0 ? String(format: "%.2f ms", m.overlayAnalysisMs) : "—")
                         LabeledContent("Capture latency", value: m.lastCaptureLatencyMs.map { String(format: "%.0f ms", $0) } ?? "—")

@@ -14,17 +14,20 @@ final class RAWPhotoDelegate: NSObject, AVCapturePhotoCaptureDelegate {
     private let lens: Lens
     private let requestedAt = Date()
     private let readings: CameraReadings
+    private let previewTelemetry: PreviewFrameTelemetry?
     private let workQueue: DispatchQueue
     private let completion: (Result<CapturedRAW, Error>) -> Void
     private var processed: Result<CapturedRAW, Error>?
     private var completed = false
 
     init(requestID: Int64, format: OSType, lens: Lens, readings: CameraReadings,
+         previewTelemetry: PreviewFrameTelemetry? = nil,
          workQueue: DispatchQueue, completion: @escaping (Result<CapturedRAW, Error>) -> Void) {
         self.requestID = requestID
         self.requestedFormat = format
         self.lens = lens
         self.readings = readings
+        self.previewTelemetry = previewTelemetry
         self.workQueue = workQueue
         self.completion = completion
     }
@@ -63,7 +66,8 @@ final class RAWPhotoDelegate: NSObject, AVCapturePhotoCaptureDelegate {
                     fNumber: numeric(kCGImagePropertyExifFNumber),
                     focalLengthMM: numeric(kCGImagePropertyExifFocalLength),
                     orientation: (photo.metadata[kCGImagePropertyOrientation as String] as? NSNumber)?.intValue,
-                    deviceAtRequest: self.readings
+                    deviceAtRequest: self.readings,
+                    previewAtRequest: self.previewTelemetry
                 )
                 return CapturedRAW(data: data, metadata: metadata)
             }

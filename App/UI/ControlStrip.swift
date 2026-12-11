@@ -85,6 +85,7 @@ struct ControlStrip: View {
     let limits: LensControlLimits
     let hapticsEnabled: Bool
     let onModeChange: (CameraMode) -> Void
+    let onMatchMeter: () -> Void
     let apply: (ControlCommand) -> Void
 
     @State private var selected: Dial?
@@ -102,6 +103,7 @@ struct ControlStrip: View {
                 }
 
                 if mode == .manual {
+                    manualExposureMeterBar(r)
                     HStack(spacing: 4) {
                         ForEach([Dial.iso, .shutter, .focus, .balance], id: \.self) { dial in
                             dialButton(dial, r)
@@ -140,6 +142,85 @@ struct ControlStrip: View {
                 .buttonStyle(.plain)
             }
         }
+    }
+
+    private func manualExposureMeterBar(_ r: CameraReadings) -> some View {
+        let meter = ExposureMeterReading.from(exposureTargetOffset: r.exposureTargetOffset)
+        let accentColor: Color = {
+            switch meter.severity {
+            case .balanced: return .white.opacity(0.85)
+            case .underexposed, .overexposed: return CameraStyle.accent
+            case .underexposedSevere, .overexposedSevere: return Color(red: 1.0, green: 0.36, blue: 0.30)
+            }
+        }()
+
+        return HStack(spacing: 8) {
+            Text("MM")
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.5))
+
+            GeometryReader { geo in
+                let w = geo.size.width
+                let mid = w / 2
+                let needleX = mid + CGFloat(meter.clampedFraction) * (w / 2 - 4)
+                ZStack(alignment: .leading) {
+                    // Baseline track
+                    Rectangle()
+                        .fill(.white.opacity(0.16))
+                        .frame(height: 1.5)
+                        .position(x: mid, y: geo.size.height / 2)
+
+                    // Major EV ticks (-3, -2, -1, 0, +1, +2, +3)
+                    ForEach(-3...3, id: \.self) { stop in
+                        let tx = mid + CGFloat(stop) / 3.0 * (w / 2 - 4)
+                        Rectangle()
+                            .fill(stop == 0 ? .white.opacity(0.85) : .white.opacity(0.35))
+                            .frame(width: stop == 0 ? 1.5 : 1, height: stop == 0 ? 10 : 6)
+                            .position(x: tx, y: geo.size.height / 2)
+                    }
+
+                    // Active fill from 0 to needle
+                    let barX = min(mid, needleX)
+                    let barW = max(2, abs(needleX - mid))
+                    Rectangle()
+                        .fill(accentColor.opacity(0.75))
+                        .frame(width: barW, height: 3)
+                        .position(x: barX + barW / 2, y: geo.size.height / 2)
+
+                    // Indicator dot
+                    Circle()
+                        .fill(accentColor)
+                        .frame(width: 7, height: 7)
+                        .position(x: needleX, y: geo.size.height / 2)
+                }
+            }
+            .frame(height: 14)
+
+            Text(meter.label)
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundStyle(accentColor)
+                .frame(minWidth: 50, alignment: .trailing)
+
+            Button {
+                clearPending()
+                if hapticsEnabled { UISelectionFeedbackGenerator().selectionChanged() }
+                onMatchMeter()
+            } label: {
+                Text("0 EV")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundStyle(abs(meter.offsetEV) >= 0.35 ? Color.black : Color.white.opacity(0.6))
+                    .padding(.horizontal, 6).padding(.vertical, 3)
+                    .background(abs(meter.offsetEV) >= 0.35 ? CameraStyle.accent : Color.white.opacity(0.08),
+                                in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(abs(meter.offsetEV) < 0.08)
+            .accessibilityLabel("Match manual exposure to hardware meter zero EV")
+        }
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Manual exposure meter, \(meter.label)")
     }
 
     private func activeDial(for r: CameraReadings) -> Dial? {
