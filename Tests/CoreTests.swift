@@ -615,11 +615,12 @@ final class CoreTests: XCTestCase {
             var record = metadata(count: 4, exposure: 1.0 / 60.0)
             record.deviceAtRequest = CameraReadings(
                 iso: 200, seconds: 1.0 / 60.0, bias: 0.0, position: 0.5, kelvin: 5000,
-                aperture: 1.6, customExposure: true, automaticExposure: false,
-                lockedFocus: false, lockedWB: true,
+                aperture: 1.6,
                 exposureTargetOffset: -1.25,
                 globalToneMappingEnabled: true,
-                videoHDREnabled: false
+                videoHDREnabled: false,
+                customExposure: true, automaticExposure: false,
+                lockedFocus: false, lockedWB: true
             )
             record.previewAtRequest = telemetry
             record.renderDiagnostics = RenderDiagnostics(
