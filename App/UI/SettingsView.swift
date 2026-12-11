@@ -9,7 +9,7 @@ struct SettingsView: View {
 
     @AppStorage("storageDestination") private var destination: StorageDestination = .files
     @AppStorage("captureFormat") private var captureFormat: CaptureFormat = .raw
-    @AppStorage("colorProfile") private var colorProfile: ColorProfile = .authentic
+    @AppStorage("colorProfile") private var colorProfile: ColorProfile = .documentary
     @AppStorage("customRecipeJSON") private var customRecipeJSON = ""
     @AppStorage("logCaptureJSON") private var logJSON = true
     @AppStorage("compositionGuide") private var guide: CompositionGuide = .none
@@ -22,9 +22,10 @@ struct SettingsView: View {
     @AppStorage("hardwareShutterEnabled") private var hardwareShutterEnabled = true
     @AppStorage("hideStatusBar") private var hideStatusBar = false
 
-    @State private var recipe: ProcessingRecipe = ProcessingRecipe.defaultRecipe(for: .authentic)
+    @State private var recipe: ProcessingRecipe = ProcessingRecipe.defaultRecipe(for: .documentary)
     @State private var showRecipeTuning = false
     @State private var showDNGImporter = false
+    @State private var showBatchDNGImporter = false
 
     private var dngContentTypes: [UTType] {
         var types: [UTType] = []
@@ -123,28 +124,59 @@ struct SettingsView: View {
 
                 // 3. PROCESSING
                 Section {
-                    Picker("Colour profile", selection: $colorProfile) {
-                        ForEach(ColorProfile.allCases) { profile in Text(profile.rawValue).tag(profile) }
+                    Picker("Rendering engine", selection: Binding(
+                        get: { camera.state.renderingEngine },
+                        set: { next in
+                            camera.setRenderingEngine(next)
+                            if next == .g31NativeMetal && !colorProfile.isG31Supported {
+                                colorProfile = .documentary
+                            } else if next == .v1Legacy && !ColorProfile.legacyFamily.contains(colorProfile) {
+                                colorProfile = .authentic
+                            }
+                        }
+                    )) {
+                        ForEach(RenderingEngineMode.allCases) { eng in Text(eng.rawValue).tag(eng) }
                     }
-                    .pickerStyle(.segmented)
+
+                    if camera.state.renderingEngine == .g31NativeMetal {
+                        Toggle("Allow G3.1 on Ultra Wide / Tele / ISO > 800", isOn: Binding(
+                            get: { camera.state.allowUnqualifiedG31 },
+                            set: { camera.setAllowUnqualifiedG31($0) }
+                        ))
+                    }
+
+                    Picker("Colour profile", selection: $colorProfile) {
+                        let choices = camera.state.renderingEngine == .g31NativeMetal
+                            ? ColorProfile.allCases
+                            : ColorProfile.legacyFamily
+                        ForEach(choices) { profile in Text(profile.rawValue).tag(profile) }
+                    }
                     .onChange(of: colorProfile) { next in
                         let defaults = ProcessingRecipe.defaultRecipe(for: next)
                         recipe = defaults
                         customRecipeJSON = RecipePersistence.encode(defaults)
                     }
 
-                    DisclosureGroup("Recipe customization", isExpanded: $showRecipeTuning) {
+                    DisclosureGroup(colorProfile.isG31Supported && camera.state.renderingEngine == .g31NativeMetal
+                                    ? "G3.1 exposure trim (frozen profile locked)"
+                                    : "Recipe customization (Engine 1.0)",
+                                    isExpanded: $showRecipeTuning) {
                         recipeSlider("Exposure", value: $recipe.exposure, range: -2.0...2.0, format: "%+.2f EV")
-                        recipeSlider("Contrast", value: $recipe.contrast, range: -0.5...0.5, format: "%+.2f")
-                        if !recipe.profile.isMonochrome {
-                            recipeSlider("Saturation", value: $recipe.saturation, range: -1.0...0.5, format: "%+.2f")
-                            recipeSlider("Warmth", value: $recipe.warmth, range: -0.5...0.5, format: "%+.2f")
+                        if !(colorProfile.isG31Supported && camera.state.renderingEngine == .g31NativeMetal) {
+                            recipeSlider("Contrast", value: $recipe.contrast, range: -0.5...0.5, format: "%+.2f")
+                            if !recipe.profile.isMonochrome {
+                                recipeSlider("Saturation", value: $recipe.saturation, range: -1.0...0.5, format: "%+.2f")
+                                recipeSlider("Warmth", value: $recipe.warmth, range: -0.5...0.5, format: "%+.2f")
+                            }
+                            recipeSlider("Shadows", value: $recipe.shadows, range: -0.5...0.5, format: "%+.2f")
+                            recipeSlider("Highlights", value: $recipe.highlights, range: 0.0...1.0, format: "%.2f")
+                            recipeSlider("Sharpness", value: $recipe.sharpness, range: 0.0...1.0, format: "%.2f")
+                            recipeSlider("Noise reduction", value: $recipe.noiseReduction, range: 0.0...1.0, format: "%.2f")
+                            recipeSlider("Grain", value: $recipe.grain, range: 0.0...1.0, format: "%.2f")
+                        } else {
+                            Text("G3.1 creative parameters are frozen to match the validated desktop reference (`\(colorProfile.g31ProfileID?.rawValue ?? "")`).")
+                                .font(.caption2).foregroundStyle(.secondary)
                         }
-                        recipeSlider("Shadows", value: $recipe.shadows, range: -0.5...0.5, format: "%+.2f")
-                        recipeSlider("Highlights", value: $recipe.highlights, range: 0.0...1.0, format: "%.2f")
-                        recipeSlider("Sharpness", value: $recipe.sharpness, range: 0.0...1.0, format: "%.2f")
-                        recipeSlider("Noise reduction", value: $recipe.noiseReduction, range: 0.0...1.0, format: "%.2f")
-                        recipeSlider("Grain", value: $recipe.grain, range: 0.0...1.0, format: "%.2f")
                         Button("Reset to \(colorProfile.rawValue) defaults") {
                             recipe = ProcessingRecipe.defaultRecipe(for: colorProfile)
                             customRecipeJSON = RecipePersistence.encode(recipe)
@@ -154,14 +186,37 @@ struct SettingsView: View {
                     Button {
                         showDNGImporter = true
                     } label: {
-                        Label("Import DNG & Render JPEG", systemImage: "doc.badge.plus")
+                        Label("Import DNG & Render \(colorProfile.rawValue)", systemImage: "doc.badge.plus")
                     }
-                    .disabled(camera.state.importingDNG)
+                    .disabled(camera.state.importingDNG || camera.state.batchExporting)
+
+                    Button {
+                        showBatchDNGImporter = true
+                    } label: {
+                        Label("Import DNG & Render All 4 G3.1 Profiles", systemImage: "square.grid.2x2")
+                    }
+                    .disabled(camera.state.importingDNG || camera.state.batchExporting)
 
                     if camera.state.importingDNG {
                         HStack(spacing: 10) {
                             ProgressView()
                             Text("Developing DNG with \(recipe.profile.rawValue)…")
+                        }
+                    }
+
+                    if camera.state.batchExporting {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Rendering V2 Neutral + Documentary + Classic + Character…")
+                        }
+                    }
+
+                    if let batch = camera.state.lastBatchExport {
+                        Text(batch.summary).font(.footnote)
+                        if !batch.shareURLs.isEmpty {
+                            ShareLink(items: batch.shareURLs) {
+                                Label("Share All 4 G3.1 JPEGs + Diagnostics", systemImage: "square.and.arrow.up")
+                            }
                         }
                     }
 
@@ -180,14 +235,14 @@ struct SettingsView: View {
                 } header: {
                     Text("Processing")
                 } footer: {
-                    Text("PureRAW Imaging Engine 1.0 is frozen. Viewfinder shows standard camera preview; colour profiles apply to rendered JPEG output and are experimental/uncalibrated.")
+                    Text("G3.1 Native Metal (Beta) renders V2 Neutral, Documentary (provisional default), Classic and Character in Float32 linear Rec.2020. Wide (26mm, ISO ≤ 800) is provisionally qualified; Ultra Wide, Telephoto and ISO > 800 fall back to Engine 1.0 unless enabled above. Live Metal preview cues are lightweight approximations, not full-resolution G3.1 rendering.")
                 }
 
                 // 4. DIAGNOSTICS & PERFORMANCE
                 Section {
                     Toggle("Log capture JSON diagnostics", isOn: $logJSON)
-                    LabeledContent("RAW decoder policy", value: "CIRAWFilter (pre-RAW-9)")
-                    LabeledContent("Working space", value: "Extended Linear sRGB")
+                    LabeledContent("RAW decoder policy", value: "CIRAWFilter (pre-RAW-9, EDR 1.0)")
+                    LabeledContent("Working space", value: camera.state.renderingEngine == .g31NativeMetal ? "Linear Rec.2020 (Float32 Metal)" : "Extended Linear sRGB (RGBAh)")
 
                     DisclosureGroup("Performance diagnostics (measured)") {
                         let m = camera.state.metrics
@@ -251,7 +306,7 @@ struct SettingsView: View {
                 // 5. ABOUT
                 Section("About") {
                     LabeledContent("PureRAW", value: "v\(appVersion) (\(buildNumber))")
-                    LabeledContent("Imaging Engine", value: "1.0 (CIRAWFilter)")
+                    LabeledContent("Active Engine", value: camera.state.renderingEngine.rawValue)
                     LabeledContent("Indexed captures", value: "\(camera.state.library.count)")
                     LabeledContent("Physical rear lenses", value: "\(camera.state.lenses.count)")
                     if let repoURL = URL(string: "https://github.com/samiulx19/PureRaw") {
@@ -277,6 +332,11 @@ struct SettingsView: View {
         .fileImporter(isPresented: $showDNGImporter, allowedContentTypes: dngContentTypes) { result in
             if case .success(let url) = result {
                 camera.renderImportedDNG(url: url, recipe: recipe, logJSON: logJSON)
+            }
+        }
+        .fileImporter(isPresented: $showBatchDNGImporter, allowedContentTypes: dngContentTypes) { result in
+            if case .success(let url) = result {
+                camera.renderAllFourG31Profiles(dngURL: url, ev: recipe.exposure)
             }
         }
     }

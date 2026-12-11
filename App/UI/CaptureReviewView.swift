@@ -18,6 +18,8 @@ struct CaptureReviewView: View {
     @State private var showJSON = false
     @State private var jsonText: String = ""
     @State private var confirmDelete = false
+    @State private var batchExport: BatchG31Export?
+    @State private var renderingAllFour = false
 
     @State private var scale: CGFloat = 1.0
     @State private var lastScale: CGFloat = 1.0
@@ -175,9 +177,32 @@ struct CaptureReviewView: View {
                             metaCell("FORMAT", record.format.rawValue)
                             metaCell("SIZE", record.rawWidth > 0 ? "\(record.rawWidth)×\(record.rawHeight)" : "—")
                             if let profile = record.profile { metaCell("PROFILE", profile.rawValue) }
+                            if let eng = record.renderingEngine {
+                                metaCell("ENGINE", eng.contains("G3.1") ? "G3.1 Metal" : "Engine 1.0")
+                            }
                             if let dec = record.decoderVersion { metaCell("DECODER", "RAW \(dec)") }
                             if let sec = record.renderDurationSeconds {
                                 metaCell("RENDER", "\(Int((sec * 1000).rounded())) ms")
+                            }
+                        }
+
+                        if let batch = batchExport {
+                            HStack(spacing: 8) {
+                                Text(batch.summary)
+                                    .font(.caption2)
+                                    .foregroundStyle(CameraStyle.accent)
+                                    .lineLimit(2)
+                                Spacer()
+                                if !batch.shareURLs.isEmpty {
+                                    ShareLink(items: batch.shareURLs) {
+                                        Label("Share 4", systemImage: "square.and.arrow.up")
+                                            .font(.caption2.weight(.bold))
+                                            .padding(.horizontal, 9).padding(.vertical, 5)
+                                            .background(CameraStyle.accent, in: Capsule())
+                                            .foregroundStyle(.black)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
                         }
 
@@ -189,6 +214,29 @@ struct CaptureReviewView: View {
                                         .padding(.horizontal, 11).padding(.vertical, 7)
                                         .background(Color.white.opacity(0.12), in: Capsule())
                                 }
+                                Button {
+                                    renderingAllFour = true
+                                    batchExport = nil
+                                    camera.renderAllFourG31Profiles(
+                                        dngURL: dngURL,
+                                        ev: 0.0,
+                                        lensDeviceType: nil,
+                                        captureISO: record.iso
+                                    ) { result in
+                                        renderingAllFour = false
+                                        batchExport = result
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if renderingAllFour { ProgressView().scaleEffect(0.65) }
+                                        else { Image(systemName: "square.grid.2x2") }
+                                        Text("4×G3.1")
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 10).padding(.vertical, 7)
+                                    .background(Color.white.opacity(0.14), in: Capsule())
+                                }
+                                .disabled(renderingAllFour || camera.state.batchExporting)
                             }
                             if let jpegURL {
                                 ShareLink(item: jpegURL) {

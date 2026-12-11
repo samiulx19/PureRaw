@@ -11,12 +11,30 @@ enum CaptureFormat: String, CaseIterable, Identifiable, Codable {
 }
 
 enum ColorProfile: String, CaseIterable, Identifiable, Codable {
-    case authentic = "Authentic"
+    case documentary = "Documentary"
+    case classic = "Classic"
+    case character = "Character"
     case neutral = "Neutral"
+    case authentic = "Authentic"
     case monochrome = "Monochrome"
 
     var id: Self { self }
     var isMonochrome: Bool { self == .monochrome }
+
+    var g31ProfileID: G31ProfileID? {
+        switch self {
+        case .documentary: return .documentary
+        case .classic: return .classic
+        case .character: return .character
+        case .neutral: return .neutral
+        case .authentic, .monochrome: return nil
+        }
+    }
+
+    var isG31Supported: Bool { g31ProfileID != nil }
+
+    static let g31Family: [ColorProfile] = [.documentary, .classic, .character, .neutral]
+    static let legacyFamily: [ColorProfile] = [.authentic, .neutral, .monochrome]
 }
 
 // Versioned, device-independent artistic rendering recipe.
@@ -36,6 +54,21 @@ struct ProcessingRecipe: Codable, Equatable {
 
     static func defaultRecipe(for profile: ColorProfile) -> ProcessingRecipe {
         switch profile {
+        case .documentary, .classic, .character:
+            // G3.1 frozen mathematical parameters live in G31ProfileParameters; recipe carries EV & profile selection.
+            return ProcessingRecipe(
+                schemaVersion: 2,
+                profile: profile,
+                exposure: 0.0,
+                contrast: 0.0,
+                saturation: 0.0,
+                shadows: 0.0,
+                highlights: 0.0,
+                sharpness: 0.0,
+                noiseReduction: 0.0,
+                grain: 0.0,
+                warmth: 0.0
+            )
         case .authentic:
             return ProcessingRecipe(
                 profile: .authentic,
@@ -175,11 +208,31 @@ struct RenderDiagnostics: Codable, Equatable {
     let jpegByteCount: Int
     let extendedDynamicRangeAmount: Double?
     let baselineExposureEV: Double?
+    let renderingEngine: String?
+    let profileID: String?
+    let profileParametersSHA256: String?
+    let lensQualificationStatus: String?
+    let fallbackReason: String?
+    let lensShadingReconciliation: String?
+    let decodeDurationSeconds: Double?
+    let gpuRenderDurationSeconds: Double?
+    let encodeDurationSeconds: Double?
+    let memoryFootprintMB: Double?
+    let thermalStateAtRender: String?
+    let highlightClippedPercent: Double?
+    let shadowClippedPercent: Double?
     let recipe: ProcessingRecipe
 
     init(decoderVersion: String, workingColorSpace: String, renderDurationSeconds: Double,
          outputWidth: Int, outputHeight: Int, jpegByteCount: Int,
          extendedDynamicRangeAmount: Double? = nil, baselineExposureEV: Double? = nil,
+         renderingEngine: String? = nil, profileID: String? = nil,
+         profileParametersSHA256: String? = nil, lensQualificationStatus: String? = nil,
+         fallbackReason: String? = nil, lensShadingReconciliation: String? = nil,
+         decodeDurationSeconds: Double? = nil, gpuRenderDurationSeconds: Double? = nil,
+         encodeDurationSeconds: Double? = nil, memoryFootprintMB: Double? = nil,
+         thermalStateAtRender: String? = nil, highlightClippedPercent: Double? = nil,
+         shadowClippedPercent: Double? = nil,
          recipe: ProcessingRecipe) {
         self.decoderVersion = decoderVersion
         self.workingColorSpace = workingColorSpace
@@ -189,6 +242,19 @@ struct RenderDiagnostics: Codable, Equatable {
         self.jpegByteCount = jpegByteCount
         self.extendedDynamicRangeAmount = extendedDynamicRangeAmount
         self.baselineExposureEV = baselineExposureEV
+        self.renderingEngine = renderingEngine
+        self.profileID = profileID
+        self.profileParametersSHA256 = profileParametersSHA256
+        self.lensQualificationStatus = lensQualificationStatus
+        self.fallbackReason = fallbackReason
+        self.lensShadingReconciliation = lensShadingReconciliation
+        self.decodeDurationSeconds = decodeDurationSeconds
+        self.gpuRenderDurationSeconds = gpuRenderDurationSeconds
+        self.encodeDurationSeconds = encodeDurationSeconds
+        self.memoryFootprintMB = memoryFootprintMB
+        self.thermalStateAtRender = thermalStateAtRender
+        self.highlightClippedPercent = highlightClippedPercent
+        self.shadowClippedPercent = shadowClippedPercent
         self.recipe = recipe
     }
 }

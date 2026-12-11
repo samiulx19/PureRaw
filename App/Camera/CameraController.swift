@@ -17,12 +17,22 @@ struct ImportedRender {
     let message: String
 }
 
+struct BatchG31Export {
+    let sourceName: String
+    let shareURLs: [URL]
+    let diagnosticsURL: URL?
+    let summary: String
+    let totalDurationMs: Int
+}
+
 struct CameraState {
     var phase: CameraPhase = .checking
     var mode: CameraMode = .auto
     var exposureStrategy: ExposureStrategy = .balancedRAW
     var previewMode: PreviewPipelineMode = .standardISP
     var reduceISPToneMapping: Bool = true
+    var renderingEngine: RenderingEngineMode = .g31NativeMetal
+    var allowUnqualifiedG31: Bool = false
     var highlightOffsetEV: Double = 0
     var lenses: [Lens] = []
     var completedDiscovery = false
@@ -38,6 +48,8 @@ struct CameraState {
     var thermalNotice: String?
     var importingDNG = false
     var lastImport: ImportedRender?
+    var batchExporting = false
+    var lastBatchExport: BatchG31Export?
     var exporting = false
     var lastCapture: SavedShot?
     var library: [CaptureRecord] = []
@@ -49,7 +61,7 @@ struct CameraState {
     var message: String?
     var metrics = PerformanceSnapshot()
 
-    var isProcessing: Bool { processingCount > 0 || importingDNG }
+    var isProcessing: Bool { processingCount > 0 || importingDNG || batchExporting }
 
     var canCapture: Bool {
         let limit = thermalConstrained ? 1 : 2
@@ -116,6 +128,8 @@ final class CameraController: ObservableObject {
         static let exposureStrategy = "exposureStrategy"
         static let previewMode = "previewPipelineMode"
         static let reduceISPToneMapping = "reduceISPToneMapping"
+        static let renderingEngine = "renderingEngineMode"
+        static let allowUnqualifiedG31 = "allowUnqualifiedG31"
         static let manualKelvin = "persistedManualKelvin"
     }
 
@@ -137,6 +151,13 @@ final class CameraController: ObservableObject {
         }
         if defaults.object(forKey: PrefKey.reduceISPToneMapping) != nil {
             current.reduceISPToneMapping = defaults.bool(forKey: PrefKey.reduceISPToneMapping)
+        }
+        if let rawEngine = defaults.string(forKey: PrefKey.renderingEngine),
+           let restoredEngine = RenderingEngineMode(rawValue: rawEngine) {
+            current.renderingEngine = restoredEngine
+        }
+        if defaults.object(forKey: PrefKey.allowUnqualifiedG31) != nil {
+            current.allowUnqualifiedG31 = defaults.bool(forKey: PrefKey.allowUnqualifiedG31)
         }
         persistedLensType = defaults.string(forKey: PrefKey.lensType)
         // V0.5.3: Never silently restore stale cross-session Manual ISO or shutter speed across launches.
@@ -314,6 +335,7 @@ final class CameraController: ObservableObject {
                 camera.resume()
             } else {
                 if camera.session.isRunning { camera.session.stopRunning() }
+                camera.processingQueue.async { [weak camera] in camera?.engine.purgeGPUPool() }
                 camera.setPhase(.paused)
             }
         }
@@ -555,6 +577,24 @@ final class CameraController: ObservableObject {
                 camera.publishPreviewDeviceMetadataLocked(device)
                 camera.sampleControls()
             }
+            camera.publish()
+        }
+    }
+
+    func setRenderingEngine(_ mode: RenderingEngineMode) {
+        enqueue { camera in
+            guard camera.current.renderingEngine != mode else { return }
+            camera.current.renderingEngine = mode
+            UserDefaults.standard.set(mode.rawValue, forKey: PrefKey.renderingEngine)
+            camera.publish()
+        }
+    }
+
+    func setAllowUnqualifiedG31(_ enabled: Bool) {
+        enqueue { camera in
+            guard camera.current.allowUnqualifiedG31 != enabled else { return }
+            camera.current.allowUnqualifiedG31 = enabled
+            UserDefaults.standard.set(enabled, forKey: PrefKey.allowUnqualifiedG31)
             camera.publish()
         }
     }
@@ -907,8 +947,13 @@ final class CameraController: ObservableObject {
                     camera.queueGate.begin()
                     camera.current.processingCount = camera.queueGate.inFlight
                     camera.current.metrics.processingQueueDepth = camera.queueGate.inFlight
+                    let engineMode = camera.current.renderingEngine
+                    let allowUnqual = camera.current.allowUnqualifiedG31
                     camera.processingQueue.async {
-                        let outcome = CaptureWriter.processAndSave(raw, options: options, engine: camera.engine, store: camera.store)
+                        let outcome = CaptureWriter.processAndSave(
+                            raw, options: options, engine: camera.engine, store: camera.store,
+                            engineMode: engineMode, allowUnqualifiedG31: allowUnqual
+                        )
                         camera.enqueue { controller in
                             controller.queueGate.end()
                             controller.current.processingCount = controller.queueGate.inFlight
@@ -1173,6 +1218,8 @@ final class CameraController: ObservableObject {
             guard !camera.current.importingDNG else { return }
             camera.current.importingDNG = true
             camera.current.lastImport = nil
+            let engineMode = camera.current.renderingEngine
+            let allowUnqual = camera.current.allowUnqualifiedG31
             camera.publish()
 
             camera.processingQueue.async {
@@ -1183,7 +1230,14 @@ final class CameraController: ObservableObject {
                 let outcome: ImportedRender
                 do {
                     let data = try Data(contentsOf: url)
-                    let rendered = try camera.engine.render(dngData: data, recipe: recipe)
+                    // Imported DNGs have unknown lens metadata; allow G3.1 when requested by user.
+                    let renderCtx = RenderContext(
+                        engineMode: engineMode,
+                        lensDeviceType: G31QualificationPolicy.wideDeviceType,
+                        captureISO: nil,
+                        allowUnqualifiedG31: allowUnqual || engineMode == .g31NativeMetal
+                    )
+                    let rendered = try camera.engine.render(dngData: data, recipe: recipe, context: renderCtx)
                     let saved = try camera.store.saveRenderedImport(
                         jpeg: rendered.data,
                         stem: stem,
@@ -1191,13 +1245,14 @@ final class CameraController: ObservableObject {
                         logJSON: logJSON
                     )
                     let ms = Int((rendered.diagnostics.renderDurationSeconds * 1000).rounded())
+                    let engLabel = rendered.diagnostics.renderingEngine ?? "PureRAW"
                     outcome = ImportedRender(
                         sourceName: sourceName,
                         jpegURL: saved.jpeg,
                         diagnosticsURL: saved.diagnostics,
                         diagnostics: rendered.diagnostics,
                         preview: rendered.preview,
-                        message: "Rendered \(rendered.diagnostics.outputWidth)×\(rendered.diagnostics.outputHeight) JPEG in \(ms) ms (decoder \(rendered.diagnostics.decoderVersion)). Saved to Files → Rendered."
+                        message: "Rendered \(rendered.diagnostics.outputWidth)×\(rendered.diagnostics.outputHeight) JPEG in \(ms) ms (\(engLabel), decoder \(rendered.diagnostics.decoderVersion)). Saved to Files → Rendered."
                     )
                 } catch {
                     outcome = ImportedRender(
@@ -1213,6 +1268,70 @@ final class CameraController: ObservableObject {
                     controller.current.importingDNG = false
                     controller.current.lastImport = outcome
                     controller.publish()
+                }
+            }
+        }
+    }
+
+    /// Renders a single original DNG through all four frozen G3.1 profiles (V2 Neutral, Documentary, Classic, Character)
+    /// without modifying the source DNG, saving all 4 JPEGs + combined diagnostics JSON for easy side-by-side sharing.
+    func renderAllFourG31Profiles(
+        dngURL: URL,
+        ev: Double = 0.0,
+        lensDeviceType: String? = nil,
+        captureISO: Double? = nil,
+        completion: ((BatchG31Export) -> Void)? = nil
+    ) {
+        enqueue { camera in
+            guard !camera.current.batchExporting else { return }
+            camera.current.batchExporting = true
+            camera.current.lastBatchExport = nil
+            camera.publish()
+
+            camera.processingQueue.async {
+                let accessed = dngURL.startAccessingSecurityScopedResource()
+                defer { if accessed { dngURL.stopAccessingSecurityScopedResource() } }
+                let start = ProcessInfo.processInfo.systemUptime
+                let sourceName = dngURL.lastPathComponent
+                let stem = dngURL.deletingPathExtension().lastPathComponent
+                let result: BatchG31Export
+                do {
+                    let data = try Data(contentsOf: dngURL)
+                    let renders = try camera.engine.renderAllFourG31Profiles(
+                        dngData: data,
+                        ev: ev,
+                        lensDeviceType: lensDeviceType,
+                        captureISO: captureISO
+                    )
+                    let payload = renders.map { ($0.profile, $0.rendered.data, $0.rendered.diagnostics) }
+                    let saved = try camera.store.saveBatchG31Exports(stem: stem, renders: payload)
+                    let totalMs = Int(((ProcessInfo.processInfo.systemUptime - start) * 1000).rounded())
+                    let perProfile = renders.map {
+                        "\($0.profile.shortName): \(Int(($0.rendered.diagnostics.renderDurationSeconds * 1000).rounded()))ms"
+                    }.joined(separator: " · ")
+                    result = BatchG31Export(
+                        sourceName: sourceName,
+                        shareURLs: saved.jpegURLs + [saved.diagnosticsURL],
+                        diagnosticsURL: saved.diagnosticsURL,
+                        summary: "Rendered all 4 G3.1 profiles in \(totalMs) ms (\(perProfile)). Saved to Files → Exports.",
+                        totalDurationMs: totalMs
+                    )
+                } catch {
+                    result = BatchG31Export(
+                        sourceName: sourceName,
+                        shareURLs: [],
+                        diagnosticsURL: nil,
+                        summary: "4-profile G3.1 render failed: \(error.localizedDescription)",
+                        totalDurationMs: 0
+                    )
+                }
+                camera.enqueue { controller in
+                    controller.current.batchExporting = false
+                    controller.current.lastBatchExport = result
+                    controller.publish()
+                    if let completion {
+                        DispatchQueue.main.async { completion(result) }
+                    }
                 }
             }
         }

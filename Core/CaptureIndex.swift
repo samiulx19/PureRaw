@@ -13,6 +13,8 @@ struct CaptureRecord: Codable, Equatable, Identifiable {
     var exposureSeconds: Double?
     var kelvin: Double?
     var decoderVersion: String?
+    var renderingEngine: String? = nil
+    var profileID: String? = nil
     var renderDurationSeconds: Double?
     var dngRelativePath: String?
     var jpegRelativePath: String?
@@ -53,6 +55,8 @@ struct CaptureRecord: Codable, Equatable, Identifiable {
             exposureSeconds: metadata.exposureSeconds ?? metadata.deviceAtRequest?.seconds,
             kelvin: metadata.deviceAtRequest?.kelvin,
             decoderVersion: metadata.renderDiagnostics?.decoderVersion,
+            renderingEngine: metadata.renderDiagnostics?.renderingEngine,
+            profileID: metadata.renderDiagnostics?.profileID,
             renderDurationSeconds: metadata.renderDiagnostics?.renderDurationSeconds,
             dngRelativePath: rel(saved?.dng),
             jpegRelativePath: rel(saved?.jpeg),

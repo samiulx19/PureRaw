@@ -275,6 +275,8 @@ struct CaptureStore {
             }
             if let diag = dict["renderDiagnostics"] as? [String: Any] {
                 rec.decoderVersion = diag["decoderVersion"] as? String
+                rec.renderingEngine = diag["renderingEngine"] as? String
+                rec.profileID = diag["profileID"] as? String
                 rec.renderDurationSeconds = diag["renderDurationSeconds"] as? Double
                 if let recipe = diag["recipe"] as? [String: Any],
                    let profStr = recipe["profile"] as? String,
@@ -284,5 +286,40 @@ struct CaptureStore {
             }
         }
         return rec
+    }
+
+    struct BatchExportResult {
+        let folder: URL
+        let jpegURLs: [URL]
+        let diagnosticsURL: URL
+    }
+
+    /// Saves a 4-profile G3.1 batch export (4 labelled JPEGs + combined diagnostics JSON) into
+    /// Documents/Exports/<stem>-G31-All4-<timestamp>/ without ever touching the source DNG.
+    func saveBatchG31Exports(
+        stem: String,
+        renders: [(profile: G31ProfileID, jpeg: Data, diagnostics: RenderDiagnostics)]
+    ) throws -> BatchExportResult {
+        let fm = FileManager.default
+        let safeStem = stem.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
+        let stamp = Self.timestamp(Date())
+        let folder = documents
+            .appendingPathComponent("Exports", isDirectory: true)
+            .appendingPathComponent("\(safeStem)-G31-All4-\(stamp)", isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+
+        var jpegURLs: [URL] = []
+        var diagList: [RenderDiagnostics] = []
+        for item in renders {
+            let tag = item.profile.displayName.replacingOccurrences(of: " ", with: "-")
+            let url = folder.appendingPathComponent("\(safeStem)_\(tag).jpg")
+            try item.jpeg.write(to: url, options: .atomic)
+            jpegURLs.append(url)
+            diagList.append(item.diagnostics)
+        }
+        let diagURL = folder.appendingPathComponent("\(safeStem)_G3.1-All4-Diagnostics.json")
+        let data = try Self.encoder.encode(diagList)
+        try data.write(to: diagURL, options: .atomic)
+        return BatchExportResult(folder: folder, jpegURLs: jpegURLs, diagnosticsURL: diagURL)
     }
 }

@@ -118,12 +118,27 @@ final class MetalPreviewContainer: UIView {
         lin = pow(max(lin, float3(0.0f)), float3(shadowFactor));
 
         if (u.profileMode == 2) {
+            // Monochrome cue
             float m = dot(lin, float3(0.30f, 0.59f, 0.11f));
             lin = float3(m);
         } else if (u.profileMode == 1) {
-            // Subtle Authentic preview cue (restrained saturation + slight midtone contrast)
+            // Legacy Authentic cue (restrained saturation)
             float m = dot(lin, float3(0.2126f, 0.7152f, 0.0722f));
             lin = mix(float3(m), lin, 0.92f);
+        } else if (u.profileMode == 3) {
+            // G3.1 Documentary lightweight preview cue (subtle midtone presence & clean colour; approximate only)
+            float m = dot(lin, float3(0.2126f, 0.7152f, 0.0722f));
+            lin = mix(float3(m), lin, 1.04f);
+            lin = pow(max(lin, float3(0.0f)), float3(1.03f));
+        } else if (u.profileMode == 4) {
+            // G3.1 Classic lightweight preview cue (richer colour density & deeper contrast; approximate only)
+            float m = dot(lin, float3(0.2126f, 0.7152f, 0.0722f));
+            lin = mix(float3(m), lin, 1.10f);
+            lin = pow(max(lin, float3(0.0f)), float3(1.08f));
+        } else if (u.profileMode == 5) {
+            // G3.1 Character lightweight preview cue (subtle warm highlight bias; approximate only)
+            lin *= float3(1.03f, 1.01f, 0.97f);
+            lin = pow(max(lin, float3(0.0f)), float3(1.02f));
         }
 
         float3 outSRGB = pow(clamp(lin, 0.0f, 1.0f), float3(1.0f / 2.2f));
@@ -262,6 +277,9 @@ final class MetalPreviewContainer: UIView {
         case .neutral: profCode = 0
         case .authentic: profCode = 1
         case .monochrome: profCode = 2
+        case .documentary: profCode = 3
+        case .classic: profCode = 4
+        case .character: profCode = 5
         }
 
         // Retain pixelBuffer and CVMetalTexture handles until GPU command buffer completion

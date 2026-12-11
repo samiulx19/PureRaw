@@ -51,7 +51,7 @@ struct CameraView: View {
 
     @AppStorage("storageDestination") private var destination: StorageDestination = .files
     @AppStorage("captureFormat") private var captureFormat: CaptureFormat = .raw
-    @AppStorage("colorProfile") private var colorProfile: ColorProfile = .authentic
+    @AppStorage("colorProfile") private var colorProfile: ColorProfile = .documentary
     @AppStorage("customRecipeJSON") private var customRecipeJSON = ""
     @AppStorage("logCaptureJSON") private var logJSON = true
     @AppStorage("compositionGuide") private var guide: CompositionGuide = .none
@@ -546,24 +546,29 @@ struct CameraView: View {
     }
 
     private var profileMenu: some View {
-        Menu {
-            ForEach(ColorProfile.allCases) { profile in
-                Button {
-                    colorProfile = profile
-                    let defaults = ProcessingRecipe.defaultRecipe(for: profile)
-                    customRecipeJSON = RecipePersistence.encode(defaults)
-                    if hapticsEnabled { UISelectionFeedbackGenerator().selectionChanged() }
-                } label: {
-                    if colorProfile == profile {
-                        Label(profile.rawValue, systemImage: "checkmark")
-                    } else {
-                        Text(profile.rawValue)
+        let isG31Engine = state.renderingEngine == .g31NativeMetal
+        let activeBadge = isG31Engine && colorProfile.isG31Supported ? "G3.1" : "V1"
+        return Menu {
+            if isG31Engine {
+                Section("PureRAW G3.1 (Native Metal)") {
+                    ForEach(ColorProfile.g31Family) { profile in
+                        profileMenuItem(profile, subtitle: profile == .documentary ? "Default" : nil)
+                    }
+                }
+                Section("Engine 1.0 (Legacy)") {
+                    profileMenuItem(.authentic, subtitle: "Legacy")
+                    profileMenuItem(.monochrome, subtitle: "Legacy")
+                }
+            } else {
+                Section("Engine 1.0 (Legacy)") {
+                    ForEach(ColorProfile.legacyFamily) { profile in
+                        profileMenuItem(profile, subtitle: nil)
                     }
                 }
             }
         } label: {
             VStack(alignment: .trailing, spacing: 2) {
-                Text("PROFILE")
+                Text("\(activeBadge) · PROFILE")
                     .font(.system(size: 8, weight: .bold))
                     .foregroundStyle(.white.opacity(0.45))
                 HStack(spacing: 4) {
@@ -579,6 +584,22 @@ struct CameraView: View {
             .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
         }
         .accessibilityLabel("Colour profile for rendered JPEG, \(colorProfile.rawValue)")
+    }
+
+    private func profileMenuItem(_ profile: ColorProfile, subtitle: String?) -> some View {
+        Button {
+            colorProfile = profile
+            let defaults = ProcessingRecipe.defaultRecipe(for: profile)
+            customRecipeJSON = RecipePersistence.encode(defaults)
+            if hapticsEnabled { UISelectionFeedbackGenerator().selectionChanged() }
+        } label: {
+            let title = subtitle.map { "\(profile.rawValue) (\($0))" } ?? profile.rawValue
+            if colorProfile == profile {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
+            }
+        }
     }
 
     private var shutterButton: some View {

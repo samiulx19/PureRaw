@@ -1,13 +1,14 @@
 import AVFoundation
 import CoreImage
 import CoreImage.CIFilterBuiltins
+import Darwin
 import ImageIO
 import Metal
 import UniformTypeIdentifiers
 import UIKit
 
 /// Pure highlight-only C¹ shoulder roll-off in linear RGB (identity on [0.0, 0.85], smoothly compresses > 0.85 into [0.85, 1.0)).
-/// Preserves CIRAWFilter EDR > 1.0 highlight headroom before sRGB display encoding without altering shadow/midtone exposure.
+/// Used ONLY by Engine 1.0 (Legacy); G3.1 Native Metal performs its own authoritative tone & gamut pipeline directly from linear Rec.2020.
 private final class LinearHighlightShoulderProcessor: CIImageProcessorKernel {
     private static let mslSource = """
     #include <metal_stdlib>
@@ -69,17 +70,32 @@ struct RenderedJPEG {
     let preview: UIImage?
 }
 
-// PureRAW Imaging Engine 1.0
-// System RAW decoding via CIRAWFilter is an explicitly documented initial dependency;
-// PureRAW owns the colour transform, tone curve, texture/grain, and JPEG export pipeline.
-final class RawEngine {
-    static let workingColorSpaceDescription = "kCGColorSpaceExtendedLinearSRGB (RGBAh)"
+struct RenderContext {
+    var engineMode: RenderingEngineMode = .g31NativeMetal
+    var lensDeviceType: String? = G31QualificationPolicy.wideDeviceType
+    var captureISO: Double? = nil
+    var allowUnqualifiedG31: Bool = false
+    var isCancelled: (() -> Bool)? = nil
+}
 
-    private let workingColorSpace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
+/// PureRAW Native Imaging Engine:
+/// - **Native G3.1 Metal Engine (`PureRAW-Signature-G3.1`)**: Uses qualified pre-RAW-9 `CIRAWFilter`
+///   (`boost=0`, `EDR=1.0`, `isGamutMappingEnabled=false`, `isLensCorrectionEnabled=true`, linear Rec.2020/D65 Float32)
+///   streaming 256-row tiles directly into `G31MetalRenderer` with zero double-processing.
+/// - **Legacy Engine 1.0 (`PureRAW-Engine-1.0`)**: Preserved intact as an explicitly selectable mode and
+///   automatic fallback for unqualified lenses/high-ISO configurations.
+final class RawEngine {
+    static let legacyWorkingSpaceDescription = "kCGColorSpaceExtendedLinearSRGB (RGBAh)"
+    static let g31WorkingSpaceDescription = "kCGColorSpaceExtendedLinearITUR_2020 (RGBAf -> Metal Float32)"
+    static let lensShadingReconciliationNote = "CIRAWFilter isLensCorrectionEnabled=true (reconciles Apple lens shading with desktop LibRaw v2-r2 + DNG OpcodeList3 FixVignetteRadial; verified within -0.0008..-0.0034 EV on Wide iPhone 12 Pro)"
+
+    private let legacyWorkingSpace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
+    private let rec2020LinearSpace = CGColorSpace(name: CGColorSpace.extendedLinearITUR_2020)!
     private let outputColorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
-    private lazy var context: CIContext = {
+
+    private lazy var legacyContext: CIContext = {
         CIContext(options: [
-            .workingColorSpace: workingColorSpace,
+            .workingColorSpace: legacyWorkingSpace,
             .workingFormat: CIFormat.RGBAh,
             .outputColorSpace: outputColorSpace,
             .cacheIntermediates: false,
@@ -87,7 +103,397 @@ final class RawEngine {
         ])
     }()
 
-    func render(dngData: Data, recipe: ProcessingRecipe) throws -> RenderedJPEG {
+    private lazy var metalRenderer: G31MetalRenderer? = {
+        try? G31MetalRenderer()
+    }()
+
+    private lazy var g31DecodeContext: CIContext? = {
+        guard let dev = metalRenderer?.device else { return nil }
+        return CIContext(mtlDevice: dev, options: [
+            .workingColorSpace: rec2020LinearSpace,
+            .workingFormat: CIFormat.RGBAf,
+            .cacheIntermediates: false,
+            .useSoftwareRenderer: false
+        ])
+    }()
+
+    func purgeGPUPool() {
+        metalRenderer?.tilePool.purge()
+    }
+
+    // MARK: - Primary Entrypoint with Explicit Qualification Routing
+
+    func render(dngData: Data, recipe: ProcessingRecipe, context renderCtx: RenderContext = RenderContext()) throws -> RenderedJPEG {
+        let effectiveISO = extractISO(from: dngData) ?? renderCtx.captureISO ?? 100.0
+        let routing = G31QualificationPolicy.route(
+            requestedMode: renderCtx.engineMode,
+            profile: recipe.profile,
+            lensDeviceType: renderCtx.lensDeviceType,
+            iso: effectiveISO,
+            allowUnqualifiedG31: renderCtx.allowUnqualifiedG31
+        )
+
+        if routing.useNativeG31, let profileID = recipe.profile.g31ProfileID {
+            if let renderer = metalRenderer, let decodeCtx = g31DecodeContext {
+                return try renderNativeG31(
+                    dngData: dngData,
+                    recipe: recipe,
+                    profileID: profileID,
+                    iso: effectiveISO,
+                    qualification: routing.qualification,
+                    renderer: renderer,
+                    decodeContext: decodeCtx,
+                    isCancelled: renderCtx.isCancelled
+                )
+            } else {
+                // Metal device unavailable -> explicit legacy fallback
+                return try renderLegacyV1(
+                    dngData: dngData,
+                    recipe: recipe,
+                    qualification: routing.qualification,
+                    fallbackReason: "Metal GPU device unavailable; fell back to Engine 1.0 (Legacy)."
+                )
+            }
+        }
+
+        return try renderLegacyV1(
+            dngData: dngData,
+            recipe: recipe,
+            qualification: routing.qualification,
+            fallbackReason: routing.fallbackReason
+        )
+    }
+
+    // MARK: - Batch Render All 4 Frozen G3.1 Profiles from a Single DNG
+
+    /// Decodes the DNG once via qualified `CIRAWFilter` and renders all four frozen G3.1 profiles
+    /// (`V2 Neutral`, `G3.1 Documentary`, `G3.1 Classic`, `G3.1 Character`) sequentially while reusing
+    /// the Metal tile texture pool.
+    func renderAllFourG31Profiles(
+        dngData: Data,
+        ev: Double = 0.0,
+        lensDeviceType: String? = nil,
+        captureISO: Double? = nil,
+        isCancelled: (() -> Bool)? = nil
+    ) throws -> [(profile: G31ProfileID, rendered: RenderedJPEG)] {
+        guard let renderer = metalRenderer, let decodeCtx = g31DecodeContext else {
+            throw G31MetalError.metalUnavailable
+        }
+        let effectiveISO = extractISO(from: dngData) ?? captureISO ?? 100.0
+        let qual = G31QualificationPolicy.evaluate(lensDeviceType: lensDeviceType, iso: effectiveISO)
+        defer { renderer.tilePool.purge() }
+
+        let decoded = try prepareQualifiedRAWFilter(dngData: dngData)
+        let ordered: [G31ProfileID] = [.neutral, .documentary, .classic, .character]
+        var results: [(profile: G31ProfileID, rendered: RenderedJPEG)] = []
+        results.reserveCapacity(4)
+
+        for pid in ordered {
+            if isCancelled?() == true { throw G31MetalError.cancelled }
+            var rec = ProcessingRecipe.defaultRecipe(for: pid.colorProfile)
+            rec.exposure = ev
+            let rendered = try executeG31TiledMetal(
+                decoded: decoded,
+                dngData: dngData,
+                recipe: rec.clamped(),
+                profileID: pid,
+                iso: effectiveISO,
+                qualification: qual,
+                renderer: renderer,
+                decodeContext: decodeCtx,
+                isCancelled: isCancelled
+            )
+            results.append((pid, rendered))
+        }
+        return results
+    }
+
+    // MARK: - Qualified CIRAWFilter Decoder Setup (G3.1 Native Path)
+
+    private struct QualifiedDecodedRAW {
+        let image: CIImage
+        let extent: CGRect
+        let selectedDecoder: String
+        let appliedEDR: Double
+        let appliedBaselineExp: Double
+        let setupDurationSeconds: Double
+    }
+
+    private func prepareQualifiedRAWFilter(dngData: Data) throws -> QualifiedDecodedRAW {
+        let t0 = ProcessInfo.processInfo.systemUptime
+        guard let rawFilter = CIRAWFilter(imageData: dngData, identifierHint: AVFileType.dng.rawValue) else {
+            throw CameraFailure("CIRAWFilter could not decode the Bayer DNG data.")
+        }
+
+        // Explicitly avoid Apple's RAW 9 CoreML decoder on iOS 27; select highest supported pre-9 decoder.
+        let supported = rawFilter.supportedDecoderVersions
+        let selectedDecoder: String
+        if let chosenRaw = RawDecoderPolicy.selectPreVersion9(from: supported.map(\.rawValue)),
+           let match = supported.first(where: { $0.rawValue == chosenRaw }) {
+            rawFilter.decoderVersion = match
+            selectedDecoder = match.rawValue
+        } else {
+            selectedDecoder = rawFilter.decoderVersion.rawValue
+        }
+
+        // Qualified V0.5.2 linear Rec.2020/D65 configuration (zero double-processing):
+        // - boost=0, shadowBoost=0, localToneMap=0, sharpness=0, NR=0, gamutMapping=false
+        // - extendedDynamicRangeAmount=1.0 preserves full linear highlight headroom above 1.0
+        // - isLensCorrectionEnabled=true reconciles Apple lens shading with desktop DNG FixVignetteRadial
+        rawFilter.isDraftModeEnabled = false
+        rawFilter.scaleFactor = 1.0
+        rawFilter.boostAmount = 0.0
+        rawFilter.boostShadowAmount = 0.0
+        rawFilter.localToneMapAmount = 0.0
+        rawFilter.sharpnessAmount = 0.0
+        rawFilter.moireReductionAmount = 0.0
+        rawFilter.luminanceNoiseReductionAmount = 0.0
+        rawFilter.colorNoiseReductionAmount = 0.0
+        rawFilter.extendedDynamicRangeAmount = 1.0
+        rawFilter.isGamutMappingEnabled = false
+        rawFilter.isLensCorrectionEnabled = true
+
+        guard let image = rawFilter.outputImage else {
+            throw CameraFailure("RAW decoder produced no image.")
+        }
+        let extent = image.extent.integral
+        guard extent.width > 0, extent.height > 0 else {
+            throw CameraFailure("RAW decoder produced an empty extent.")
+        }
+        let elapsed = max(0, ProcessInfo.processInfo.systemUptime - t0)
+        return QualifiedDecodedRAW(
+            image: image,
+            extent: extent,
+            selectedDecoder: selectedDecoder,
+            appliedEDR: Double(rawFilter.extendedDynamicRangeAmount),
+            appliedBaselineExp: Double(rawFilter.baselineExposure),
+            setupDurationSeconds: elapsed
+        )
+    }
+
+    private func renderNativeG31(
+        dngData: Data,
+        recipe: ProcessingRecipe,
+        profileID: G31ProfileID,
+        iso: Double,
+        qualification: LensQualificationStatus,
+        renderer: G31MetalRenderer,
+        decodeContext: CIContext,
+        isCancelled: (() -> Bool)?
+    ) throws -> RenderedJPEG {
+        return try autoreleasepool {
+            let decoded = try prepareQualifiedRAWFilter(dngData: dngData)
+            defer {
+                if ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical {
+                    renderer.tilePool.purge()
+                }
+            }
+            return try executeG31TiledMetal(
+                decoded: decoded,
+                dngData: dngData,
+                recipe: recipe.clamped(),
+                profileID: profileID,
+                iso: iso,
+                qualification: qualification,
+                renderer: renderer,
+                decodeContext: decodeContext,
+                isCancelled: isCancelled
+            )
+        }
+    }
+
+    private func executeG31TiledMetal(
+        decoded: QualifiedDecodedRAW,
+        dngData: Data,
+        recipe: ProcessingRecipe,
+        profileID: G31ProfileID,
+        iso: Double,
+        qualification: LensQualificationStatus,
+        renderer: G31MetalRenderer,
+        decodeContext: CIContext,
+        isCancelled: (() -> Bool)?
+    ) throws -> RenderedJPEG {
+        let totalStart = ProcessInfo.processInfo.systemUptime
+        let width = Int(decoded.extent.width)
+        let height = Int(decoded.extent.height)
+        let profile = G31ProfileParameters.frozen(profileID)
+        let clampedISO = min(25600.0, max(16.0, iso))
+        let tileRows = 256
+        let longEdge = max(width, height)
+        let halo = G31CPUEngine.requiredHalo(for: profile, longEdge: longEdge)
+        let maxStripH = min(height, tileRows + 2 * halo)
+        let maxOutH = min(height, tileRows)
+        let needMicro = !profileID.isV2Neutral && profile.microcontrast.amount > 0.0
+
+        try renderer.tilePool.ensureAllocated(
+            width: width,
+            stripHeight: maxStripH,
+            outHeight: maxOutH,
+            needMicro: needMicro,
+            needFloatOut: false
+        )
+        guard let inTex = renderer.tilePool.inRec2020,
+              let outTex = renderer.tilePool.outU8 else {
+            throw G31MetalError.textureAllocationFailed
+        }
+
+        // Atomic clipping counters: [0] = highlight (all >= 0.99), [1] = shadow (max <= 4/255)
+        guard let clipBuf = renderer.device.makeBuffer(length: 2 * MemoryLayout<UInt32>.stride, options: .storageModeShared) else {
+            throw G31MetalError.textureAllocationFailed
+        }
+        let clipPtr = clipBuf.contents().bindMemory(to: UInt32.self, capacity: 2)
+        clipPtr[0] = 0
+        clipPtr[1] = 0
+
+        let bytesPerRow = width * 4
+        var finalRGBA = Data(count: bytesPerRow * height)
+        var decodeAccum = decoded.setupDurationSeconds
+        var gpuAccum = 0.0
+
+        try finalRGBA.withUnsafeMutableBytes { rawOut in
+            guard let basePtr = rawOut.baseAddress else { throw G31MetalError.textureAllocationFailed }
+            var start = 0
+            while start < height {
+                if isCancelled?() == true { throw G31MetalError.cancelled }
+                let stop = min(height, start + tileRows)
+                let outH = stop - start
+                let lo = max(0, start - halo)
+                let hi = min(height, stop + halo)
+                let stripH = hi - lo
+
+                // Core Image uses bottom-left origin; top-down rows [lo..<hi] correspond to y in [maxY - hi, maxY - lo].
+                let srcRect = CGRect(
+                    x: decoded.extent.minX,
+                    y: decoded.extent.maxY - CGFloat(hi),
+                    width: CGFloat(width),
+                    height: CGFloat(stripH)
+                )
+
+                // 1. Decode strip directly from CIRAWFilter into pooled GPU rgba32Float Rec.2020 texture (isFlipped=true -> row 0 = top row `lo`).
+                let tDec0 = ProcessInfo.processInfo.systemUptime
+                guard let decCmd = renderer.commandQueue.makeCommandBuffer() else {
+                    throw G31MetalError.commandBufferFailed("Failed to allocate decode command buffer.")
+                }
+                let dest = CIRenderDestination(mtlTexture: inTex, commandBuffer: decCmd)
+                dest.isFlipped = true
+                dest.colorSpace = rec2020LinearSpace
+                dest.alphaMode = .none
+                // With isFlipped=true, Metal row 0 maps to top of inTex (destY = inTex.height - 1).
+                // Placing srcRect at y = inTex.height - stripH maps visual rows [lo..<hi] to Metal rows [0..<stripH]
+                // identically for full tiles (stripH == inTex.height) and the shorter final tile (stripH < inTex.height).
+                let destOrigin = CGPoint(x: 0, y: CGFloat(inTex.height - stripH))
+                let task = try decodeContext.startTask(toRender: decoded.image, from: srcRect, to: dest, at: destOrigin)
+                decCmd.commit()
+                try task.waitUntilCompleted()
+                decCmd.waitUntilCompleted()
+                if let err = decCmd.error {
+                    throw G31MetalError.commandBufferFailed("Decode pass error: \(err.localizedDescription)")
+                }
+                decodeAccum += max(0, ProcessInfo.processInfo.systemUptime - tDec0)
+
+                // 2. Run G3.1 Guided-Filter microcontrast + fused creative kernel on GPU.
+                let tGpu0 = ProcessInfo.processInfo.systemUptime
+                guard let gpuCmd = renderer.commandQueue.makeCommandBuffer() else {
+                    throw G31MetalError.commandBufferFailed("Failed to allocate GPU compute command buffer.")
+                }
+                try renderer.encodeTile(
+                    commandBuffer: gpuCmd,
+                    profile: profile,
+                    width: width,
+                    stripH: stripH,
+                    outH: outH,
+                    fullHeight: height,
+                    rowStart: start,
+                    haloTop: start - lo,
+                    ev: recipe.exposure,
+                    iso: clampedISO,
+                    apply2DEffects: true,
+                    outputFloat: false,
+                    outputEncodedSRGB: true,
+                    clipCounterBuffer: clipBuf
+                )
+                gpuCmd.commit()
+                gpuCmd.waitUntilCompleted()
+                if let err = gpuCmd.error {
+                    throw G31MetalError.commandBufferFailed("Compute pass error: \(err.localizedDescription)")
+                }
+
+                // 3. Read back only the compact 8-bit sRGB tile directly into final RGBA8 output buffer.
+                outTex.getBytes(
+                    basePtr.advanced(by: start * bytesPerRow),
+                    bytesPerRow: bytesPerRow,
+                    from: MTLRegionMake2D(0, 0, width, outH),
+                    mipmapLevel: 0
+                )
+                gpuAccum += max(0, ProcessInfo.processInfo.systemUptime - tGpu0)
+                start = stop
+            }
+        }
+
+        // 4. Encode colour-managed sRGB JPEG q95 preserving EXIF metadata & orientation=1
+        let tEnc0 = ProcessInfo.processInfo.systemUptime
+        guard let provider = CGDataProvider(data: finalRGBA as CFData),
+              let cgImage = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: bytesPerRow,
+                space: outputColorSpace,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+              ) else {
+            throw CameraFailure("Could not construct final sRGB CGImage from G3.1 Metal output.")
+        }
+
+        let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.6.0 (\(profileID.displayName))")
+        let jpegData = try encodeJPEG(cgImage: cgImage, metadata: metadata, quality: 0.95)
+        let encodeSeconds = max(0, ProcessInfo.processInfo.systemUptime - tEnc0)
+        let totalElapsed = max(0, ProcessInfo.processInfo.systemUptime - totalStart) + decoded.setupDurationSeconds
+
+        let totalPixels = max(1, width * height)
+        let hlPct = (Double(clipPtr[0]) / Double(totalPixels)) * 100.0
+        let shPct = (Double(clipPtr[1]) / Double(totalPixels)) * 100.0
+
+        let diagnostics = RenderDiagnostics(
+            decoderVersion: decoded.selectedDecoder,
+            workingColorSpace: Self.g31WorkingSpaceDescription,
+            renderDurationSeconds: totalElapsed,
+            outputWidth: width,
+            outputHeight: height,
+            jpegByteCount: jpegData.count,
+            extendedDynamicRangeAmount: decoded.appliedEDR,
+            baselineExposureEV: decoded.appliedBaselineExp,
+            renderingEngine: "\(G31ColorMatrices.engineVersion) (Native Metal)",
+            profileID: profileID.rawValue,
+            profileParametersSHA256: profileID.frozenParametersSHA256,
+            lensQualificationStatus: qualification.rawValue,
+            fallbackReason: nil,
+            lensShadingReconciliation: Self.lensShadingReconciliationNote,
+            decodeDurationSeconds: decodeAccum,
+            gpuRenderDurationSeconds: gpuAccum,
+            encodeDurationSeconds: encodeSeconds,
+            memoryFootprintMB: Self.currentMemoryFootprintMB(),
+            thermalStateAtRender: Self.thermalStateLabel(),
+            highlightClippedPercent: hlPct,
+            shadowClippedPercent: shPct,
+            recipe: recipe
+        )
+        let preview = ThumbnailCache.thumbnail(from: jpegData)
+        return RenderedJPEG(data: jpegData, diagnostics: diagnostics, preview: preview)
+    }
+
+    // MARK: - Legacy Imaging Engine 1.0 (Preserved Intact as Selectable Mode & Explicit Fallback)
+
+    private func renderLegacyV1(
+        dngData: Data,
+        recipe: ProcessingRecipe,
+        qualification: LensQualificationStatus,
+        fallbackReason: String?
+    ) throws -> RenderedJPEG {
         let start = ProcessInfo.processInfo.systemUptime
         let clamped = recipe.clamped()
 
@@ -96,7 +502,6 @@ final class RawEngine {
                 throw CameraFailure("CIRAWFilter could not decode the Bayer DNG data.")
             }
 
-            // Explicitly avoid Apple's RAW 9 CoreML decoder on iOS 27; select highest supported pre-9 decoder.
             let supported = rawFilter.supportedDecoderVersions
             let selectedDecoder: String
             if let chosenRaw = RawDecoderPolicy.selectPreVersion9(from: supported.map(\.rawValue)),
@@ -107,9 +512,6 @@ final class RawEngine {
                 selectedDecoder = rawFilter.decoderVersion.rawValue
             }
 
-            // Full native resolution; disable/minimize decoder-level sharpening, local tone mapping, and boost.
-            // Qualified on physical iPhone 12 Pro (V0.5.2): extendedDynamicRangeAmount = 1.0 preserves linear highlight
-            // headroom above 1.0 (up to ~1.84) instead of hard-clipping at 1.000, with 0.000% negative values.
             rawFilter.isDraftModeEnabled = false
             rawFilter.scaleFactor = 1.0
             rawFilter.boostAmount = 0.0
@@ -126,13 +528,13 @@ final class RawEngine {
             guard var image = rawFilter.outputImage else {
                 throw CameraFailure("RAW decoder produced no image.")
             }
-
             let extent = image.extent.integral
             guard extent.width > 0, extent.height > 0 else {
                 throw CameraFailure("RAW decoder produced an empty extent.")
             }
+            let decodeSeconds = max(0, ProcessInfo.processInfo.systemUptime - start)
 
-            // 1. Recipe exposure delta in linear space (does not duplicate camera exposure).
+            let renderStart = ProcessInfo.processInfo.systemUptime
             if abs(clamped.exposure) > 0.001 {
                 let exp = CIFilter.exposureAdjust()
                 exp.inputImage = image
@@ -140,7 +542,6 @@ final class RawEngine {
                 if let out = exp.outputImage { image = out }
             }
 
-            // 2. Subtle warmth shift in linear RGB space.
             if abs(clamped.warmth) > 0.001 && !clamped.profile.isMonochrome {
                 let w = CGFloat(clamped.warmth)
                 let matrix = CIFilter.colorMatrix()
@@ -153,18 +554,14 @@ final class RawEngine {
                 if let out = matrix.outputImage { image = out }
             }
 
-            // 3. Profile colour transformation (linear space).
             image = applyProfileColorTransform(to: image, recipe: clamped)
 
-            // 4. Preserve EDR > 1.0 linear highlight headroom smoothly (identity below 0.85) before sRGB tone curve.
             if let rolled = try? LinearHighlightShoulderProcessor.apply(withExtent: extent, inputs: [image], arguments: [:]) {
                 image = rolled
             }
 
-            // 5. Photographic tone curve in perceptual sRGB tone space with gentle highlight compression.
             image = applyPhotographicToneCurve(to: image, recipe: clamped)
 
-            // 5. Restrained saturation adjustment (skipped for monochrome).
             if !clamped.profile.isMonochrome && abs(clamped.saturation) > 0.001 {
                 let controls = CIFilter.colorControls()
                 controls.inputImage = image
@@ -174,7 +571,6 @@ final class RawEngine {
                 if let out = controls.outputImage { image = out }
             }
 
-            // 6. Optional controlled luminance sharpening.
             if clamped.sharpness > 0.001 {
                 let sharpen = CIFilter.sharpenLuminance()
                 sharpen.inputImage = image
@@ -183,29 +579,45 @@ final class RawEngine {
                 if let out = sharpen.outputImage { image = out }
             }
 
-            // 7. Optional subtle monochrome photographic grain.
             if clamped.grain > 0.001 {
                 image = applySubtleGrain(to: image, extent: extent, amount: clamped.grain)
             }
 
             image = image.cropped(to: extent)
 
-            guard let cgImage = context.createCGImage(image, from: extent, format: .RGBA8, colorSpace: outputColorSpace) else {
+            guard let cgImage = legacyContext.createCGImage(image, from: extent, format: .RGBA8, colorSpace: outputColorSpace) else {
                 throw CameraFailure("Could not render final sRGB image.")
             }
+            let gpuRenderSeconds = max(0, ProcessInfo.processInfo.systemUptime - renderStart)
 
-            let metadata = buildExportMetadata(from: dngData)
+            let encodeStart = ProcessInfo.processInfo.systemUptime
+            let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.6.0 (Engine 1.0 Legacy)")
             let jpegData = try encodeJPEG(cgImage: cgImage, metadata: metadata, quality: 0.94)
+            let encodeSeconds = max(0, ProcessInfo.processInfo.systemUptime - encodeStart)
             let elapsed = max(0, ProcessInfo.processInfo.systemUptime - start)
+
             let diagnostics = RenderDiagnostics(
                 decoderVersion: selectedDecoder,
-                workingColorSpace: Self.workingColorSpaceDescription,
+                workingColorSpace: Self.legacyWorkingSpaceDescription,
                 renderDurationSeconds: elapsed,
                 outputWidth: cgImage.width,
                 outputHeight: cgImage.height,
                 jpegByteCount: jpegData.count,
                 extendedDynamicRangeAmount: appliedEDR,
                 baselineExposureEV: appliedBaselineExp,
+                renderingEngine: "PureRAW-Engine-1.0 (Legacy CIRAWFilter)",
+                profileID: "pureraw.v1.\(clamped.profile.rawValue.lowercased())",
+                profileParametersSHA256: nil,
+                lensQualificationStatus: qualification.rawValue,
+                fallbackReason: fallbackReason,
+                lensShadingReconciliation: nil,
+                decodeDurationSeconds: decodeSeconds,
+                gpuRenderDurationSeconds: gpuRenderSeconds,
+                encodeDurationSeconds: encodeSeconds,
+                memoryFootprintMB: Self.currentMemoryFootprintMB(),
+                thermalStateAtRender: Self.thermalStateLabel(),
+                highlightClippedPercent: nil,
+                shadowClippedPercent: nil,
                 recipe: clamped
             )
             let preview = ThumbnailCache.thumbnail(from: jpegData)
@@ -213,12 +625,46 @@ final class RawEngine {
         }
     }
 
+    // MARK: - Helpers
+
+    private func extractISO(from dngData: Data) -> Double? {
+        guard let src = CGImageSourceCreateWithData(dngData as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any],
+              let ratings = exif[kCGImagePropertyExifISOSpeedRatings] as? [NSNumber],
+              let first = ratings.first?.doubleValue, first.isFinite, first > 0 else {
+            return nil
+        }
+        return first
+    }
+
+    private static func currentMemoryFootprintMB() -> Double? {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<natural_t>.stride)
+        let kr = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return nil }
+        return Double(info.phys_footprint) / (1024.0 * 1024.0)
+    }
+
+    private static func thermalStateLabel() -> String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: return "Nominal"
+        case .fair: return "Fair"
+        case .serious: return "Serious"
+        case .critical: return "Critical"
+        @unknown default: return "Unknown"
+        }
+    }
+
     private func applyProfileColorTransform(to image: CIImage, recipe: ProcessingRecipe) -> CIImage {
         switch recipe.profile {
         case .neutral:
             return image
-        case .authentic:
-            // Restrained, organic cross-channel balance to tame harsh primaries while keeping skin tones natural.
+        case .authentic, .documentary, .classic, .character:
             let matrix = CIFilter.colorMatrix()
             matrix.inputImage = image
             matrix.rVector = CIVector(x: 0.96, y: 0.03, z: 0.01, w: 0)
@@ -228,7 +674,6 @@ final class RawEngine {
             matrix.biasVector = CIVector(x: 0, y: 0, z: 0, w: 0)
             return matrix.outputImage ?? image
         case .monochrome:
-            // Controlled panchromatic luminance conversion in linear space.
             let luma = CIVector(x: 0.30, y: 0.59, z: 0.11, w: 0)
             let matrix = CIFilter.colorMatrix()
             matrix.inputImage = image
@@ -266,7 +711,6 @@ final class RawEngine {
         let strength = CGFloat(amount * 0.035)
         let monoNoise = CIFilter.colorMatrix()
         monoNoise.inputImage = random
-        // Map uniform [0, 1] luminance noise to symmetric [-strength, +strength] perturbation.
         let coeff = CIVector(x: 0.33 * 2 * strength, y: 0.34 * 2 * strength, z: 0.33 * 2 * strength, w: 0)
         monoNoise.rVector = coeff
         monoNoise.gVector = coeff
@@ -281,7 +725,7 @@ final class RawEngine {
         return add.outputImage?.cropped(to: extent) ?? image
     }
 
-    private func buildExportMetadata(from dngData: Data) -> [CFString: Any] {
+    private func buildExportMetadata(from dngData: Data, software: String) -> [CFString: Any] {
         var result: [CFString: Any] = [
             kCGImagePropertyOrientation: 1
         ]
@@ -292,12 +736,12 @@ final class RawEngine {
             }
             if var tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
                 tiff[kCGImagePropertyTIFFOrientation] = 1
-                tiff[kCGImagePropertyTIFFSoftware] = "PureRAW 0.3"
+                tiff[kCGImagePropertyTIFFSoftware] = software
                 result[kCGImagePropertyTIFFDictionary] = tiff
             } else {
                 result[kCGImagePropertyTIFFDictionary] = [
                     kCGImagePropertyTIFFOrientation: 1,
-                    kCGImagePropertyTIFFSoftware: "PureRAW 0.3"
+                    kCGImagePropertyTIFFSoftware: software
                 ]
             }
         }

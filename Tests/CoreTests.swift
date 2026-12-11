@@ -196,7 +196,8 @@ final class CoreTests: XCTestCase {
     func testProcessingRecipeDefaultsClampingAndCodable() throws {
         for profile in ColorProfile.allCases {
             let recipe = ProcessingRecipe.defaultRecipe(for: profile)
-            XCTAssertEqual(recipe.schemaVersion, 1)
+            let expectedSchema = (profile == .documentary || profile == .classic || profile == .character) ? 2 : 1
+            XCTAssertEqual(recipe.schemaVersion, expectedSchema)
             XCTAssertEqual(recipe.profile, profile)
             XCTAssertEqual(recipe, recipe.clamped())
             let data = try JSONEncoder().encode(recipe)
