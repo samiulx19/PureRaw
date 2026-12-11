@@ -29,7 +29,7 @@ Empirically qualified on `rawpy 0.28.0` / `LibRaw 0.22.2` using synthetic Bayer 
 - **Reference Oracle (`python -B research/engine-v2/reference_engine.py`):** Passed unmodified.
 - **Automated Tests (`pytest -v tests/`):** **33 / 33 passed** in `9.20s` (including 4 new V0.7.2 regression tests in `lab/tests/test_decoder_v2_qualification.py` covering policy selection, cache separation, WB/BE single application, 1-stop linearity, synthetic highlight continuity, unclipped colour preservation, restrained EV recommendation, and legacy compatibility).
 - **Local Astra Review Package (gitignored):** `lab/workspace/outputs/PureRAW-Decoder-Evaluation-R2.zip` (reports, highlight contact sheets, 100% highlight crops, old-vs-new dev & frozen reserved comparison sheets, per-capture JSON diagnostics; zero `.dng` files).
-- **GitHub Actions Python CI (`.github/workflows/lab-python.yml`):** Updated to trigger on `milestone/v0.7.2`; verifying green run on push.
+- **GitHub Actions Python CI (`.github/workflows/lab-python.yml`, commit `0eafefe`):** https://github.com/samiulx19/PureRaw/actions/runs/48722091337 (`completed / success`).
 
 ## Next Step (Hand-off to Astra)
 - With magenta highlight clipping and systematic decoder darkness resolved under `PureRAW-decoder-v2-r2`, Astra can now focus exclusively on refining a distinctive, restrained photographic aesthetic (`PureRAW Signature` differentiation vs `PureRAW Neutral`) on clean linear Rec.2020 inputs.
