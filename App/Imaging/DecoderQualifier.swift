@@ -54,13 +54,14 @@ final class DecoderQualifier {
         let matrix = QualificationVariantSpec.standardMatrix
         for (idx, spec) in matrix.enumerated() {
             progress("Running variant \(idx + 1)/\(matrix.count): \(spec.id)…")
-            let result = runVariant(
+            let (result, maybePreview) = runVariant(
                 spec: spec,
                 dngData: dngData,
                 bundleDir: bundleDir,
                 fixedTileOrigins: &tileOrigins,
-                previewOut: idx == 0 ? &previewImage : nil
+                capturePreview: (idx == 0)
             )
+            if let maybePreview { previewImage = maybePreview }
             variantResults.append(result)
         }
 
@@ -148,8 +149,8 @@ final class DecoderQualifier {
         dngData: Data,
         bundleDir: URL,
         fixedTileOrigins: inout [(name: String, x: Int, y: Int)]?,
-        previewOut: UnsafeMutablePointer<UIImage?>?
-    ) -> QualificationVariantResult {
+        capturePreview: Bool
+    ) -> (QualificationVariantResult, UIImage?) {
         let memBefore = availableMemoryBytes()
         let start = ProcessInfo.processInfo.systemUptime
 
@@ -439,11 +440,12 @@ final class DecoderQualifier {
                     ))
                 }
 
-                if let previewOut, let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB) {
+                var previewImg: UIImage? = nil
+                if capturePreview, let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB) {
                     let scale = min(1.0, 640.0 / Double(max(width, height)))
                     let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
                     if let cg = ctx.createCGImage(scaled, from: scaled.extent.integral, format: .RGBA8, colorSpace: srgbSpace) {
-                        previewOut.pointee = UIImage(cgImage: cg)
+                        previewImg = UIImage(cgImage: cg)
                     }
                 }
 
@@ -487,7 +489,7 @@ final class DecoderQualifier {
                 )
 
                 let elapsedMs = max(0, (ProcessInfo.processInfo.systemUptime - start) * 1000.0)
-                return QualificationVariantResult(
+                let res = QualificationVariantResult(
                     spec: spec,
                     appliedSettings: applied,
                     outputWidth: width,
@@ -500,6 +502,7 @@ final class DecoderQualifier {
                     samples: descriptors,
                     error: nil
                 )
+                return (res, previewImg)
             } catch {
                 let emptyCh = ChannelStats(min: 0, max: 0, mean: 0, negativeFraction: 0, exactZeroFraction: 0, aboveOneFraction: 0, nearOrAboveOneFraction: 0)
                 let emptyStats = LinearSampleStats(pixelCount: 0, red: emptyCh, green: emptyCh, blue: emptyCh, nonFiniteCount: 0)
@@ -511,7 +514,7 @@ final class DecoderQualifier {
                     neutralTint: 0, workingColorSpace: spec.colorSpace.rawValue, workingFormat: "",
                     outputColorSpace: spec.colorSpace.rawValue, outputFormat: ""
                 )
-                return QualificationVariantResult(
+                let errRes = QualificationVariantResult(
                     spec: spec,
                     appliedSettings: emptyApplied,
                     outputWidth: 0,
@@ -524,6 +527,7 @@ final class DecoderQualifier {
                     samples: [],
                     error: error.localizedDescription
                 )
+                return (errRes, nil)
             }
         }
     }
