@@ -118,11 +118,15 @@ ENGINE_V2_STAGE_CONTRACTS: list[StageContract] = [
         stage_name="v2_2_decode_rec2020_once",
         input_color_space="Verified 2x2 Bayer CFA Mosaic",
         output_color_space="Decoder-relative linear Rec.2020/D65 (sensor coordinates, user_flip=0)",
-        transfer_function="Linear (gamma=(1,1), output_bps=16, no_auto_bright=True, adjust_maximum_thr=0, highlight_mode=1)",
-        numeric_range="[0.0, 1.0] bounded uint16 / 65535 (divided once)",
-        precision="uint16 -> float32",
+        transfer_function="Linear (gamma=(1,1), output_bps=16, no_auto_bright=True, adjust_maximum_thr=0)",
+        numeric_range="v2-r1: [0.0, 1.0] bounded; v2-r2: [0.0, max_wb/min_wb * 2^BE] float32 preserving highlight headroom",
+        precision="uint16 -> float32 (divided by 65535.0 once)",
         matrix_convention="Camera WB & LibRaw Rec.2020 primary matrix applied once inside LibRaw",
-        clipping_behavior="Exact zero, exact 65535, and >=0.995 near-rail fractions tracked separately from sensor clipping.",
+        clipping_behavior=(
+            "v2-r2 (default): LibRaw highlight_mode=2 (Blend) + single verified WB-headroom rescaling + single DNG "
+            "BaselineExposure; v2-r1 (preserved baseline): highlight_mode=1 (Unclip) without rescaling. Raw uint16 rails "
+            "measured separately from sensor CFA clipping before rescaling."
+        ),
     ),
     StageContract(
         stage_name="v2_3_camera_normalization_and_exposure",

@@ -2,7 +2,7 @@ name: PureRAW Lab Python tests
 
 on:
   push:
-    branches: [main, milestone/v0.6, milestone/v0.7, milestone/v0.7.1]
+    branches: [main, milestone/v0.6, milestone/v0.7, milestone/v0.7.1, milestone/v0.7.2]
     paths:
       - 'lab/**'
       - 'research/engine-v2/**'

@@ -750,6 +750,7 @@ def recommend_global_exposure_ev(
     linear_rec2020: np.ndarray,
     baseline_exposure_ev: float | None = None,
     *,
+    decoder_normalized: bool = False,
     target_median_y: float = 0.11,
     min_ev: float = -1.5,
     max_ev: float = 2.0,
@@ -757,14 +758,43 @@ def recommend_global_exposure_ev(
     """Optional experimental global exposure recommendation with bounded EV and highlight protection.
 
     Does NOT modify the fixed reference path and is never auto-applied without user action.
-    LibRaw (no_auto_bright=True, adjust_maximum_thr=0.0) does not apply DNG BaselineExposure
-    and scales channels down by max(cam_mul) under highlight_mode=1. This estimator suggests
-    a conservative global EV lift that raises underexposed midtones toward `target_median_y`
-    while respecting p99 highlight headroom (+0.5 EV shoulder allowance).
+    - When `decoder_normalized=False` (legacy `PureRAW-decoder-v2-r1` without WB/BE rescaling),
+      estimates a conservative global lift toward `target_median_y` capped by p99 highlight headroom.
+    - When `decoder_normalized=True` (`PureRAW-decoder-v2-r2` already applied verified WB-headroom
+      and single DNG BaselineExposure normalization), uses a restrained, deadband-guarded nudge
+      in [-0.50, +0.50 EV] that respects intentional dark scenes and backlit ratios; 0.00 EV
+      remains the recommended scientific reference default.
     """
     stats = analyze_linear_rec2020_exposure(linear_rec2020)
     p50 = max(stats.percentiles_y["p50"], 1e-4)
+    p90 = max(stats.percentiles_y["p90"], 1e-4)
     p99 = max(stats.percentiles_y["p99"], 1e-4)
+
+    if decoder_normalized:
+        # Restrained policy after deterministic WB+BE normalization: protect intentional dark scenes via p90
+        eff_min, eff_max = max(min_ev, -0.50), min(max_ev, 0.50)
+        ev_p50 = float(np.log2(0.10 / p50))
+        ev_p90 = float(np.log2(0.45 / p90))
+        # Do not force dark scenes with normal bright areas up to mid-grey, and respect highlight shoulder
+        hl_ceiling = float(np.log2(1.25 / p99))
+        raw_ev = min(ev_p50, ev_p90, hl_ceiling)
+        if abs(raw_ev) < 0.15:
+            rounded = 0.0
+        else:
+            bounded = float(np.clip(raw_ev * 0.55, eff_min, eff_max))
+            rounded = round(bounded * 20.0) / 20.0
+        rationale = (
+            f"Restrained optional EV suggestion on v2-r2 normalized linear input (0.00 EV fixed reference "
+            f"already includes WB-headroom + DNG BaselineExposure): p50={p50:.4f}, p90={p90:.4f}, p99={p99:.4f} "
+            f"-> restrained suggestion {rounded:+.2f} EV (not auto-applied; preserves intentional scene darkness)."
+        )
+        return ExposureRecommendation(
+            recommended_ev=rounded,
+            bounded_range_ev=(eff_min, eff_max),
+            baseline_exposure_ev=baseline_exposure_ev,
+            stats=stats,
+            rationale=rationale,
+        )
 
     midtone_candidate = float(np.log2(target_median_y / p50))
     # Protect upper highlights: allow V2 C^1 shoulder up to ~0.5 EV above 0.95 at p99

@@ -37,7 +37,13 @@ from pureraw_lab.comparison import (
 from pureraw_lab.contracts import ENGINE_V2_STAGE_CONTRACTS, STAGE_CONTRACTS
 from pureraw_lab.dataset import DatasetInventory, DiscoveredCapture, discover_captures
 from pureraw_lab.decoder import DEMOSAIC_ALGORITHMS, libraw_version_string
-from pureraw_lab.decoder_v2 import BoundedV2DecodeCache, DecodedRec2020V2
+from pureraw_lab.decoder_v2 import (
+    DECODER_POLICIES_V2,
+    DECODER_POLICY_V2_R1,
+    DECODER_POLICY_V2_R2,
+    BoundedV2DecodeCache,
+    DecodedRec2020V2,
+)
 from pureraw_lab.engine_v2 import (
     ENGINE_V2_SCHEMA,
     EV_BOUNDS,
@@ -141,7 +147,7 @@ def get_legacy_pipeline() -> LabPipeline:
 
 @st.cache_resource
 def get_v2_decode_cache() -> BoundedV2DecodeCache:
-    return BoundedV2DecodeCache(max_entries=2)
+    return BoundedV2DecodeCache(max_entries=3)
 
 
 def _discover_originals_inventory() -> DatasetInventory:
@@ -158,6 +164,8 @@ def _list_reference_images() -> list[Path]:
 def _init_session_state() -> None:
     if "engine_mode" not in st.session_state:
         st.session_state.engine_mode = "Imaging Engine 2.0"
+    if "v2_decoder_policy" not in st.session_state:
+        st.session_state.v2_decoder_policy = DECODER_POLICY_V2_R2.policy_id
     if "legacy_recipe" not in st.session_state:
         st.session_state.legacy_recipe = preset_neutral()
     if "v2_recipe" not in st.session_state:
@@ -266,6 +274,19 @@ def main() -> None:
             help="Switch between approved PureRAW-engine-2.0-r1 and frozen Legacy V0.6.",
         )
         is_v2 = st.session_state.engine_mode == "Imaging Engine 2.0"
+        if is_v2:
+            policy_ids = list(DECODER_POLICIES_V2.keys())
+            cur_pol_idx = policy_ids.index(st.session_state.v2_decoder_policy) if st.session_state.v2_decoder_policy in policy_ids else 0
+            st.session_state.v2_decoder_policy = st.selectbox(
+                "V2 Decoder Policy",
+                policy_ids,
+                index=cur_pol_idx,
+                help=(
+                    "v2-r2 (default): LibRaw Blend + single WB-headroom & BaselineExposure normalization. "
+                    "v2-r1: Original V0.7 Unclip baseline preserved for reproducibility."
+                ),
+            )
+            st.caption(DECODER_POLICIES_V2[st.session_state.v2_decoder_policy].description)
 
         st.divider()
         st.subheader("2. RAW Source")
@@ -355,7 +376,11 @@ def main() -> None:
             )
             source_sha = inspection.sha256
             if is_v2:
-                decoded_v2 = v2_cache.get_or_decode(active_dng, source_sha256=source_sha)
+                decoded_v2 = v2_cache.get_or_decode(
+                    active_dng,
+                    source_sha256=source_sha,
+                    policy=st.session_state.v2_decoder_policy,
+                )
             else:
                 decoded_legacy = legacy_pipeline.get_decoded(active_dng, assumptions=legacy_recipe.decoder, half_size=False)
         except Exception as exc:
@@ -456,25 +481,39 @@ def main() -> None:
             with col_l:
                 if is_v2 and decoded_v2 is not None:
                     neut_res = render_active_v2(v2_profiles["PureRAW Neutral"])
-                    st.subheader("V2 Neutral Reference (Linear Rec.2020/D65 Decode)")
-                    st.image(srgb_float_to_uint8(neut_res.srgb), caption=f"V2 Neutral (0.0 EV) · Orient {effective_orientation} · Decode {decoded_v2.decode_duration_ms:.1f} ms", width="stretch")
+                    st.subheader(f"V2 Neutral Reference ({decoded_v2.decoder_policy_id})")
+                    st.image(
+                        srgb_float_to_uint8(neut_res.srgb),
+                        caption=(
+                            f"V2 Neutral (0.0 EV) · {decoded_v2.decoder_policy_id} "
+                            f"(Norm {decoded_v2.total_decoder_normalization_ev:+.2f} EV) · "
+                            f"Orient {effective_orientation} · Decode {decoded_v2.decode_duration_ms:.1f} ms"
+                        ),
+                        width="stretch",
+                    )
 
                     exp_rec = recommend_global_exposure_ev(
                         decoded_v2.linear_rec2020,
                         baseline_exposure_ev=inspection.baseline_exposure_ev,
+                        decoder_normalized=(decoded_v2.decoder_policy_id == DECODER_POLICY_V2_R2.policy_id),
                     )
                     st.info(exp_rec.rationale)
-                    e1, e2, e3 = st.columns(3)
+                    e1, e2, e3, e4 = st.columns(4)
                     e1.metric("Median Linear Y (p50)", f"{exp_rec.stats.percentiles_y['p50']:.4f}")
-                    e2.metric("Highlight Headroom (p99)", f"{exp_rec.stats.headroom_stops_p99:+.2f} EV")
+                    e2.metric("Decoder Norm Applied", f"{decoded_v2.total_decoder_normalization_ev:+.2f} EV")
                     e3.metric("DNG BaselineExposure", f"{inspection.baseline_exposure_ev:+.3f} EV" if inspection.baseline_exposure_ev is not None else "—")
+                    e4.metric("Highlight Headroom (p99)", f"{exp_rec.stats.headroom_stops_p99:+.2f} EV")
                     if st.button(f"Apply Experimental EV Suggestion ({exp_rec.recommended_ev:+.2f} EV)"):
                         v2_recipe.exposure.ev = exp_rec.recommended_ev
-                        v2_recipe.exposure.provenance = f"experimental_global_ev ({exp_rec.recommended_ev:+.2f} EV)"
+                        v2_recipe.exposure.provenance = f"experimental_global_ev ({exp_rec.recommended_ev:+.2f} EV on {decoded_v2.decoder_policy_id})"
                         st.rerun()
 
-                    st.markdown("**Separated Clipping & Exposure Distribution Diagnostics**")
+                    st.markdown("**Separated Clipping, Normalization & Exposure Distribution Diagnostics**")
                     st.json({
+                        "decoder_policy_id": decoded_v2.decoder_policy_id,
+                        "wb_headroom_scale_applied": round(decoded_v2.wb_headroom_scale_applied, 6),
+                        "baseline_exposure_ev_applied": round(decoded_v2.baseline_exposure_ev_applied, 4),
+                        "total_decoder_normalization_ev": round(decoded_v2.total_decoder_normalization_ev, 4),
                         "sensor_domain_cfa_clipping_pct": decoded_v2.sensor_clipping_pct,
                         "decoder_rgb_rails_rec2020_pct": decoded_v2.decoder_rails.to_dict(),
                         "linear_rec2020_exposure_stats": exp_rec.stats.to_dict(),
@@ -702,6 +741,8 @@ def main() -> None:
             "V2: PureRAW Neutral",
             "V2: PureRAW Signature",
             "V2: PureRAW Monochrome",
+            "V2: Old Baseline Decoder (v2-r1 Neutral)",
+            "V2: Qualified Decoder (v2-r2 Neutral)",
             "Legacy V0.6: Active Recipe",
             "Matched / Imported Camera JPEG Reference",
         ]
@@ -750,6 +791,17 @@ def main() -> None:
                 rec.exposure.ev = v2_recipe.exposure.ev
                 r = render_active_v2(rec)
                 return r.srgb, f"V2 Monochrome · {r.render_time_ms:.1f} ms"
+            if choice in ("V2: Old Baseline Decoder (v2-r1 Neutral)", "V2: Qualified Decoder (v2-r2 Neutral)"):
+                pol = DECODER_POLICY_V2_R1 if "v2-r1" in choice else DECODER_POLICY_V2_R2
+                rec = copy.deepcopy(v2_profiles["PureRAW Neutral"])
+                rec.exposure.ev = v2_recipe.exposure.ev
+                if active_dng is not None:
+                    dec_cmp = v2_cache.get_or_decode(active_dng, source_sha256=source_sha, policy=pol)
+                    src_cmp = downsample_linear(dec_cmp.linear_rec2020, preview_res)
+                    r = render_v2_rec2020(src_cmp, rec, tile_rows=256, dtype=np.float32, orientation=effective_orientation, decoder_info=dec_cmp.diagnostics_dict())
+                    return r.srgb, f"{pol.policy_id} (Norm {dec_cmp.total_decoder_normalization_ev:+.2f} EV) · {r.render_time_ms:.1f} ms"
+                r = render_active_v2(rec)
+                return r.srgb, f"{pol.policy_id} (Synthetic Chart)"
             if choice == "Legacy V0.6: Active Recipe":
                 r = render_active_legacy(legacy_recipe)
                 return r.srgb, f"Legacy V0.6 ({legacy_recipe.profile_name}) · {r.total_duration_ms:.1f} ms"
