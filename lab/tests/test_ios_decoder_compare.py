@@ -168,3 +168,30 @@ def test_ios_decoder_comparator_recovers_exposure_wb_f16_and_be(tmp_path: Path) 
     wrong_dng.write_bytes(b"DIFFERENT-DNG")
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         compare_ios_bundle_against_libraw(zip_path, wrong_dng, predecoded_ref_rec2020=ref)
+
+
+def test_strip_inversion_detector_distinguishes_clean_v052_from_buggy_v051() -> None:
+    from pureraw_lab.ios_decoder_compare import _detect_strip_band_inversion
+
+    # Asymmetric 600x80 image spanning 3 strips of 256 rows: [0..255], [256..511], [512..599]
+    h, w = 600, 80
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
+    ref = np.stack([
+        0.05 + 0.8 * (yy / (h - 1)) + 0.1 * np.sin(yy * 0.09) * np.cos(xx * 0.15),
+        0.10 + 0.5 * (xx / (w - 1)) + 0.2 * (yy / (h - 1)),
+        0.08 + 0.4 * np.cos(yy * 0.05) ** 2,
+    ], axis=-1).astype(np.float32)
+
+    stride = 10
+    clean_lat = ref[0::stride, 0::stride, :].astype(np.float64)
+    clean_chk = _detect_strip_band_inversion(clean_lat, ref, h, stride, strip_rows=256)
+    assert clean_chk["strip_band_inversion_detected"] is False
+    assert clean_chk["direct_corr"] > 0.9999
+
+    # Simulate V0.5.1 local 256-row strip flip bug
+    bug_ys = [(r * stride // 256) * 256 + min(256, h - (r * stride // 256) * 256) - 1 - (r * stride % 256) for r in range(clean_lat.shape[0])]
+    buggy_lat = ref[np.array(bug_ys, dtype=int), 0::stride, :].astype(np.float64)
+    bug_chk = _detect_strip_band_inversion(buggy_lat, ref, h, stride, strip_rows=256)
+    assert bug_chk["strip_band_inversion_detected"] is True
+    assert bug_chk["strip_unflipped_corr"] > 0.9999
+

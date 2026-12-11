@@ -1,13 +1,32 @@
+import ImageIO
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+
+private struct SelectedDiagnosticSource: Equatable {
+    let url: URL
+    let fileName: String
+    let timestamp: Date?
+    let byteCount: Int
+    let sha256: String
+    let metadataSummary: String
+    let thumbnail: UIImage?
+    let isSecurityScoped: Bool
+
+    static func == (lhs: SelectedDiagnosticSource, rhs: SelectedDiagnosticSource) -> Bool {
+        lhs.url == rhs.url && lhs.sha256 == rhs.sha256
+    }
+}
 
 struct DecoderQualificationView: View {
     @ObservedObject var camera: CameraController
 
     @State private var showDNGImporter = false
+    @State private var selectedLibraryID: UUID?
+    @State private var selectedSource: SelectedDiagnosticSource?
+    @State private var isLoadingSource = false
     @State private var isRunning = false
-    @State private var statusText = "Select an imported or captured Bayer DNG to qualify CIRAWFilter behavior."
+    @State private var statusText = "Choose a captured Bayer DNG or import one from Files."
     @State private var result: QualificationBundleResult?
     @State private var errorMessage: String?
 
@@ -18,61 +37,142 @@ struct DecoderQualificationView: View {
         return types
     }
 
-    private var latestCapturedDNG: (record: CaptureRecord, url: URL)? {
-        for rec in camera.state.library {
-            if let rel = rec.dngRelativePath {
-                let url = camera.store.documents.appendingPathComponent(rel)
-                if FileManager.default.fileExists(atPath: url.path) {
-                    return (rec, url)
-                }
-            }
+    private var localDNGCaptures: [(record: CaptureRecord, url: URL)] {
+        camera.state.library.compactMap { rec in
+            guard let rel = rec.dngRelativePath else { return nil }
+            let url = camera.store.documents.appendingPathComponent(rel)
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            return (rec, url)
         }
-        return nil
     }
+
+    private static let timestampFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateStyle = .medium
+        fmt.timeStyle = .medium
+        return fmt
+    }()
 
     var body: some View {
         List {
             Section {
-                Text("Diagnostic-only CIRAWFilter qualification spike. Tests 7 controlled decoder configurations (pre-RAW-9 policy, Linear sRGB vs Linear Rec.2020, Float32 vs Float16, BaselineExposure=0, GamutMapping=OFF, EDR=1.0, Apple defaults) and exports lossless Float32 linear tiles for desktop parity comparison against LibRaw v2-r2.")
+                Text("Diagnostic-only CIRAWFilter qualification (V0.5.2 top-down strip fix). Evaluates 7 controlled decoder configurations and exports lossless Float32 linear tiles + original DNG for desktop parity comparison against LibRaw v2-r2.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+
+                if !localDNGCaptures.isEmpty {
+                    Picker("Library Bayer DNG", selection: $selectedLibraryID) {
+                        Text("Select a captured DNG…").tag(UUID?.none)
+                        ForEach(localDNGCaptures, id: \.record.id) { item in
+                            let dateStr = Self.timestampFormatter.string(from: item.record.capturedAt)
+                            let isoStr = item.record.iso.map { "ISO \(Int($0.rounded()))" } ?? ""
+                            Text("\(item.record.lensName) · \(dateStr) · \(isoStr)")
+                                .tag(Optional(item.record.id))
+                        }
+                    }
+                    .onChange(of: selectedLibraryID) { chosenID in
+                        guard let chosenID,
+                              let match = localDNGCaptures.first(where: { $0.record.id == chosenID }) else { return }
+                        loadSourceMetadata(url: match.url, record: match.record, securityScoped: false)
+                    }
+                } else {
+                    Text("No local Bayer DNGs found in PureRAW library. Capture a RAW/RAW+JPEG shot or import a DNG below.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
 
                 Button {
                     showDNGImporter = true
                 } label: {
-                    Label("Import Bayer DNG & Run Qualification", systemImage: "doc.badge.gearshape")
+                    Label("Import Bayer DNG from Files…", systemImage: "doc.badge.plus")
                 }
-                .disabled(isRunning)
+                .disabled(isRunning || isLoadingSource)
+            } header: {
+                Text("1. Select Source Bayer DNG")
+            }
 
-                if let latest = latestCapturedDNG {
-                    Button {
-                        runQualification(url: latest.url, securityScoped: false)
-                    } label: {
-                        Label("Qualify Latest Captured DNG (\(latest.record.lensName))", systemImage: "camera.aperture")
-                    }
-                    .disabled(isRunning)
-                }
-
-                if isRunning {
+            if isLoadingSource {
+                Section("Selected Source") {
                     HStack(spacing: 10) {
                         ProgressView()
-                        Text(statusText).font(.footnote)
+                        Text("Computing SHA-256 and preview thumbnail…").font(.footnote)
                     }
                 }
+            } else if let src = selectedSource {
+                Section("2. Selected Source Verification") {
+                    HStack(alignment: .top, spacing: 12) {
+                        if let thumb = src.thumbnail {
+                            Image(uiImage: thumb)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 72, height: 96)
+                                .clipped()
+                                .cornerRadius(6)
+                        } else {
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(Color.secondary.opacity(0.2))
+                                .frame(width: 72, height: 96)
+                                .overlay(Image(systemName: "photo").foregroundStyle(.secondary))
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(src.fileName)
+                                .font(.caption.bold().monospaced())
+                                .lineLimit(2)
+                            if let ts = src.timestamp {
+                                Text(Self.timestampFormatter.string(from: ts))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(src.metadataSummary)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Text(ByteCountFormatter.string(fromByteCount: Int64(src.byteCount), countStyle: .file))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
 
-                if let errorMessage {
-                    Text(errorMessage)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Source SHA-256")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text(src.sha256)
+                            .font(.caption2.monospaced())
+                            .textSelection(.enabled)
+                    }
+
+                    Button {
+                        runQualification(source: src)
+                    } label: {
+                        Label("Run 7-Variant CIRAWFilter Qualification", systemImage: "waveform.path.ecg")
+                            .font(.headline)
+                    }
+                    .disabled(isRunning)
+
+                    if !src.isSecurityScoped {
+                        ShareLink(item: src.url) {
+                            Label("Export / Share Original DNG Verbatim", systemImage: "square.and.arrow.up")
+                        }
+                    }
+
+                    if isRunning {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text(statusText).font(.footnote)
+                        }
+                    }
+
+                    if let errorMessage {
+                        Text(errorMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
                 }
-            } header: {
-                Text("Run Qualification")
-            } footer: {
-                Text("Production Imaging Engine 1.0 and original DNG files are never modified. Exports are written locally under Files → PureRAW → Diagnostics → DecoderQualification.")
             }
 
             if let bundle = result {
-                Section("Export & Share") {
+                Section("3. Qualification Bundle & Matched Export") {
                     if let preview = bundle.previewImage {
                         Image(uiImage: preview)
                             .resizable()
@@ -82,14 +182,19 @@ struct DecoderQualificationView: View {
                     }
                     LabeledContent("Source DNG", value: bundle.manifest.source.fileName)
                     LabeledContent("Source SHA-256", value: String(bundle.manifest.source.sha256.prefix(16)) + "…")
-                    LabeledContent("Active Decoder", value: bundle.manifest.runtimeCapabilities.activeDecoderVersion)
-                    LabeledContent("Default Decoder", value: bundle.manifest.runtimeCapabilities.defaultDecoderVersion)
+                    LabeledContent("Active / Default Decoder", value: "\(bundle.manifest.runtimeCapabilities.activeDecoderVersion) / \(bundle.manifest.runtimeCapabilities.defaultDecoderVersion)")
                     LabeledContent("Total Duration", value: String(format: "%.1f s", bundle.manifest.totalDurationMs / 1000.0))
 
                     ShareLink(item: bundle.zipURL) {
-                        Label("Share Qualification Bundle (.zip)", systemImage: "square.and.arrow.up")
+                        Label("Share Qualification Bundle (.zip)", systemImage: "doc.zipper")
                     }
                     .font(.headline)
+
+                    if let src = selectedSource, !src.isSecurityScoped {
+                        ShareLink(item: src.url) {
+                            Label("Share Matching Original DNG", systemImage: "square.and.arrow.up")
+                        }
+                    }
                 }
 
                 Section("Runtime CIRAWFilter Capabilities") {
@@ -127,14 +232,68 @@ struct DecoderQualificationView: View {
         }
         .navigationTitle("RAW Decoder Qualification")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            if selectedSource == nil, let first = localDNGCaptures.first {
+                selectedLibraryID = first.record.id
+                loadSourceMetadata(url: first.url, record: first.record, securityScoped: false)
+            }
+        }
         .fileImporter(isPresented: $showDNGImporter, allowedContentTypes: dngContentTypes) { outcome in
             if case .success(let url) = outcome {
-                runQualification(url: url, securityScoped: true)
+                selectedLibraryID = nil
+                loadSourceMetadata(url: url, record: nil, securityScoped: true)
             }
         }
     }
 
-    private func runQualification(url: URL, securityScoped: Bool) {
+    private func loadSourceMetadata(url: URL, record: CaptureRecord?, securityScoped: Bool) {
+        isLoadingSource = true
+        errorMessage = nil
+        result = nil
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var didAccess = false
+            if securityScoped { didAccess = url.startAccessingSecurityScopedResource() }
+            defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
+
+            do {
+                let data = try Data(contentsOf: url)
+                let sha = DecoderQualificationCodec.sha256Hex(data)
+                let thumb = Self.makeThumbnail(from: data, maxPixelSize: 240)
+                let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+                let ts = record?.capturedAt ?? (attrs?[.creationDate] as? Date) ?? (attrs?[.modificationDate] as? Date)
+                let summary: String
+                if let r = record {
+                    let iso = r.iso.map { "ISO \(Int($0.rounded()))" } ?? "ISO —"
+                    let exp = ShutterSpeedScale.format(r.exposureSeconds)
+                    summary = "\(r.lensName) (\(r.lensFocalLength)) · \(iso) · \(exp)"
+                } else {
+                    summary = "Imported Bayer DNG"
+                }
+                let loaded = SelectedDiagnosticSource(
+                    url: url,
+                    fileName: url.lastPathComponent,
+                    timestamp: ts,
+                    byteCount: data.count,
+                    sha256: sha,
+                    metadataSummary: summary,
+                    thumbnail: thumb,
+                    isSecurityScoped: securityScoped
+                )
+                DispatchQueue.main.async {
+                    selectedSource = loaded
+                    isLoadingSource = false
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    errorMessage = "Could not inspect DNG: \(error.localizedDescription)"
+                    isLoadingSource = false
+                }
+            }
+        }
+    }
+
+    private func runQualification(source: SelectedDiagnosticSource) {
         isRunning = true
         errorMessage = nil
         statusText = "Reading Bayer DNG bytes…"
@@ -142,17 +301,17 @@ struct DecoderQualificationView: View {
 
         DispatchQueue.global(qos: .userInitiated).async {
             var didAccess = false
-            if securityScoped {
-                didAccess = url.startAccessingSecurityScopedResource()
+            if source.isSecurityScoped {
+                didAccess = source.url.startAccessingSecurityScopedResource()
             }
             defer {
-                if didAccess { url.stopAccessingSecurityScopedResource() }
+                if didAccess { source.url.stopAccessingSecurityScopedResource() }
             }
 
             do {
-                let dngData = try Data(contentsOf: url)
+                let dngData = try Data(contentsOf: source.url)
                 let qualifier = DecoderQualifier(documentsRoot: docs)
-                let bundle = try qualifier.qualify(dngData: dngData, fileName: url.lastPathComponent) { step in
+                let bundle = try qualifier.qualify(dngData: dngData, fileName: source.fileName) { step in
                     DispatchQueue.main.async { statusText = step }
                 }
                 DispatchQueue.main.async {
@@ -167,5 +326,19 @@ struct DecoderQualificationView: View {
                 }
             }
         }
+    }
+
+    private static func makeThumbnail(from dngData: Data, maxPixelSize: Int) -> UIImage? {
+        guard let src = CGImageSourceCreateWithData(dngData as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
+        }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        return UIImage(cgImage: cg)
     }
 }

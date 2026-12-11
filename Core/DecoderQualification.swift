@@ -3,7 +3,7 @@ import Foundation
 
 /// Schema version for iOS CIRAWFilter decoder qualification bundles consumed by PureRAW Desktop Lab.
 public enum DecoderQualificationSchema {
-    public static let version = "PureRAW-iOS-DecoderQual-v1"
+    public static let version = "PureRAW-iOS-DecoderQual-v1.1"
 }
 
 public enum QualificationColorSpace: String, Codable, Equatable, CaseIterable {
@@ -354,6 +354,70 @@ public enum DecoderQualificationCodec {
             let fExp = (exp + 112) << 23
             let fFrac = frac << 13
             return Float(bitPattern: sign | fExp | fFrac)
+        }
+    }
+
+    /// Extract top-down interleaved RGB Float32 from a top-down RGBA Float32 bitmap produced by CIContext.render(_:toBitmap:...).
+    /// Note: CIContext.render(_:toBitmap:...) writes scanlines top-to-bottom (row 0 = top of bounds), so NO per-strip vertical flip is applied.
+    public static func extractTopDownRGB(fromTopDownRGBAFloat32 rgba: [Float], width: Int, height: Int) -> [Float] {
+        var outRGB = [Float](repeating: 0, count: width * height * 3)
+        for row in 0..<height {
+            let srcRow = row * width * 4
+            let dstRow = row * width * 3
+            for x in 0..<width {
+                let s = srcRow + x * 4
+                let d = dstRow + x * 3
+                outRGB[d] = rgba[s]
+                outRGB[d + 1] = rgba[s + 1]
+                outRGB[d + 2] = rgba[s + 2]
+            }
+        }
+        return outRGB
+    }
+
+    /// Extract top-down interleaved RGB Float32 from a top-down RGBA Float16 (UInt16 bit pattern) bitmap produced by CIContext.render(_:toBitmap:...).
+    public static func extractTopDownRGB(fromTopDownRGBAFloat16 rgba: [UInt16], width: Int, height: Int) -> [Float] {
+        var outRGB = [Float](repeating: 0, count: width * height * 3)
+        for row in 0..<height {
+            let srcRow = row * width * 4
+            let dstRow = row * width * 3
+            for x in 0..<width {
+                let s = srcRow + x * 4
+                let d = dstRow + x * 3
+                outRGB[d] = float16BitsToFloat32(rgba[s])
+                outRGB[d + 1] = float16BitsToFloat32(rgba[s + 1])
+                outRGB[d + 2] = float16BitsToFloat32(rgba[s + 2])
+            }
+        }
+        return outRGB
+    }
+
+    /// Copy strided top-down pixels from one horizontal strip [topYStart ..< topYStart + stripHeight) into a global top-down lattice buffer.
+    public static func sampleTopDownStripIntoLattice(
+        stripRGBAFloat32: [Float],
+        width: Int,
+        stripHeight: Int,
+        topYStart: Int,
+        stride: Int,
+        latticeWidth: Int,
+        latticeRGB: inout [Float]
+    ) {
+        for localTop in 0..<stripHeight {
+            let globalY = topYStart + localTop
+            guard globalY % stride == 0 else { continue }
+            let latRow = globalY / stride
+            let rowOffset = localTop * width * 4
+            var x = 0
+            var latCol = 0
+            while x < width && latCol < latticeWidth {
+                let idx = rowOffset + x * 4
+                let outBase = (latRow * latticeWidth + latCol) * 3
+                latticeRGB[outBase] = stripRGBAFloat32[idx]
+                latticeRGB[outBase + 1] = stripRGBAFloat32[idx + 1]
+                latticeRGB[outBase + 2] = stripRGBAFloat32[idx + 2]
+                x += stride
+                latCol += 1
+            }
         }
     }
 

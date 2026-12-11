@@ -69,7 +69,7 @@ final class DecoderQualifier {
         let manifest = DecoderQualificationManifest(
             schemaVersion: DecoderQualificationSchema.version,
             generatedAtUTC: Self.iso8601UTC(),
-            coordinateConvention: "Top-down row-major RGB (y=0 top, x=0 left) in CIRAWFilter oriented output coordinates; Core Image bottom-left bitmap rows are flipped to top-down on extraction.",
+            coordinateConvention: "Top-down row-major RGB (y=0 top, x=0 left) in CIRAWFilter oriented output coordinates; CIContext.render(_:toBitmap:...) writes top-down scanlines directly (V0.5.2 strip-flip fix verified).",
             source: sourceMeta,
             device: deviceMeta,
             runtimeCapabilities: capabilities,
@@ -280,9 +280,9 @@ final class DecoderQualifier {
 
                     for localTop in 0..<hStrip {
                         let globalY = topYStart + localTop
-                        // Flip Core Image bottom-up strip row to top-down row index
-                        let bmpRow = (hStrip - 1) - localTop
-                        let rowOffset = bmpRow * width * 4
+                        // CIContext.render(_:toBitmap:...) writes rows TOP-TO-BOTTOM (row 0 = top of strip bounds).
+                        // Using localTop directly preserves global top-down row order without per-strip vertical inversion.
+                        let rowOffset = localTop * width * 4
                         let takeLatticeRow = (globalY % latticeStride == 0)
                         let latRow = globalY / latticeStride
 
@@ -546,40 +546,20 @@ final class DecoderQualifier {
     ) -> [Float] {
         let ciMinY = extent.minY + CGFloat(fullHeight - (originY + tileHeight))
         let bounds = CGRect(x: extent.minX + CGFloat(originX), y: ciMinY, width: CGFloat(tileWidth), height: CGFloat(tileHeight))
-        var outRGB = [Float](repeating: 0, count: tileWidth * tileHeight * 3)
 
         if precision == .float32 {
             var rgba = [Float](repeating: 0, count: tileWidth * tileHeight * 4)
             rgba.withUnsafeMutableBytes { buf in
                 context.render(image, toBitmap: buf.baseAddress!, rowBytes: tileWidth * 4 * MemoryLayout<Float>.size, bounds: bounds, format: .RGBAf, colorSpace: colorSpace)
             }
-            for topRow in 0..<tileHeight {
-                let bmpRow = (tileHeight - 1) - topRow
-                for x in 0..<tileWidth {
-                    let src = (bmpRow * tileWidth + x) * 4
-                    let dst = (topRow * tileWidth + x) * 3
-                    outRGB[dst] = rgba[src]
-                    outRGB[dst + 1] = rgba[src + 1]
-                    outRGB[dst + 2] = rgba[src + 2]
-                }
-            }
+            return DecoderQualificationCodec.extractTopDownRGB(fromTopDownRGBAFloat32: rgba, width: tileWidth, height: tileHeight)
         } else {
             var rgba = [UInt16](repeating: 0, count: tileWidth * tileHeight * 4)
             rgba.withUnsafeMutableBytes { buf in
                 context.render(image, toBitmap: buf.baseAddress!, rowBytes: tileWidth * 4 * MemoryLayout<UInt16>.size, bounds: bounds, format: .RGBAh, colorSpace: colorSpace)
             }
-            for topRow in 0..<tileHeight {
-                let bmpRow = (tileHeight - 1) - topRow
-                for x in 0..<tileWidth {
-                    let src = (bmpRow * tileWidth + x) * 4
-                    let dst = (topRow * tileWidth + x) * 3
-                    outRGB[dst] = DecoderQualificationCodec.float16BitsToFloat32(rgba[src])
-                    outRGB[dst + 1] = DecoderQualificationCodec.float16BitsToFloat32(rgba[src + 1])
-                    outRGB[dst + 2] = DecoderQualificationCodec.float16BitsToFloat32(rgba[src + 2])
-                }
-            }
+            return DecoderQualificationCodec.extractTopDownRGB(fromTopDownRGBAFloat16: rgba, width: tileWidth, height: tileHeight)
         }
-        return outRGB
     }
 
     private func extractSourceMetadata(dngData: Data, fileName: String, sha256: String) -> SourceDNGMetadataSummary {

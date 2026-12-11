@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import struct
 import tempfile
 import zipfile
 from pathlib import Path
@@ -26,6 +27,7 @@ from typing import Any
 
 import cv2
 import numpy as np
+import tifffile
 
 from .decoder_v2 import DECODER_POLICY_V2_R2, decode_v2_dng
 from .engine_v2 import REC_TO_SRGB_64, REC_XYZ_64, SRGB_XYZ_64, apply_exif_orientation, oklab_v2
@@ -74,6 +76,80 @@ def _to_linear_rec2020(arr_64: np.ndarray, color_space: str) -> np.ndarray:
     if color_space == "kCGColorSpaceExtendedLinearSRGB":
         return arr_64 @ SRGB_TO_REC2020_64.T
     raise ValueError(f"Unsupported iOS qualification colour space: {color_space}")
+
+
+def _apply_dng_fix_vignette_radial(sensor_rec2020: np.ndarray, dng_path: Path) -> tuple[np.ndarray | None, dict[str, Any] | None]:
+    """If the DNG carries OpcodeList3 Opcode ID 3 (FixVignetteRadial), apply it in sensor coordinates."""
+    if not dng_path.exists():
+        return None, None
+    try:
+        with tifffile.TiffFile(str(dng_path)) as tf:
+            tag = tf.pages[0].tags.get("OpcodeList3")
+            if tag is None or not isinstance(tag.value, (bytes, bytearray)) or len(tag.value) < 76:
+                return None, None
+            cnt, oid, ver, flags, nbytes = struct.unpack(">IIIII", tag.value[:20])
+            if cnt < 1 or oid != 3 or nbytes < 56:
+                return None, None
+            k0, k1, k2, k3, k4, cx_n, cy_n = struct.unpack(">7d", tag.value[20:76])
+    except Exception:
+        return None, None
+
+    hs, ws = sensor_rec2020.shape[:2]
+    ys, xs = np.mgrid[0:hs, 0:ws].astype(np.float64)
+    cx_p, cy_p = cx_n * ws, cy_n * hs
+    m_rad = max(
+        float(np.hypot(cx_p, cy_p)),
+        float(np.hypot(ws - cx_p, cy_p)),
+        float(np.hypot(cx_p, hs - cy_p)),
+        float(np.hypot(ws - cx_p, hs - cy_p)),
+    )
+    r2 = ((xs - cx_p) ** 2 + (ys - cy_p) ** 2) / max(m_rad ** 2, 1e-12)
+    g_vig = 1.0 + r2 * (k0 + r2 * (k1 + r2 * (k2 + r2 * (k3 + r2 * k4))))
+    corrected = (sensor_rec2020.astype(np.float64) * g_vig[..., None]).astype(np.float32)
+    info = {
+        "opcode_id": 3,
+        "opcode_name": "FixVignetteRadial",
+        "version_hex": hex(ver),
+        "coefficients_k0_to_k4": [round(float(x), 6) for x in (k0, k1, k2, k3, k4)],
+        "optical_center_norm": [round(float(cx_n), 6), round(float(cy_n), 6)],
+        "max_corner_gain": round(float(np.max(g_vig)), 4),
+        "max_corner_gain_ev": round(float(np.log2(max(float(np.max(g_vig)), 1e-9))), 4),
+    }
+    return corrected, info
+
+
+def _detect_strip_band_inversion(
+    ios_lat_rec: np.ndarray,
+    ref_oriented: np.ndarray,
+    full_h: int,
+    stride: int,
+    strip_rows: int = 256,
+) -> dict[str, Any]:
+    """Detect V0.5.1 per-strip vertical inversion bug by comparing direct vs strip-unflipped correlation."""
+    h_lat, w_lat = ios_lat_rec.shape[:2]
+    y_ios = ios_lat_rec @ Y_REC2020_64
+    ref_direct = ref_oriented[0::stride, 0::stride, :][:h_lat, :w_lat].astype(np.float64)
+    y_dir = ref_direct @ Y_REC2020_64
+
+    src_ys = []
+    for lr in range(h_lat):
+        gy = lr * stride
+        s_start = (gy // strip_rows) * strip_rows
+        h_strip = min(strip_rows, full_h - s_start)
+        local_top = gy - s_start
+        src_ys.append(min(full_h - 1, max(0, s_start + (h_strip - 1) - local_top)))
+    ref_unflip = ref_oriented[np.array(src_ys, dtype=int), 0::stride, :][:, :w_lat, :].astype(np.float64)
+    y_unf = ref_unflip @ Y_REC2020_64
+
+    if np.std(y_ios) < 1e-8 or np.std(y_dir) < 1e-8 or np.std(y_unf) < 1e-8:
+        return {"direct_corr": 1.0, "strip_unflipped_corr": 1.0, "strip_band_inversion_detected": False}
+    c_dir = float(np.corrcoef(y_ios.ravel(), y_dir.ravel())[0, 1])
+    c_unf = float(np.corrcoef(y_ios.ravel(), y_unf.ravel())[0, 1])
+    return {
+        "direct_corr": round(c_dir, 5),
+        "strip_unflipped_corr": round(c_unf, 5),
+        "strip_band_inversion_detected": bool(c_unf > c_dir + 0.03),
+    }
 
 
 def _slice_libraw_matching(ref_rec2020: np.ndarray, desc: dict[str, Any]) -> np.ndarray:
@@ -274,9 +350,12 @@ def compare_ios_bundle_against_libraw(
             sensor_rec2020 = dec.linear_rec2020
             libraw_diag = dec.diagnostics_dict()
 
+        sensor_rec2020_vig, vig_info = _apply_dng_fix_vignette_radial(sensor_rec2020, dng_path)
         oriented_cache: dict[int, np.ndarray] = {}
+        oriented_vig_cache: dict[int, np.ndarray] = {}
         loaded_variant_lattices: dict[str, np.ndarray] = {}
         variant_reports: dict[str, Any] = {}
+        vignette_matched_reports: dict[str, Any] = {}
 
         for v in manifest["variants"]:
             vid = v["spec"]["id"]
@@ -287,6 +366,8 @@ def compare_ios_bundle_against_libraw(
             ori = int(v.get("orientationApplied", 1))
             if ori not in oriented_cache:
                 oriented_cache[ori] = apply_exif_orientation(sensor_rec2020, ori)
+                if sensor_rec2020_vig is not None:
+                    oriented_vig_cache[ori] = apply_exif_orientation(sensor_rec2020_vig, ori)
             ref_oriented = oriented_cache[ori]
             ref_h, ref_w = ref_oriented.shape[:2]
             ios_h, ios_w = int(v["outputHeight"]), int(v["outputWidth"])
@@ -311,6 +392,12 @@ def compare_ios_bundle_against_libraw(
                 if sname == "strided_lattice":
                     loaded_variant_lattices[vid] = ios_crop
                     lat_scale = 1.0 / max(metrics["exposure_scaling"]["median_ratio_ios_over_libraw"], 1e-9)
+                    metrics["strip_inversion_check"] = _detect_strip_band_inversion(
+                        ios_crop, ref_oriented, ref_h, int(desc.get("strideY", 10))
+                    )
+                    if ori in oriented_vig_cache:
+                        ref_vig_slice = _slice_libraw_matching(oriented_vig_cache[ori], desc)[:mh, :mw, :]
+                        vignette_matched_reports[vid] = _compare_pair_rec2020(ios_crop, ref_vig_slice)
                 elif sname == "tile_0_center":
                     metrics["spatial_demosaic"] = _spatial_demosaic_metrics(ios_crop, ref_crop, lat_scale)
                 sample_metrics[sname] = metrics
@@ -378,7 +465,9 @@ def compare_ios_bundle_against_libraw(
             "device": manifest["device"],
             "runtime_capabilities": manifest["runtimeCapabilities"],
             "libraw_reference": libraw_diag,
+            "dng_fix_vignette_radial": vig_info,
             "variants": variant_reports,
+            "variants_after_dng_fix_vignette_radial": vignette_matched_reports if vignette_matched_reports else None,
             "float16_quantization_vs_float32": f16_quant,
             "rec2020_direct_vs_srgb_matrix_consistency": space_consistency,
             "baseline_exposure_probe": be_delta_check,
