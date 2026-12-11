@@ -175,4 +175,5 @@ def test_portable_cross_platform_fixtures_integrity_and_parity() -> None:
             s7["profiles"][pid]["srgb"]["shape"]
         )
         prod = render_frozen_g31(tile_in, FrozenG31Recipe(profile_id=pid, ev=0.0, iso=100.0), tile_rows=256, orientation=1)
-        assert float(np.max(np.abs(prod.srgb - expected_srgb))) <= 1e-6
+        # Cross-CPU float32 SIMD / FMA rounding (AVX2 vs AVX-512 in cv2.boxFilter) stays well within manifest float32 tolerance (3.0e-5)
+        assert float(np.max(np.abs(prod.srgb - expected_srgb))) < manifest["tolerances"]["float32_max_linear_abs_err"]
