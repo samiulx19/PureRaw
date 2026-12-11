@@ -626,8 +626,9 @@ final class CoreTests: XCTestCase {
             record.renderDiagnostics = RenderDiagnostics(
                 decoderVersion: "8", workingColorSpace: "kCGColorSpaceExtendedLinearSRGB (RGBAh)",
                 renderDurationSeconds: 0.31, outputWidth: 4032, outputHeight: 3024,
-                jpegByteCount: 1234, recipe: ProcessingRecipe.defaultRecipe(for: .authentic),
-                extendedDynamicRangeAmount: 1.0, baselineExposureEV: 0.457
+                jpegByteCount: 1234,
+                extendedDynamicRangeAmount: 1.0, baselineExposureEV: 0.457,
+                recipe: ProcessingRecipe.defaultRecipe(for: .authentic)
             )
 
             let exported = try store.export(record)
