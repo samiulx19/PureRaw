@@ -513,15 +513,13 @@ final class G31ParityTests: XCTestCase {
 
         // 2. Verify CIRenderDestination(isFlipped: true) + destOrigin=(0, inTex.height - stripH)
         // produces exact top-down rows across BOTH full tiles and short final tiles (zero vertical flip / seam jump).
+        // Construct via CGImage (top-down row 0 = visual top, identical orientation convention to CIRAWFilter.outputImage).
         let w = 64, h = 300, tileH = 128
         let cs = CGColorSpace(name: CGColorSpace.extendedLinearITUR_2020)!
         var srcPixels = [Float](repeating: 0, count: w * h * 4)
         for gy in 0..<h {
-            // CIImage(bitmapData:) is bottom-up (row 0 = visual bottom y_ci=0, row h-1 = visual top y_ci=h-1),
-            // matching CIRAWFilter.outputImage where extent.maxY is visual top.
-            let ciRow = h - 1 - gy
             for x in 0..<w {
-                let idx = (ciRow * w + x) * 4
+                let idx = (gy * w + x) * 4
                 srcPixels[idx] = Float(gy) / Float(h - 1)    // R encodes exact visual top-down row gy
                 srcPixels[idx + 1] = Float(x) / Float(w - 1) // G encodes exact column
                 srcPixels[idx + 2] = 0.25
@@ -529,13 +527,15 @@ final class G31ParityTests: XCTestCase {
             }
         }
         let imgData = srcPixels.withUnsafeBytes { Data($0) }
-        let ciImg = CIImage(
-            bitmapData: imgData,
-            bytesPerRow: w * 4 * MemoryLayout<Float>.stride,
-            size: CGSize(width: w, height: h),
-            format: .RGBAf,
-            colorSpace: cs
-        )
+        let provider = try XCTUnwrap(CGDataProvider(data: imgData as CFData))
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.floatComponents.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        let cgImg = try XCTUnwrap(CGImage(
+            width: w, height: h, bitsPerComponent: 32, bitsPerPixel: 128,
+            bytesPerRow: w * 4 * MemoryLayout<Float>.stride, space: cs,
+            bitmapInfo: bitmapInfo, provider: provider, decode: nil,
+            shouldInterpolate: false, intent: .defaultIntent
+        ))
+        let ciImg = CIImage(cgImage: cgImg)
         let ciCtx = CIContext(mtlDevice: dev, options: [.workingColorSpace: cs, .workingFormat: CIFormat.RGBAf, .cacheIntermediates: false])
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: w, height: tileH, mipmapped: false)
         desc.storageMode = .shared
