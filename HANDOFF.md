@@ -16,6 +16,13 @@
   - G3.1 creative parameters untouched; full native G3.1 Metal renderer intentionally deferred pending physical V0.5.3 exposure validation.
 
 ## Verification Status
-- **Local Desktop Lab (`pytest -v lab/tests/`):** 40/40 PASSED (including 8/8 frozen G3.1 hashes & parity).
-- **CI Workflows & Unsigned V0.5.3 IPA:** Triggered on push to `integration/g3.1-phase1` (details updated below once CI finishes).
-- **Physical-Device Validation:** Pending on-device execution on iPhone 12 Pro (iOS 27.0.1) using `docs/V053_EXPOSURE_RELIABILITY_AND_PREVIEW_REPORT.md` Section 5.
+- **Verified V0.5.3 Build Commit:** `b6507d7` on `integration/g3.1-phase1`.
+- **Local Desktop Lab (`pytest -v lab/tests/`):** **40/40 PASSED** (including 8/8 frozen G3.1 artifact SHA-256 hashes & parity).
+- **macOS-15 iOS CI (`PureRAW unsigned iOS build`):** **PASSED** — https://github.com/samiulx19/PureRaw/actions/runs/48768287170
+  - `swift test`: **30/30 PASSED** (`CoreTests` 26/26 + `DecoderQualificationTests` 4/4).
+  - Xcode 16.4 / iOS 18.5 SDK Release `arm64` compilation & IPA verification: **PASSED**.
+- **Installable Unsigned IPA (local, gitignored):**
+  - Path: `build/PureRAW-V0.5.3-unsigned.ipa` (`1,001,288 bytes`)
+  - SHA-256: `4e8de34634bf86d69b75891814b497ec305f704a7edb962048a986dee4ee4cc9`
+  - Verified `Info.plist`: `org.pureraw.camera`, Version `0.5.3` (Build `8`), `MinimumOSVersion 16.0`, unsigned (`_CodeSignature` absent).
+- **Physical-Device Validation:** **Pending** on-device testing on iPhone 12 Pro (iOS 27.0.1) using `docs/V053_EXPOSURE_RELIABILITY_AND_PREVIEW_REPORT.md` Section 5.
