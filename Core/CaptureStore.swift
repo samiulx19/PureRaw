@@ -295,17 +295,15 @@ struct CaptureStore {
     }
 
     /// Saves a 4-profile G3.1 batch export (4 labelled JPEGs + combined diagnostics JSON) into
-    /// Documents/Exports/<stem>-G31-All4-<timestamp>/ without ever touching the source DNG.
+    /// Documents/Exports/<stem>-G31-All4-<id>/ without ever touching the source DNG.
     func saveBatchG31Exports(
         stem: String,
         renders: [(profile: G31ProfileID, jpeg: Data, diagnostics: RenderDiagnostics)]
     ) throws -> BatchExportResult {
         let fm = FileManager.default
-        let safeStem = stem.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
-        let stamp = Self.timestamp(Date())
-        let folder = documents
-            .appendingPathComponent("Exports", isDirectory: true)
-            .appendingPathComponent("\(safeStem)-G31-All4-\(stamp)", isDirectory: true)
+        let exportsDir = try localDirectory("Exports")
+        let safeStem = stem.isEmpty ? "capture" : stem.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
+        let folder = exportsDir.appendingPathComponent("\(safeStem)-G31-All4-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
 
         var jpegURLs: [URL] = []
@@ -318,7 +316,7 @@ struct CaptureStore {
             diagList.append(item.diagnostics)
         }
         let diagURL = folder.appendingPathComponent("\(safeStem)_G3.1-All4-Diagnostics.json")
-        let data = try Self.encoder.encode(diagList)
+        let data = try encode(diagList)
         try data.write(to: diagURL, options: .atomic)
         return BatchExportResult(folder: folder, jpegURLs: jpegURLs, diagnosticsURL: diagURL)
     }
