@@ -112,7 +112,8 @@ enum DeviceControls {
 
     // Called on the session queue after a committed graph. Callback fires once all hardware acknowledgements complete.
     static func apply(_ batch: PendingAdjustments, targets: ManualTargets, device d: AVCaptureDevice,
-                      limits: LensControlLimits, callbackQueue: DispatchQueue, done: @escaping () -> Void) throws {
+                      limits: LensControlLimits, callbackQueue: DispatchQueue,
+                      applied: @escaping (String, CMTime) -> Void, done: @escaping () -> Void) throws {
         try d.lockForConfiguration()
         defer { d.unlockForConfiguration() }
 
@@ -126,7 +127,10 @@ enum DeviceControls {
             let clamped = CMTimeMaximum(f.minExposureDuration, CMTimeMinimum(duration, f.maxExposureDuration))
             let clampedISO = min(f.maxISO, max(f.minISO, Float(isoRange.clamp(iso))))
             group.enter()
-            d.setExposureModeCustom(duration: clamped, iso: clampedISO) { _ in group.leave() }
+            d.setExposureModeCustom(duration: clamped, iso: clampedISO) { time in
+                callbackQueue.async { applied("exposure", time) }
+                group.leave()
+            }
         }
 
         func applyManualWB(kelvin: Double?) {
@@ -140,7 +144,10 @@ enum DeviceControls {
             }
             guard let g = targetGains else { return }
             group.enter()
-            d.setWhiteBalanceModeLocked(with: g) { _ in group.leave() }
+            d.setWhiteBalanceModeLocked(with: g) { time in
+                callbackQueue.async { applied("wb", time) }
+                group.leave()
+            }
         }
 
         if let mode = batch.mode {
@@ -170,7 +177,10 @@ enum DeviceControls {
            d.exposureMode == .continuousAutoExposure || d.exposureMode == .autoExpose {
             let clampedBias = min(d.maxExposureTargetBias, max(d.minExposureTargetBias, Float(range.clamp(bias))))
             group.enter()
-            d.setExposureTargetBias(clampedBias) { _ in group.leave() }
+            d.setExposureTargetBias(clampedBias) { time in
+                callbackQueue.async { applied("bias", time) }
+                group.leave()
+            }
         }
 
         if let lockPt = batch.lockAEAFPoint {
@@ -196,7 +206,10 @@ enum DeviceControls {
             if let mode = autofocus(d) { d.focusMode = mode }
         } else if let position = batch.focus, limits.manualFocus, position.isFinite {
             group.enter()
-            d.setFocusModeLocked(lensPosition: Float(min(1, max(0, position)))) { _ in group.leave() }
+            d.setFocusModeLocked(lensPosition: Float(min(1, max(0, position)))) { time in
+                callbackQueue.async { applied("focus", time) }
+                group.leave()
+            }
         } else if let point = batch.focusPoint, limits.tapFocus, let mode = autofocus(d) {
             let cgPoint = CGPoint(x: point.x, y: point.y)
             // In Auto mode (never Manual .custom), meter exposure at the tapped subject as well as focus

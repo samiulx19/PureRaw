@@ -14,6 +14,9 @@ struct SavedShot {
     var shareableDNG: URL?
     var shareableJPEG: URL?
     var sidecar: URL?
+    var packet: URL?
+    var replay: ObservationReplay?
+    var diagnosticSummary: String?
     var message = ""
 }
 
@@ -27,7 +30,9 @@ enum CaptureWriter {
     static func processAndSave(_ raw: CapturedRAW, options: SaveOptions, engine: RawEngine,
                                store: CaptureStore,
                                engineMode: RenderingEngineMode = .g31NativeMetal,
-                               allowUnqualifiedG31: Bool = false) -> (shot: SavedShot, thumbnail: UIImage?, record: CaptureRecord, failed: Bool) {
+                               allowUnqualifiedG31: Bool = false, observation: CaptureObservation? = nil,
+                               delivered: Double) -> (shot: SavedShot, thumbnail: UIImage?, record: CaptureRecord, failed: Bool) {
+        let started = ProcessInfo.processInfo.systemUptime
         var metadata = raw.metadata
         metadata.captureFormat = options.format
         var renderedJPEG: RenderedJPEG?
@@ -39,7 +44,7 @@ enum CaptureWriter {
                     engineMode: engineMode,
                     lensDeviceType: metadata.lens.deviceType,
                     captureISO: metadata.isoSpeedRatings?.first ?? metadata.deviceAtRequest?.iso,
-                    allowUnqualifiedG31: allowUnqualifiedG31
+                    allowUnqualifiedG31: allowUnqualifiedG31, observation: observation?.render
                 )
                 let rendered = try engine.render(dngData: raw.data, recipe: options.recipe, context: renderCtx)
                 renderedJPEG = rendered
@@ -156,6 +161,26 @@ enum CaptureWriter {
             thumbnail = autoreleasepool { ThumbnailCache.update(from: jpg) }
         } else {
             thumbnail = autoreleasepool { ThumbnailCache.update(from: raw.data) }
+        }
+        if let observation {
+            let exportStart = ProcessInfo.processInfo.systemUptime
+            do {
+                let (folder, originalHash) = try observation.save(store, raw: raw.data, jpeg: jpegPayload, metadata: metadata,
+                    started: started, delivered: delivered, failed: renderError != nil)
+                shot.packet = folder
+                if jpegPayload != nil {
+                    shot.replay = ObservationReplay(folder: folder, recipe: options.recipe, mode: engineMode,
+                        lens: metadata.lens.deviceType, iso: metadata.isoSpeedRatings?.first ?? metadata.deviceAtRequest?.iso,
+                        overrideEnabled: allowUnqualifiedG31, dngHash: originalHash)
+                }
+                let totalMS = (ProcessInfo.processInfo.systemUptime - exportStart) * 1000
+                let preview = observation.preview.rejection ?? "matched"
+                shot.diagnosticSummary = String(format: "Preview %@ · taps %.1f ms · packet %.1f ms",
+                                                preview, observation.render.tapMS, totalMS)
+            } catch {
+                shot.diagnosticSummary = "Evidence export failed. " + error.localizedDescription
+                shot.message += " " + (shot.diagnosticSummary ?? "")
+            }
         }
         let hadFailure = renderError != nil || locations.isEmpty
         return (shot, thumbnail, indexed, hadFailure)

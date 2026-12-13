@@ -669,7 +669,7 @@ struct CameraView: View {
         return { deltaEV, ended in
             let start = evDragStartBias ?? (camera.readout.values?.bias ?? 0)
             if evDragStartBias == nil { evDragStartBias = start }
-            let target = range.clamp(start + deltaEV)
+            let target = BetaExposureDecision.drag(start: start, delta: deltaEV, range: range)
             evDragHUD = target
             let now = ProcessInfo.processInfo.systemUptime
             if ended || now - lastEVSend >= 0.09 {

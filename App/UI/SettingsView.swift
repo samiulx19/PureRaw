@@ -34,6 +34,35 @@ struct SettingsView: View {
         return types
     }
 
+    private var observationSection: some View {
+        Section {
+            Toggle("Collect Phase 2A evidence", isOn: Binding(
+                get: { camera.state.observationEnabled },
+                set: { camera.setObservation($0) }
+            ))
+            if let shot = camera.state.lastCapture, let summary = shot.diagnosticSummary {
+                Text(summary).font(.caption)
+                if let folder = shot.packet {
+                    Text("Latest · " + String(folder.lastPathComponent.prefix(8))).font(.caption.monospaced())
+                    if shot.replay != nil {
+                        Button("Check deterministic replay (4 renders)") { camera.processLatestEvidence(replay: true) }
+                            .disabled(camera.state.evidenceBusy || camera.state.isProcessing || camera.state.capturing)
+                    }
+                    Button("Prepare latest evidence ZIP") { camera.processLatestEvidence(replay: false) }
+                        .disabled(camera.state.evidenceBusy || camera.state.isProcessing || camera.state.capturing)
+                    if let status = camera.state.evidenceStatus { Text(status).font(.caption) }
+                    if let url = camera.state.evidenceArchive {
+                        ShareLink(item: url) { Label("Share evidence ZIP", systemImage: "square.and.arrow.up") }
+                    }
+                }
+            }
+        } header: {
+            Text("Observation · 0.6.1")
+        } footer: {
+            Text("Off at launch. While on, every capture also saves the original DNG, JSON, available JPEG and sampled preview in Files → PureRAW → Diagnostics → Phase2A, even for JPEG or Photos only. These private copies remain until you delete them in Files. Use RAW+JPEG for complete evidence. Replay is optional and can warm the phone.")
+        }
+    }
+
     private var appVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.0"
     }
@@ -237,6 +266,8 @@ struct SettingsView: View {
                 } footer: {
                     Text("G3.1 Native Metal (Beta) renders V2 Neutral, Documentary (provisional default), Classic and Character in Float32 linear Rec.2020. Wide (26mm, ISO ≤ 800) is provisionally qualified; Ultra Wide, Telephoto and ISO > 800 fall back to Engine 1.0 unless enabled above. Live Metal preview cues are lightweight approximations, not full-resolution G3.1 rendering.")
                 }
+
+                observationSection
 
                 // 4. DIAGNOSTICS & PERFORMANCE
                 Section {

@@ -114,10 +114,11 @@ struct AnalysisSettings: Equatable, Codable {
     var highlightPriorityActive: Bool = false
     var balancedRAWActive: Bool = false
     var metalPreviewActive: Bool = false
+    var observationActive: Bool = false
 
     var needsVideoFeed: Bool {
         histogramMode.isEnabled || peakingColor.isEnabled || zebraThreshold.isEnabled ||
-        shadowWarning || highlightPriorityActive || balancedRAWActive || metalPreviewActive
+        shadowWarning || highlightPriorityActive || balancedRAWActive || metalPreviewActive || observationActive
     }
 
     var needsOverlayImage: Bool {

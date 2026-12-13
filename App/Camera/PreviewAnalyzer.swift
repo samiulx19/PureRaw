@@ -17,7 +17,11 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
     private var settings = AnalysisSettings()
     private var thermalConstrained = false
     private var deviceMeta = (gtmSupported: false, gtmEnabled: false, hdrSupported: false, hdrEnabled: false, colorSpace: "sRGB", mode: PreviewPipelineMode.standardISP)
-    private var latestTelemetry: PreviewFrameTelemetry?
+    private var latest: PreviewEvidence?
+    private var generation: UInt64 = 0
+    private var lensID = ""
+    private var collecting = false
+    private var validFrom: Double?
 
     private var lastAnalysisTime: Double = -Double.infinity
     private var lastFrameTime: Double = 0
@@ -35,10 +39,28 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
     var onMetrics: ((Double, Double, Int) -> Void)?
     var onPreviewFrame: ((CVPixelBuffer) -> Void)?
 
-    func currentTelemetrySnapshot() -> PreviewFrameTelemetry? {
+    func beginEpoch(lens: String, enabled: Bool, sessionSeconds: Double?) {
+        stateLock.lock()
+        generation &+= 1
+        latest = nil
+        validFrom = sessionSeconds
+        lensID = lens
+        collecting = enabled
+        stateLock.unlock()
+        DispatchQueue.main.async { self.telemetry = nil }
+    }
+
+    func select(lens: String, sessionSeconds: Double?, uptime: Double) -> PreviewSelection {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return latestTelemetry
+        guard let frame = latest else {
+            return PreviewSelection(frame: nil, rejection: "noFrame", ageMS: nil)
+        }
+        let reason = frame.stamp.rejection(lens: lens, generation: generation, sessionNow: sessionSeconds,
+                                           uptime: uptime, validFrom: validFrom)
+        let age = sessionSeconds.map { ($0 - frame.stamp.presentationSeconds) * 1000 }
+        return PreviewSelection(frame: reason == nil ? frame : nil, rejection: reason,
+                                ageMS: age?.isFinite == true ? age : nil)
     }
 
     func updateDevicePreviewMetadata(
@@ -109,6 +131,7 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
     }
 
     func detach(from session: AVCaptureSession) {
+        beginEpoch(lens: "", enabled: false, sessionSeconds: nil)
         output.setSampleBufferDelegate(nil, queue: nil)
         if session.outputs.contains(where: { $0 === output }) {
             session.beginConfiguration()
@@ -153,6 +176,9 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
         let active = settings
         let constrained = thermalConstrained
         let devMeta = deviceMeta
+        let collect = collecting
+        let stamp = PreviewStamp(lensID: lensID, generation: generation,
+            presentationSeconds: CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds, arrivalUptime: now)
         stateLock.unlock()
 
         guard active.needsVideoFeed else { return }
@@ -163,6 +189,20 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
             onPreviewFrame?(buffer)
         }
 
+        // Independent observation. Do not change metering cadence or feed this grid into AE.
+        if collect {
+            let format = CVPixelBufferGetPixelFormatType(buffer)
+            let meta = PreviewFrameTelemetry(meanLuma: 0, p10Luma: 0, p50Luma: 0, p90Luma: 0,
+                shadowFraction: 0, highlightFraction: 0,
+                videoRange: format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                pixelFormatFourCC: PixelFormat(format).fourCC, activeColorSpace: devMeta.colorSpace,
+                globalToneMappingSupported: devMeta.gtmSupported, globalToneMappingEnabled: devMeta.gtmEnabled,
+                videoHDRSupported: devMeta.hdrSupported, videoHDREnabled: devMeta.hdrEnabled, previewMode: devMeta.mode)
+            let sample = PreviewEvidence.sample(buffer, stamp: stamp, metadata: meta)
+            stateLock.lock()
+            if stamp.generation == generation { latest = sample }
+            stateLock.unlock()
+        }
         let minInterval: Double = constrained ? 0.33 : (active.needsOverlayImage ? 0.11 : 0.18)
         guard now - lastAnalysisTime >= minInterval else { return }
         lastAnalysisTime = now
@@ -336,9 +376,12 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
             previewMode: devMeta.mode
         ) : nil
 
-        if let frameTel {
+        if !collect, let frameTel {
             stateLock.lock()
-            latestTelemetry = frameTel
+            if stamp.generation == generation {
+                latest = PreviewEvidence(stamp: stamp, telemetry: frameTel, grid: nil, yCbCr: nil,
+                    matrix: nil, primaries: nil, transfer: nil, sampleMS: nil)
+            }
             stateLock.unlock()
         }
 
@@ -354,9 +397,10 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
             if active.needsOverlayImage {
                 self.overlayImage = builtOverlay
             }
-            if let frameTel {
-                self.telemetry = frameTel
-            }
+            self.stateLock.lock()
+            let currentFrame = self.generation == stamp.generation
+            self.stateLock.unlock()
+            if currentFrame { self.telemetry = frameTel }
         }
     }
 }

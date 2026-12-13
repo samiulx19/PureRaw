@@ -28,6 +28,10 @@ struct BatchG31Export {
 struct CameraState {
     var phase: CameraPhase = .checking
     var mode: CameraMode = .auto
+    var observationEnabled = false
+    var evidenceBusy = false
+    var evidenceArchive: URL?
+    var evidenceStatus: String?
     var exposureStrategy: ExposureStrategy = .balancedRAW
     var previewMode: PreviewPipelineMode = .standardISP
     var reduceISPToneMapping: Bool = true
@@ -116,6 +120,7 @@ final class CameraController: ObservableObject {
     private var analysisSettings = AnalysisSettings()
     private var highlightController = HighlightPriorityController()
     private var userBiasEV: Double = 0
+    private var controlHistory: [ControlObservation] = []
     private var lastHighlightApply: Double = 0
     private var lastMetricsPublish: Double = 0
     private var persistedLensType: String?
@@ -260,6 +265,7 @@ final class CameraController: ObservableObject {
         s.highlightPriorityActive = (current.mode == .auto && current.exposureStrategy == .highlightPriority && !current.aeafLocked)
         s.balancedRAWActive = (current.mode == .auto && current.exposureStrategy == .balancedRAW && !current.aeafLocked)
         s.metalPreviewActive = (current.previewMode == .exposureAwareMetal)
+        s.observationActive = current.observationEnabled
         return s
     }
 
@@ -359,6 +365,7 @@ final class CameraController: ObservableObject {
             fallback = .portrait
         }
         enqueue { camera in
+            if angle != camera.currentRotationAngle { camera.resetEvidence() }
             camera.currentRotationAngle = angle
             camera.currentFallbackOrientation = fallback
             camera.applyConnectionRotationLocked()
@@ -476,6 +483,8 @@ final class CameraController: ObservableObject {
             syncAnalyzerAttachment(device: device)
             applyConnectionRotationLocked()
             refresh(lens, device: device, probe: probe)
+            controlHistory.removeAll()
+            resetEvidence()
             setPhase(.running)
             if current.mode == .manual, let limits = current.selected?.controls {
                 // V0.5.3: Always seed fresh from live device metering when activating a lens or launching,
@@ -571,6 +580,7 @@ final class CameraController: ObservableObject {
         enqueue { camera in
             guard camera.current.reduceISPToneMapping != enabled else { return }
             camera.current.reduceISPToneMapping = enabled
+            camera.resetEvidence()
             UserDefaults.standard.set(enabled, forKey: PrefKey.reduceISPToneMapping)
             if let device = camera.input?.device {
                 DeviceControls.configurePreviewToneMapping(device, reduceISPToneMapping: enabled)
@@ -647,10 +657,84 @@ final class CameraController: ObservableObject {
         }
     }
 
+    // All observations are bound to the session queue, including clock conversion.
+    private var sessionNow: Double? {
+        guard let clock = session.synchronizationClock else { return nil }
+        let time = CMClockGetTime(clock).seconds
+        return time.isFinite ? time : nil
+    }
+
+    private func resetEvidence() {
+        analyzer.beginEpoch(lens: current.selected?.lens.id ?? "", enabled: current.observationEnabled,
+                            sessionSeconds: sessionNow)
+    }
+
+    func processLatestEvidence(replay: Bool) {
+        enqueue { camera in
+            guard !camera.current.evidenceBusy, !camera.current.isProcessing, !camera.current.capturing,
+                  let shot = camera.current.lastCapture, let folder = shot.packet else { return }
+            camera.current.evidenceBusy = true
+            camera.current.evidenceArchive = nil
+            camera.current.evidenceStatus = replay ? "Checking four renders…" : "Preparing local ZIP…"
+            camera.publish()
+            camera.processingQueue.async {
+                var archive: URL?
+                let status: String
+                do {
+                    if replay {
+                        guard let check = shot.replay else { throw CameraFailure("No JPEG for replay.") }
+                        status = try check.run(engine: camera.engine).1
+                    } else {
+                        archive = try CaptureObservation.zip(folder)
+                        status = "Packet ready for local sharing."
+                    }
+                } catch { status = error.localizedDescription }
+                camera.enqueue { controller in
+                    controller.current.evidenceBusy = false
+                    if controller.current.lastCapture?.packet == folder {
+                        controller.current.evidenceArchive = archive
+                        controller.current.evidenceStatus = status
+                    }
+                    controller.publish()
+                }
+            }
+        }
+    }
+
+    func setObservation(_ enabled: Bool) {
+        enqueue { camera in
+            camera.current.observationEnabled = enabled
+            camera.controlHistory.removeAll()
+            if camera.current.phase == .running, let device = camera.input?.device {
+                camera.syncAnalyzerAttachment(device: device)
+            }
+            camera.resetEvidence()
+            camera.publish()
+        }
+    }
+
+    private func observeControl(_ event: String, batch: PendingAdjustments? = nil, time: CMTime? = nil) {
+        guard current.observationEnabled else { return }
+        var converted: Double?
+        if let time, time.seconds.isFinite,
+           let source = input?.ports.first(where: { $0.mediaType == .video })?.clock,
+           let destination = session.synchronizationClock {
+            let value = source.convertTime(time, to: destination).seconds
+            if value.isFinite { converted = value }
+        }
+        controlHistory.append(ControlObservation(event: event,
+            uptimeSeconds: ProcessInfo.processInfo.systemUptime, sessionSeconds: sessionNow,
+            deviceSeconds: time.flatMap { $0.seconds.isFinite ? $0.seconds : nil },
+            appliedSessionSeconds: converted, userEV: userBiasEV, assistanceEV: highlightController.autoOffsetEV,
+            targetBiasEV: batch?.bias, iso: batch?.iso, seconds: batch?.seconds))
+        if controlHistory.count > 32 { controlHistory.removeFirst() }
+    }
+
     func setExposureStrategy(_ strategy: ExposureStrategy, lensID: String?) {
         enqueue { camera in
             guard camera.current.exposureStrategy != strategy else { return }
             camera.current.exposureStrategy = strategy
+            camera.observeControl("strategy." + strategy.rawValue)
             UserDefaults.standard.set(strategy.rawValue, forKey: PrefKey.exposureStrategy)
             camera.highlightController.reset()
             camera.current.highlightOffsetEV = 0
@@ -658,7 +742,7 @@ final class CameraController: ObservableObject {
                                            thermalConstrained: camera.current.thermalConstrained)
             if camera.current.phase == .running, let device = camera.input?.device {
                 camera.syncAnalyzerAttachment(device: device)
-                if strategy == .standard, camera.current.mode == .auto,
+                if BetaExposureDecision.restoreBias(on: strategy, mode: camera.current.mode),
                    let id = lensID ?? camera.current.selected?.lens.id {
                     camera.enqueueAdjustment(.bias(camera.userBiasEV), lensID: id)
                 }
@@ -696,6 +780,7 @@ final class CameraController: ObservableObject {
                 try analyzer.attach(to: session, device: device, photos: photos)
                 analyzer.updateRotation(angle: currentRotationAngle, fallbackOrientation: currentFallbackOrientation)
                 current.analysisActive = true
+                resetEvidence()
             } catch {
                 current.analysisActive = false
                 current.message = error.localizedDescription
@@ -931,9 +1016,26 @@ final class CameraController: ObservableObject {
         let settings = AVCapturePhotoSettings(rawPixelFormatType: type, rawFileType: .dng,
                                               processedFormat: nil, processedFileType: nil)
         settings.photoQualityPrioritization = .speed
+        let readings = DeviceControls.read(device)
+        let now = sessionNow
+        let uptime = ProcessInfo.processInfo.systemUptime
+        let preview = analyzer.select(lens: selected.lens.id, sessionSeconds: now, uptime: uptime)
+        let point = device.isExposurePointOfInterestSupported ? device.exposurePointOfInterest : .zero
+        let request = ObservationRequest(requestID: settings.uniqueID, sessionSeconds: now, uptimeSeconds: uptime,
+            lens: selected.lens, mode: current.mode, strategy: current.exposureStrategy,
+            userEV: userBiasEV, assistanceEV: highlightController.autoOffsetEV,
+            requestedManual: current.mode == .manual ? manualTargets : nil, hardware: readings,
+            adjustingExposure: device.isAdjustingExposure,
+            meteringXY: device.isExposurePointOfInterestSupported ? [Double(point.x), Double(point.y)] : nil,
+            locked: current.aeafLocked, rotationDegrees: Double(currentRotationAngle),
+            previewMode: current.previewMode, reduceISP: current.reduceISPToneMapping,
+            requestedEngine: current.renderingEngine, overrideEnabled: current.allowUnqualifiedG31,
+            recipe: options.recipe, destination: options.destination, format: options.format, logJSON: options.logJSON,
+            thermal: current.metrics.thermalStateLabel, queueDepth: current.processingCount, controls: controlHistory)
+        let observation = current.observationEnabled ? CaptureObservation(request: request, preview: preview) : nil
         let delegate = RAWPhotoDelegate(requestID: settings.uniqueID, format: type, lens: selected.lens,
-                                        readings: DeviceControls.read(device),
-                                        previewTelemetry: analyzer.currentTelemetrySnapshot(),
+                                        readings: readings,
+                                        previewTelemetry: preview.frame?.telemetry,
                                         workQueue: fileQueue) { [weak self] result in
             self?.enqueue { camera in
                 camera.pending = nil
@@ -947,12 +1049,14 @@ final class CameraController: ObservableObject {
                     camera.queueGate.begin()
                     camera.current.processingCount = camera.queueGate.inFlight
                     camera.current.metrics.processingQueueDepth = camera.queueGate.inFlight
+                    // Keep V0.6.0's live decision point. The request and actual route are separate evidence.
+                    let delivered = ProcessInfo.processInfo.systemUptime
                     let engineMode = camera.current.renderingEngine
                     let allowUnqual = camera.current.allowUnqualifiedG31
                     camera.processingQueue.async {
                         let outcome = CaptureWriter.processAndSave(
                             raw, options: options, engine: camera.engine, store: camera.store,
-                            engineMode: engineMode, allowUnqualifiedG31: allowUnqual
+                            engineMode: engineMode, allowUnqualifiedG31: allowUnqual, observation: observation, delivered: delivered
                         )
                         camera.enqueue { controller in
                             controller.queueGate.end()
@@ -966,6 +1070,8 @@ final class CameraController: ObservableObject {
                                 controller.current.metrics.failureCount += 1
                             }
                             controller.current.lastCapture = outcome.shot
+                            controller.current.evidenceArchive = nil
+                            controller.current.evidenceStatus = nil
                             controller.current.thumbnail = outcome.thumbnail
                             controller.current.message = outcome.shot.message
                             var updated = controller.current.library.filter { $0.id != outcome.record.id }
@@ -1008,6 +1114,7 @@ final class CameraController: ObservableObject {
                   camera.current.selected?.lens.id == lensID,
                   camera.current.mode != mode else { return }
             camera.current.mode = mode
+            camera.observeControl("mode." + mode.rawValue)
             camera.current.aeafLocked = false
             camera.highlightController.reset()
             camera.current.highlightOffsetEV = 0
@@ -1121,8 +1228,15 @@ final class CameraController: ObservableObject {
         publish()
 
         do {
-            try DeviceControls.apply(batch, targets: manualTargets, device: device, limits: limits, callbackQueue: queue) { [weak self] in
+            observeControl("submit", batch: batch)
+            try DeviceControls.apply(batch, targets: manualTargets, device: device, limits: limits,
+                callbackQueue: queue, applied: { [weak self] kind, time in
+                    guard let self, self.adjustmentID == token else { return }
+                    self.observeControl(kind, batch: batch, time: time)
+                }) { [weak self] in
                 guard let self, self.adjustmentID == token else { return }
+                self.observeControl("complete", batch: batch)
+                self.resetEvidence()
                 self.adjustmentID = nil
                 self.sampleControls()
                 self.drainAdjustments(lensID: lensID)

@@ -76,6 +76,7 @@ struct RenderContext {
     var captureISO: Double? = nil
     var allowUnqualifiedG31: Bool = false
     var isCancelled: (() -> Bool)? = nil
+    var observation: RenderObservation? = nil
 }
 
 /// PureRAW Native Imaging Engine:
@@ -124,7 +125,13 @@ final class RawEngine {
     // MARK: - Primary Entrypoint with Explicit Qualification Routing
 
     func render(dngData: Data, recipe: ProcessingRecipe, context renderCtx: RenderContext = RenderContext()) throws -> RenderedJPEG {
-        let effectiveISO = extractISO(from: dngData) ?? renderCtx.captureISO ?? 100.0
+        let embeddedISO = extractISO(from: dngData)
+        let effectiveISO = embeddedISO ?? renderCtx.captureISO ?? 100.0
+        let trace = renderCtx.observation
+        trace?.effectiveISO = effectiveISO
+        trace?.isoSource = embeddedISO != nil ? "dng" : (renderCtx.captureISO == nil ? "default100" : "capture")
+        trace?.selectedMode = renderCtx.engineMode
+        trace?.overrideAtRender = renderCtx.allowUnqualifiedG31
         let routing = G31QualificationPolicy.route(
             requestedMode: renderCtx.engineMode,
             profile: recipe.profile,
@@ -143,7 +150,7 @@ final class RawEngine {
                     qualification: routing.qualification,
                     renderer: renderer,
                     decodeContext: decodeCtx,
-                    isCancelled: renderCtx.isCancelled
+                    isCancelled: renderCtx.isCancelled, trace: trace
                 )
             } else {
                 // Metal device unavailable -> explicit legacy fallback
@@ -151,7 +158,7 @@ final class RawEngine {
                     dngData: dngData,
                     recipe: recipe,
                     qualification: routing.qualification,
-                    fallbackReason: "Metal GPU device unavailable; fell back to Engine 1.0 (Legacy)."
+                    fallbackReason: "Metal GPU device unavailable; fell back to Engine 1.0 (Legacy).", trace: trace
                 )
             }
         }
@@ -160,7 +167,7 @@ final class RawEngine {
             dngData: dngData,
             recipe: recipe,
             qualification: routing.qualification,
-            fallbackReason: routing.fallbackReason
+            fallbackReason: routing.fallbackReason, trace: trace
         )
     }
 
@@ -219,13 +226,14 @@ final class RawEngine {
         let setupDurationSeconds: Double
     }
 
-    private func prepareQualifiedRAWFilter(dngData: Data) throws -> QualifiedDecodedRAW {
+    private func prepareQualifiedRAWFilter(dngData: Data, trace: RenderObservation? = nil) throws -> QualifiedDecodedRAW {
         let t0 = ProcessInfo.processInfo.systemUptime
         guard let rawFilter = CIRAWFilter(imageData: dngData, identifierHint: AVFileType.dng.rawValue) else {
             throw CameraFailure("CIRAWFilter could not decode the Bayer DNG data.")
         }
 
         // Explicitly avoid Apple's RAW 9 CoreML decoder on iOS 27; select highest supported pre-9 decoder.
+        trace?.defaults = (rawFilter.exposure, rawFilter.baselineExposure, rawFilter.decoderVersion.rawValue)
         let supported = rawFilter.supportedDecoderVersions
         let selectedDecoder: String
         if let chosenRaw = RawDecoderPolicy.selectPreVersion9(from: supported.map(\.rawValue)),
@@ -261,6 +269,7 @@ final class RawEngine {
             throw CameraFailure("RAW decoder produced an empty extent.")
         }
         let elapsed = max(0, ProcessInfo.processInfo.systemUptime - t0)
+        trace?.configure(rawFilter, extent: extent, native: true)
         return QualifiedDecodedRAW(
             image: image,
             extent: extent,
@@ -279,10 +288,11 @@ final class RawEngine {
         qualification: LensQualificationStatus,
         renderer: G31MetalRenderer,
         decodeContext: CIContext,
-        isCancelled: (() -> Bool)?
+        isCancelled: (() -> Bool)?,
+        trace: RenderObservation? = nil
     ) throws -> RenderedJPEG {
         return try autoreleasepool {
-            let decoded = try prepareQualifiedRAWFilter(dngData: dngData)
+            let decoded = try prepareQualifiedRAWFilter(dngData: dngData, trace: trace)
             defer {
                 if ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical {
                     renderer.tilePool.purge()
@@ -297,7 +307,7 @@ final class RawEngine {
                 qualification: qualification,
                 renderer: renderer,
                 decodeContext: decodeContext,
-                isCancelled: isCancelled
+                isCancelled: isCancelled, trace: trace
             )
         }
     }
@@ -311,9 +321,12 @@ final class RawEngine {
         qualification: LensQualificationStatus,
         renderer: G31MetalRenderer,
         decodeContext: CIContext,
-        isCancelled: (() -> Bool)?
+        isCancelled: (() -> Bool)?,
+        trace: RenderObservation? = nil
     ) throws -> RenderedJPEG {
         let totalStart = ProcessInfo.processInfo.systemUptime
+        trace?.recipeGain = Double(Float(pow(2.0, recipe.exposure)))
+        trace?.floorNegative = !profileID.isV2Neutral
         let width = Int(decoded.extent.width)
         let height = Int(decoded.extent.height)
         let profile = G31ProfileParameters.frozen(profileID)
@@ -426,6 +439,7 @@ final class RawEngine {
                     mipmapLevel: 0
                 )
                 gpuAccum += max(0, ProcessInfo.processInfo.systemUptime - tGpu0)
+                trace?.tile(inTex, start: start, rows: outH, halo: start - lo, decode: decCmd, develop: gpuCmd)
                 start = stop
             }
         }
@@ -449,11 +463,12 @@ final class RawEngine {
             throw CameraFailure("Could not construct final sRGB CGImage from G3.1 Metal output.")
         }
 
-        let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.6.0 (\(profileID.displayName))")
+        let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.6.1 (\(profileID.displayName))")
         let jpegData = try encodeJPEG(cgImage: cgImage, metadata: metadata, quality: 0.95)
         let encodeSeconds = max(0, ProcessInfo.processInfo.systemUptime - tEnc0)
         let totalElapsed = max(0, ProcessInfo.processInfo.systemUptime - totalStart) + decoded.setupDurationSeconds
 
+        trace?.output(finalRGBA)
         let totalPixels = max(1, width * height)
         let hlPct = (Double(clipPtr[0]) / Double(totalPixels)) * 100.0
         let shPct = (Double(clipPtr[1]) / Double(totalPixels)) * 100.0
@@ -492,7 +507,8 @@ final class RawEngine {
         dngData: Data,
         recipe: ProcessingRecipe,
         qualification: LensQualificationStatus,
-        fallbackReason: String?
+        fallbackReason: String?,
+        trace: RenderObservation?
     ) throws -> RenderedJPEG {
         let start = ProcessInfo.processInfo.systemUptime
         let clamped = recipe.clamped()
@@ -502,6 +518,7 @@ final class RawEngine {
                 throw CameraFailure("CIRAWFilter could not decode the Bayer DNG data.")
             }
 
+            trace?.defaults = (rawFilter.exposure, rawFilter.baselineExposure, rawFilter.decoderVersion.rawValue)
             let supported = rawFilter.supportedDecoderVersions
             let selectedDecoder: String
             if let chosenRaw = RawDecoderPolicy.selectPreVersion9(from: supported.map(\.rawValue)),
@@ -533,6 +550,9 @@ final class RawEngine {
                 throw CameraFailure("RAW decoder produced an empty extent.")
             }
             let decodeSeconds = max(0, ProcessInfo.processInfo.systemUptime - start)
+            let legacyInput = trace == nil ? nil : image
+            trace?.configure(rawFilter, extent: extent, native: false)
+            trace?.recipeGain = abs(clamped.exposure) > 0.001 ? pow(2.0, Double(Float(clamped.exposure))) : 1
 
             let renderStart = ProcessInfo.processInfo.systemUptime
             if abs(clamped.exposure) > 0.001 {
@@ -591,10 +611,13 @@ final class RawEngine {
             let gpuRenderSeconds = max(0, ProcessInfo.processInfo.systemUptime - renderStart)
 
             let encodeStart = ProcessInfo.processInfo.systemUptime
-            let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.6.0 (Engine 1.0 Legacy)")
+            let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.6.1 (Engine 1.0 Legacy)")
             let jpegData = try encodeJPEG(cgImage: cgImage, metadata: metadata, quality: 0.94)
             let encodeSeconds = max(0, ProcessInfo.processInfo.systemUptime - encodeStart)
             let elapsed = max(0, ProcessInfo.processInfo.systemUptime - start)
+            if let legacyInput {
+                trace?.legacy(legacyInput, context: legacyContext, space: legacyWorkingSpace, output: cgImage)
+            }
 
             let diagnostics = RenderDiagnostics(
                 decoderVersion: selectedDecoder,
