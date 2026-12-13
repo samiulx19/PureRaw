@@ -1,6 +1,10 @@
 # PureRAW — Engineering Handoff
 
-## Current Status
+## Phase 2A · 0.6.1 (10) diagnostic branch
+
+The observation build at `549ac62` passed the [unsigned macOS build](https://github.com/samiulx19/PureRaw/actions/runs/49106187049). The earlier 0.6.0 milestone remains the control. See the [phone checklist](docs/V061_FIELD_CHECK.md) and [packet schema, build checks and open questions](docs/V061_PHASE2A.md). Pause for device evidence before changing exposure or routing.
+
+## Preserved V0.6.0 status
 - **Active Branch:** `milestone/v0.6.0-native-g3.1`
 - **Active Milestone:** **PureRAW V0.6.0 — Native G3.1 Swift/Metal Rendering Engine** (v0.6.0, Build `9`, Bundle ID `org.pureraw.camera`, Min iOS `16.0`).
 - **Completed Implementation:**
