@@ -91,7 +91,7 @@ struct CameraView: View {
                             if let caps = state.selected, let limits = caps.controls, state.phase == .running {
                                 ControlStrip(
                                     readout: camera.readout,
-                                    mode: state.mode,
+                                    mode: state.mode, userBiasEV: state.userBiasEV,
                                     limits: limits,
                                     hapticsEnabled: hapticsEnabled,
                                     onModeChange: { camera.setMode($0, lensID: caps.lens.id) },
@@ -231,8 +231,8 @@ struct CameraView: View {
 
                         if state.mode == .auto && state.phase == .running &&
                            (state.exposureStrategy == .highlightPriority ||
-                            (state.exposureStrategy == .balancedRAW && abs(state.highlightOffsetEV) >= 0.05)) {
-                            Text(String(format: "%@ %+.1f EV", state.exposureStrategy.shortLabel, state.highlightOffsetEV))
+                            abs(state.highlightOffsetEV) >= 0.05) {
+                            Text(String(format: "%@ %+.2f EV", state.exposureStrategy.shortLabel, state.highlightOffsetEV))
                                 .font(.caption2.monospacedDigit().weight(.bold))
                                 .foregroundStyle(CameraStyle.accent)
                                 .padding(.horizontal, 8).padding(.vertical, 4)
@@ -340,7 +340,7 @@ struct CameraView: View {
             if let caps = state.selected, let limits = caps.controls, state.phase == .running {
                 ControlStrip(
                     readout: camera.readout,
-                    mode: state.mode,
+                    mode: state.mode, userBiasEV: state.userBiasEV,
                     limits: limits,
                     hapticsEnabled: hapticsEnabled,
                     onModeChange: { camera.setMode($0, lensID: caps.lens.id) },
@@ -636,7 +636,7 @@ struct CameraView: View {
         guard state.phase == .running, state.mode == .auto, !state.aeafLocked,
               let caps = state.selected, let range = caps.controls?.bias else { return nil }
         return { deltaEV, ended in
-            let start = evDragStartBias ?? (camera.readout.values?.bias ?? 0)
+            let start = evDragStartBias ?? state.userBiasEV
             if evDragStartBias == nil { evDragStartBias = start }
             let target = BetaExposureDecision.drag(start: start, delta: deltaEV, range: range)
             evDragHUD = target

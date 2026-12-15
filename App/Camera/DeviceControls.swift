@@ -173,16 +173,6 @@ enum DeviceControls {
             }
         }
 
-        if let bias = batch.bias, bias.isFinite, let range = limits.bias,
-           d.exposureMode == .continuousAutoExposure || d.exposureMode == .autoExpose {
-            let clampedBias = min(d.maxExposureTargetBias, max(d.minExposureTargetBias, Float(range.clamp(bias))))
-            group.enter()
-            d.setExposureTargetBias(clampedBias) { time in
-                callbackQueue.async { applied("bias", time) }
-                group.leave()
-            }
-        }
-
         if let lockPt = batch.lockAEAFPoint {
             let cgPoint = CGPoint(x: lockPt.x, y: lockPt.y)
             if d.exposureMode != .custom {
@@ -222,6 +212,17 @@ enum DeviceControls {
             }
             d.focusPointOfInterest = cgPoint
             d.focusMode = mode
+        }
+
+        // Restore compensation after Auto, tap metering or AE unlock has taken effect.
+        if let bias = batch.bias, bias.isFinite, let range = limits.bias,
+           d.exposureMode == .continuousAutoExposure || d.exposureMode == .autoExpose {
+            let clampedBias = min(d.maxExposureTargetBias, max(d.minExposureTargetBias, Float(range.clamp(bias))))
+            group.enter()
+            d.setExposureTargetBias(clampedBias) { time in
+                callbackQueue.async { applied("bias", time) }
+                group.leave()
+            }
         }
 
         group.notify(queue: callbackQueue, execute: done)

@@ -82,6 +82,7 @@ private struct AdjustmentWheel: View {
 struct ControlStrip: View {
     @ObservedObject var readout: Readout
     let mode: CameraMode
+    let userBiasEV: Double
     let limits: LensControlLimits
     let hapticsEnabled: Bool
     let onModeChange: (CameraMode) -> Void
@@ -302,7 +303,7 @@ struct ControlStrip: View {
         case .shutter: return r.seconds
         case .focus: return limits.manualFocus || limits.autoFocus ? r.position : nil
         case .balance: return r.kelvin
-        case .bias: return r.bias
+        case .bias: return userBiasEV
         }
     }
 

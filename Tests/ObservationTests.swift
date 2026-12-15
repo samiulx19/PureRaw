@@ -6,6 +6,30 @@ import Metal
 #endif
 
 final class ObservationTests: XCTestCase {
+    func testG4StrategyUsesOneOffsetAtAnyPreviewLevel() throws {
+        let range = try XCTUnwrap(AdjustmentRange(-3, 3))
+        let cases: [(ExposureStrategy, Double)] = [(.standard, -0.45), (.balancedRAW, -0.8), (.highlightPriority, -1.2)]
+        for (strategy, expected) in cases {
+            for preview in [-0.9, 0.0, 0.3] {
+                let policy = AutoMetering(g4: true, strategy: strategy, mode: .auto, adaptiveEV: preview)
+                XCTAssertEqual(policy.target(userEV: 0, range: range), expected)
+                XCTAssertEqual(policy.target(userEV: 0.2, range: range), expected + 0.2)
+                XCTAssertEqual(policy.target(userEV: -3, range: range), -3)
+                let manual = AutoMetering(g4: true, strategy: strategy, mode: .manual, adaptiveEV: preview)
+                XCTAssertNil(manual.target(userEV: 0, range: range))
+                XCTAssertEqual(manual.assistanceEV, 0)
+            }
+        }
+    }
+
+    func testLeavingG4RestoresUserEVAndAdaptiveStrategies() throws {
+        let range = try XCTUnwrap(AdjustmentRange(-3, 3))
+        for strategy in ExposureStrategy.allCases {
+            let normal = AutoMetering(g4: false, strategy: strategy, mode: .auto, adaptiveEV: -0.4)
+            XCTAssertEqual(normal.target(userEV: 0.1, range: range), strategy == .standard ? 0.1 : 0.1 - 0.4)
+        }
+    }
+
     // Characterization only. Revisit these expectations with evidence in Phase 2B.
     private func assisted() -> HighlightPriorityController {
         var controller = HighlightPriorityController()

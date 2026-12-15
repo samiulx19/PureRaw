@@ -36,7 +36,13 @@ struct CameraState {
     var previewMode: PreviewPipelineMode = .standardISP
     var reduceISPToneMapping: Bool = true
     var allowUnqualifiedG31: Bool = false
-    var highlightOffsetEV: Double = 0
+    var userBiasEV: Double = 0
+    var g4Metering = false
+    var adaptiveEV: Double = 0
+    var metering: AutoMetering {
+        AutoMetering(g4: g4Metering, strategy: exposureStrategy, mode: mode, adaptiveEV: adaptiveEV)
+    }
+    var highlightOffsetEV: Double { metering.assistanceEV }
     var lenses: [Lens] = []
     var completedDiscovery = false
     var selected: LensCapabilities?
@@ -120,7 +126,7 @@ final class CameraController: ObservableObject {
     private var queueGate = CaptureQueueGate()
     private var analysisSettings = AnalysisSettings()
     private var highlightController = HighlightPriorityController()
-    private var userBiasEV: Double = 0
+    private var reconcileAfterCapture = false
     private var controlHistory: [ControlObservation] = []
     private var lastHighlightApply: Double = 0
     private var lastMetricsPublish: Double = 0
@@ -158,6 +164,7 @@ final class CameraController: ObservableObject {
         if defaults.object(forKey: PrefKey.reduceISPToneMapping) != nil {
             current.reduceISPToneMapping = defaults.bool(forKey: PrefKey.reduceISPToneMapping)
         }
+        current.g4Metering = rendering.engine == .g4NativeMetal
         rendering.persist(defaults)
         if defaults.object(forKey: PrefKey.allowUnqualifiedG31) != nil {
             current.allowUnqualifiedG31 = defaults.bool(forKey: PrefKey.allowUnqualifiedG31)
@@ -266,8 +273,8 @@ final class CameraController: ObservableObject {
 
     private func effectiveAnalysisSettings() -> AnalysisSettings {
         var s = analysisSettings
-        s.highlightPriorityActive = (current.mode == .auto && current.exposureStrategy == .highlightPriority && !current.aeafLocked)
-        s.balancedRAWActive = (current.mode == .auto && current.exposureStrategy == .balancedRAW && !current.aeafLocked)
+        s.highlightPriorityActive = (!current.g4Metering && current.mode == .auto && current.exposureStrategy == .highlightPriority && !current.aeafLocked)
+        s.balancedRAWActive = (!current.g4Metering && current.mode == .auto && current.exposureStrategy == .balancedRAW && !current.aeafLocked)
         s.metalPreviewActive = (current.previewMode == .exposureAwareMetal)
         s.observationActive = current.observationEnabled
         return s
@@ -472,7 +479,7 @@ final class CameraController: ObservableObject {
             current.message = nil
             current.aeafLocked = false
             highlightController.reset()
-            current.highlightOffsetEV = 0
+            current.adaptiveEV = 0
             persistedLensType = lens.deviceType
             UserDefaults.standard.set(lens.deviceType, forKey: PrefKey.lensType)
             syncAnalyzerAttachment(device: device)
@@ -493,6 +500,7 @@ final class CameraController: ObservableObject {
                 enqueueAdjustment(.setMode(.manual), lensID: lens.id)
             } else {
                 sampleControls()
+                reconcileAutoBias()
             }
         } catch {
             if let old = current.selected, let oldDevice = input?.device,
@@ -590,6 +598,20 @@ final class CameraController: ObservableObject {
         guard rendering != selection else { return }
         rendering = selection
         selection.persist(.standard)
+        let g4 = selection.engine == .g4NativeMetal
+        enqueue { camera in
+            guard camera.current.g4Metering != g4 else { return }
+            camera.current.g4Metering = g4
+            camera.highlightController.reset()
+            camera.current.adaptiveEV = 0
+            camera.analyzer.updateSettings(camera.effectiveAnalysisSettings(),
+                                           thermalConstrained: camera.current.thermalConstrained)
+            if camera.current.phase == .running, let device = camera.input?.device {
+                camera.syncAnalyzerAttachment(device: device)
+            }
+            camera.reconcileAutoBias()
+            camera.publish()
+        }
     }
 
     func setAllowUnqualifiedG31(_ enabled: Bool) {
@@ -717,7 +739,7 @@ final class CameraController: ObservableObject {
         controlHistory.append(ControlObservation(event: event,
             uptimeSeconds: ProcessInfo.processInfo.systemUptime, sessionSeconds: sessionNow,
             deviceSeconds: time.flatMap { $0.seconds.isFinite ? $0.seconds : nil },
-            appliedSessionSeconds: converted, userEV: userBiasEV, assistanceEV: highlightController.autoOffsetEV,
+            appliedSessionSeconds: converted, userEV: current.userBiasEV, assistanceEV: current.highlightOffsetEV,
             targetBiasEV: batch?.bias, iso: batch?.iso, seconds: batch?.seconds))
         if controlHistory.count > 32 { controlHistory.removeFirst() }
     }
@@ -729,15 +751,12 @@ final class CameraController: ObservableObject {
             camera.observeControl("strategy." + strategy.rawValue)
             UserDefaults.standard.set(strategy.rawValue, forKey: PrefKey.exposureStrategy)
             camera.highlightController.reset()
-            camera.current.highlightOffsetEV = 0
+            camera.current.adaptiveEV = 0
             camera.analyzer.updateSettings(camera.effectiveAnalysisSettings(),
                                            thermalConstrained: camera.current.thermalConstrained)
             if camera.current.phase == .running, let device = camera.input?.device {
                 camera.syncAnalyzerAttachment(device: device)
-                if BetaExposureDecision.restoreBias(on: strategy, mode: camera.current.mode),
-                   let id = lensID ?? camera.current.selected?.lens.id {
-                    camera.enqueueAdjustment(.bias(camera.userBiasEV), lensID: id)
-                }
+                camera.reconcileAutoBias()
             }
             camera.publish()
         }
@@ -745,17 +764,16 @@ final class CameraController: ObservableObject {
 
     private func handleAutoExposureAssist(brightFraction: Double, medianLuma: Double) {
         guard foreground, current.phase == .running, current.mode == .auto,
-              current.exposureStrategy != .standard, !current.aeafLocked,
-              pending == nil, let selected = current.selected, let biasRange = selected.controls?.bias else { return }
+              !current.g4Metering, current.exposureStrategy != .standard, !current.aeafLocked,
+              pending == nil, current.selected?.controls?.bias != nil else { return }
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastHighlightApply >= 0.45 else { return }
         guard let newOffset = highlightController.update(brightFraction: brightFraction,
                                                          medianLuma: medianLuma,
                                                          strategy: current.exposureStrategy) else { return }
         lastHighlightApply = now
-        current.highlightOffsetEV = newOffset
-        let targetBias = highlightController.effectiveBias(userBias: userBiasEV, range: biasRange)
-        enqueueAdjustment(.bias(targetBias), lensID: selected.lens.id)
+        current.adaptiveEV = newOffset
+        reconcileAutoBias()
         publish()
     }
 
@@ -1036,7 +1054,7 @@ final class CameraController: ObservableObject {
         let point = device.isExposurePointOfInterestSupported ? device.exposurePointOfInterest : .zero
         let request = ObservationRequest(requestID: settings.uniqueID, sessionSeconds: now, uptimeSeconds: uptime,
             lens: selected.lens, mode: current.mode, strategy: current.exposureStrategy,
-            userEV: userBiasEV, assistanceEV: highlightController.autoOffsetEV,
+            userEV: current.userBiasEV, assistanceEV: current.highlightOffsetEV,
             requestedManual: current.mode == .manual ? manualTargets : nil, hardware: readings,
             adjustingExposure: device.isAdjustingExposure,
             meteringXY: device.isExposurePointOfInterestSupported ? [Double(point.x), Double(point.y)] : nil,
@@ -1052,6 +1070,10 @@ final class CameraController: ObservableObject {
                                         workQueue: fileQueue) { [weak self] result in
             self?.enqueue { camera in
                 camera.pending = nil
+                if camera.reconcileAfterCapture {
+                    camera.reconcileAfterCapture = false
+                    camera.reconcileAutoBias()
+                }
                 camera.current.capturing = false
                 camera.current.metrics.lastCaptureLatencyMs = (ProcessInfo.processInfo.systemUptime - captureStart) * 1000.0
                 if camera.foreground, camera.current.phase == .paused || camera.current.phase == .interrupted {
@@ -1129,7 +1151,7 @@ final class CameraController: ObservableObject {
             camera.observeControl("mode." + mode.rawValue)
             camera.current.aeafLocked = false
             camera.highlightController.reset()
-            camera.current.highlightOffsetEV = 0
+            camera.current.adaptiveEV = 0
             UserDefaults.standard.set(mode.rawValue, forKey: PrefKey.mode)
             if mode == .manual, let device = camera.input?.device, let limits = camera.current.selected?.controls {
                 camera.manualTargets = ManualTargets.seeded(from: DeviceControls.read(device), limits: limits)
@@ -1149,21 +1171,29 @@ final class CameraController: ObservableObject {
         if let k = manualTargets.kelvin { defaults.set(k, forKey: PrefKey.manualKelvin) }
     }
 
-    func adjustUserBias(_ bias: Double, lensID: String) {
-        enqueue { camera in
-            guard let range = camera.current.selected?.controls?.bias else { return }
-            camera.userBiasEV = range.clamp(bias)
-            let target = camera.current.exposureStrategy != .standard
-                ? camera.highlightController.effectiveBias(userBias: camera.userBiasEV, range: range)
-                : camera.userBiasEV
-            camera.enqueueAdjustment(.bias(target), lensID: lensID)
+    private func reconcileAutoBias() {
+        guard !current.aeafLocked, let selected = current.selected, let range = selected.controls?.bias,
+              let target = current.metering.target(userEV: current.userBiasEV, range: range) else { return }
+        guard pending == nil else {
+            reconcileAfterCapture = true
+            return
         }
+        enqueueAdjustment(.bias(target), lensID: selected.lens.id)
+    }
+
+    func adjustUserBias(_ bias: Double, lensID: String) {
+        adjust(.bias(bias), lensID: lensID)
     }
 
     func adjust(_ command: ControlCommand, lensID: String) {
         enqueue { camera in
             if case .bias(let val) = command {
-                camera.adjustUserBias(val, lensID: lensID)
+                guard camera.current.mode == .auto, !camera.current.aeafLocked,
+                      camera.current.selected?.lens.id == lensID,
+                      let range = camera.current.selected?.controls?.bias else { return }
+                camera.current.userBiasEV = range.clamp(val)
+                camera.reconcileAutoBias()
+                camera.publish()
                 return
             }
             camera.enqueueAdjustment(command, lensID: lensID)
@@ -1204,6 +1234,10 @@ final class CameraController: ObservableObject {
         }
 
         queuedAdjustments.merge(command)
+        if queuedAdjustments.mode == .auto || queuedAdjustments.unlockAEAF || queuedAdjustments.focusPoint != nil,
+           let range = limits.bias, let target = current.metering.target(userEV: current.userBiasEV, range: range) {
+            queuedAdjustments.merge(.bias(target))
+        }
         if adjustmentID == nil {
             drainAdjustments(lensID: lensID)
         }
