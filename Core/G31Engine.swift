@@ -270,7 +270,7 @@ enum G31QualificationPolicy {
         guard requestedMode == .g31NativeMetal else {
             return EngineRoutingDecision(useNativeG31: false, qualification: qual, fallbackReason: nil)
         }
-        guard profile.g31ProfileID != nil else {
+        guard profile.isNative else {
             return EngineRoutingDecision(
                 useNativeG31: false,
                 qualification: qual,

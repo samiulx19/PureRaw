@@ -11,6 +11,9 @@ enum CaptureFormat: String, CaseIterable, Identifiable, Codable {
 }
 
 enum ColorProfile: String, CaseIterable, Identifiable, Codable {
+    case g4Natural = "G4 Natural"
+    case g4Authentic = "G4 Authentic"
+    case g4Cinema = "G4 Cinema"
     case documentary = "Documentary"
     case classic = "Classic"
     case character = "Character"
@@ -21,13 +24,25 @@ enum ColorProfile: String, CaseIterable, Identifiable, Codable {
     var id: Self { self }
     var isMonochrome: Bool { self == .monochrome }
 
+    var g4Look: G4Look? {
+        switch self {
+        case .g4Natural: return .natural
+        case .g4Authentic: return .authentic
+        case .g4Cinema: return .cinema
+        default: return nil
+        }
+    }
+
+    static let g4Family: [ColorProfile] = [.g4Natural, .g4Authentic, .g4Cinema]
+    var isNative: Bool { isG31Supported || g4Look != nil }
+
     var g31ProfileID: G31ProfileID? {
         switch self {
         case .documentary: return .documentary
         case .classic: return .classic
         case .character: return .character
         case .neutral: return .neutral
-        case .authentic, .monochrome: return nil
+        case .authentic, .monochrome, .g4Natural, .g4Authentic, .g4Cinema: return nil
         }
     }
 
@@ -54,7 +69,7 @@ struct ProcessingRecipe: Codable, Equatable {
 
     static func defaultRecipe(for profile: ColorProfile) -> ProcessingRecipe {
         switch profile {
-        case .documentary, .classic, .character:
+        case .documentary, .classic, .character, .g4Natural, .g4Authentic, .g4Cinema:
             // G3.1 frozen mathematical parameters live in G31ProfileParameters; recipe carries EV & profile selection.
             return ProcessingRecipe(
                 schemaVersion: 2,
@@ -217,6 +232,7 @@ struct RenderDiagnostics: Codable, Equatable {
     let decodeDurationSeconds: Double?
     let gpuRenderDurationSeconds: Double?
     let encodeDurationSeconds: Double?
+    var sampledPeakFootprintMB: Double? = nil
     let memoryFootprintMB: Double?
     let thermalStateAtRender: String?
     let highlightClippedPercent: Double?

@@ -24,6 +24,10 @@ ditto -c -k --norsrc --noextattr --keepParent "$stage/Payload" "$ipa"
 unzip -tq "$ipa"
 unzip -q "$ipa" -d "$stage/inspect"
 verified="$stage/inspect/Payload/PureRAW.app"
+for look in Natural Authentic Cinema; do
+    cmp "Core/G4Assets/$look.g4lut" "$verified/$look.g4lut"
+    cmp "Core/G4Assets/$look.g4ref" "$verified/$look.g4ref"
+done
 info="$verified/Info.plist"
 binary="$verified/PureRAW"
 plutil -lint "$info"

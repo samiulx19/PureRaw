@@ -274,7 +274,7 @@ final class MetalPreviewContainer: UIView {
         let isVideoRange: Int32 = (CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) ? 1 : 0
         let profCode: Int32
         switch activeProfile {
-        case .neutral: profCode = 0
+        case .neutral, .g4Natural, .g4Authentic, .g4Cinema: profCode = 0
         case .authentic: profCode = 1
         case .monochrome: profCode = 2
         case .documentary: profCode = 3

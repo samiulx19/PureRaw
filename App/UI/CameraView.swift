@@ -549,9 +549,14 @@ struct CameraView: View {
 
     private var profileMenu: some View {
         let isG31Engine = state.renderingEngine == .g31NativeMetal
-        let activeBadge = isG31Engine && colorProfile.isG31Supported ? "G3.1" : "V1"
+        let activeBadge = isG31Engine && colorProfile.isNative ? (colorProfile.g4Look == nil ? "G3.1" : "G4") : "V1"
         return Menu {
             if isG31Engine {
+                Section("Signature G4 (Native Metal)") {
+                    ForEach(ColorProfile.g4Family) { profile in
+                        profileMenuItem(profile, subtitle: nil)
+                    }
+                }
                 Section("PureRAW G3.1 (Native Metal)") {
                     ForEach(ColorProfile.g31Family) { profile in
                         profileMenuItem(profile, subtitle: profile == .documentary ? "Default" : nil)

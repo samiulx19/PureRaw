@@ -36,6 +36,8 @@ struct SettingsView: View {
 
     private var observationSection: some View {
         Section {
+            G4BenchmarkView()
+                .disabled(camera.state.isProcessing || camera.state.capturing || camera.state.evidenceBusy)
             Toggle("Collect Phase 2A evidence", isOn: Binding(
                 get: { camera.state.observationEnabled },
                 set: { camera.setObservation($0) }
@@ -57,7 +59,7 @@ struct SettingsView: View {
                 }
             }
         } header: {
-            Text("Observation · 0.6.2")
+            Text("Observation · 0.7.0")
         } footer: {
             Text("Off at launch. While on, every capture also saves the original DNG, JSON, available JPEG and sampled preview in Files → PureRAW → Diagnostics → Phase2A, even for JPEG or Photos only. These private copies remain until you delete them in Files. Use RAW+JPEG for complete evidence. Replay is optional and can warm the phone.")
         }
@@ -157,18 +159,18 @@ struct SettingsView: View {
                         get: { camera.state.renderingEngine },
                         set: { next in
                             camera.setRenderingEngine(next)
-                            if next == .g31NativeMetal && !colorProfile.isG31Supported {
+                            if next == .g31NativeMetal && !colorProfile.isNative {
                                 colorProfile = .documentary
                             } else if next == .v1Legacy && !ColorProfile.legacyFamily.contains(colorProfile) {
                                 colorProfile = .authentic
                             }
                         }
                     )) {
-                        ForEach(RenderingEngineMode.allCases) { eng in Text(eng.rawValue).tag(eng) }
+                        ForEach(RenderingEngineMode.allCases) { eng in Text(eng == .g31NativeMetal ? "Native Metal · G4 / G3.1" : eng.rawValue).tag(eng) }
                     }
 
                     if camera.state.renderingEngine == .g31NativeMetal {
-                        Toggle("Allow G3.1 on Ultra Wide / Tele / ISO > 800", isOn: Binding(
+                        Toggle("Allow G4 / G3.1 on Ultra Wide / Tele / ISO > 800", isOn: Binding(
                             get: { camera.state.allowUnqualifiedG31 },
                             set: { camera.setAllowUnqualifiedG31($0) }
                         ))
@@ -186,12 +188,12 @@ struct SettingsView: View {
                         customRecipeJSON = RecipePersistence.encode(defaults)
                     }
 
-                    DisclosureGroup(colorProfile.isG31Supported && camera.state.renderingEngine == .g31NativeMetal
-                                    ? "G3.1 exposure trim (frozen profile locked)"
+                    DisclosureGroup(colorProfile.isNative && camera.state.renderingEngine == .g31NativeMetal
+                                    ? "Native exposure trim (frozen profile locked)"
                                     : "Recipe customization (Engine 1.0)",
                                     isExpanded: $showRecipeTuning) {
                         recipeSlider("Exposure", value: $recipe.exposure, range: -2.0...2.0, format: "%+.2f EV")
-                        if !(colorProfile.isG31Supported && camera.state.renderingEngine == .g31NativeMetal) {
+                        if !(colorProfile.isNative && camera.state.renderingEngine == .g31NativeMetal) {
                             recipeSlider("Contrast", value: $recipe.contrast, range: -0.5...0.5, format: "%+.2f")
                             if !recipe.profile.isMonochrome {
                                 recipeSlider("Saturation", value: $recipe.saturation, range: -1.0...0.5, format: "%+.2f")
@@ -203,7 +205,7 @@ struct SettingsView: View {
                             recipeSlider("Noise reduction", value: $recipe.noiseReduction, range: 0.0...1.0, format: "%.2f")
                             recipeSlider("Grain", value: $recipe.grain, range: 0.0...1.0, format: "%.2f")
                         } else {
-                            Text("G3.1 creative parameters are frozen to match the validated desktop reference (`\(colorProfile.g31ProfileID?.rawValue ?? "")`).")
+                            Text("The selected native profile is frozen. Only exposure trim is adjustable.")
                                 .font(.caption2).foregroundStyle(.secondary)
                         }
                         Button("Reset to \(colorProfile.rawValue) defaults") {
@@ -264,7 +266,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Processing")
                 } footer: {
-                    Text("G3.1 Native Metal (Beta) renders V2 Neutral, Documentary (provisional default), Classic and Character in Float32 linear Rec.2020. Wide (26mm, ISO ≤ 800) is provisionally qualified; Ultra Wide, Telephoto and ISO > 800 fall back to Engine 1.0 unless enabled above. Live Metal preview cues are lightweight approximations, not full-resolution G3.1 rendering.")
+                    Text("Native Metal renders G4 Natural, G4 Authentic, G4 Cinema, V2 Neutral, Documentary (provisional default), Classic and Character in Float32 linear Rec.2020. Wide (26mm, ISO ≤ 800) is provisionally qualified; Ultra Wide, Telephoto and ISO > 800 fall back to Engine 1.0 unless enabled above. G4 uses a neutral preview. The selected look is applied to the saved JPEG.")
                 }
 
                 observationSection

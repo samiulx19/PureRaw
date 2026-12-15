@@ -108,6 +108,7 @@ final class RawEngine {
         try? G31MetalRenderer()
     }()
 
+    private var g4Renderer: G4Metal?
     private lazy var g31DecodeContext: CIContext? = {
         guard let dev = metalRenderer?.device else { return nil }
         return CIContext(mtlDevice: dev, options: [
@@ -140,12 +141,11 @@ final class RawEngine {
             allowUnqualifiedG31: renderCtx.allowUnqualifiedG31
         )
 
-        if routing.useNativeG31, let profileID = recipe.profile.g31ProfileID {
+        if routing.useNativeG31 {
             if let renderer = metalRenderer, let decodeCtx = g31DecodeContext {
-                return try renderNativeG31(
+                return try renderNative(
                     dngData: dngData,
                     recipe: recipe,
-                    profileID: profileID,
                     iso: effectiveISO,
                     qualification: routing.qualification,
                     renderer: renderer,
@@ -199,11 +199,10 @@ final class RawEngine {
             if isCancelled?() == true { throw G31MetalError.cancelled }
             var rec = ProcessingRecipe.defaultRecipe(for: pid.colorProfile)
             rec.exposure = ev
-            let rendered = try executeG31TiledMetal(
+            let rendered = try executeNativeTiledMetal(
                 decoded: decoded,
                 dngData: dngData,
                 recipe: rec.clamped(),
-                profileID: pid,
                 iso: effectiveISO,
                 qualification: qual,
                 renderer: renderer,
@@ -281,10 +280,9 @@ final class RawEngine {
         )
     }
 
-    private func renderNativeG31(
+    private func renderNative(
         dngData: Data,
         recipe: ProcessingRecipe,
-        profileID: G31ProfileID,
         iso: Double,
         qualification: LensQualificationStatus,
         renderer: G31MetalRenderer,
@@ -299,11 +297,10 @@ final class RawEngine {
                     renderer.tilePool.purge()
                 }
             }
-            return try executeG31TiledMetal(
+            return try executeNativeTiledMetal(
                 decoded: decoded,
                 dngData: dngData,
                 recipe: recipe.clamped(),
-                profileID: profileID,
                 iso: iso,
                 qualification: qualification,
                 renderer: renderer,
@@ -313,11 +310,10 @@ final class RawEngine {
         }
     }
 
-    private func executeG31TiledMetal(
+    private func executeNativeTiledMetal(
         decoded: QualifiedDecodedRAW,
         dngData: Data,
         recipe: ProcessingRecipe,
-        profileID: G31ProfileID,
         iso: Double,
         qualification: LensQualificationStatus,
         renderer: G31MetalRenderer,
@@ -327,17 +323,36 @@ final class RawEngine {
     ) throws -> RenderedJPEG {
         let totalStart = ProcessInfo.processInfo.systemUptime
         trace?.recipeGain = Double(Float(pow(2.0, recipe.exposure)))
-        trace?.floorNegative = !profileID.isV2Neutral
+        let profileID = recipe.profile.g31ProfileID
+        let look = recipe.profile.g4Look
+        let name: String
+        let identifier: String
+        let digest: String
+        if let look {
+            if g4Renderer == nil { g4Renderer = try G4Metal(device: renderer.device) }
+            name = recipe.profile.rawValue
+            identifier = look.id
+            digest = look.hash
+        } else if let profileID {
+            name = profileID.displayName
+            identifier = profileID.rawValue
+            digest = profileID.frozenParametersSHA256
+        } else { throw CameraFailure("Invalid native profile.") }
+        var peak = Self.currentMemoryFootprintMB()
+        func sampleFootprint() {
+            if let value = Self.currentMemoryFootprintMB() { peak = max(peak ?? 0, value) }
+        }
+        trace?.floorNegative = profileID?.isV2Neutral != true
         let width = Int(decoded.extent.width)
         let height = Int(decoded.extent.height)
-        let profile = G31ProfileParameters.frozen(profileID)
+        let profile = profileID.map { G31ProfileParameters.frozen($0) }
         let clampedISO = min(25600.0, max(16.0, iso))
         let tileRows = 256
         let longEdge = max(width, height)
-        let halo = G31CPUEngine.requiredHalo(for: profile, longEdge: longEdge)
+        let halo = profile.map { G31CPUEngine.requiredHalo(for: $0, longEdge: longEdge) } ?? (2 * G4Metal.radius(longEdge))
         let maxStripH = min(height, tileRows + 2 * halo)
         let maxOutH = min(height, tileRows)
-        let needMicro = !profileID.isV2Neutral && profile.microcontrast.amount > 0.0
+        let needMicro = look != nil || (profileID?.isV2Neutral == false && (profile?.microcontrast.amount ?? 0) > 0)
 
         try renderer.tilePool.ensureAllocated(
             width: width,
@@ -410,22 +425,30 @@ final class RawEngine {
                 guard let gpuCmd = renderer.commandQueue.makeCommandBuffer() else {
                     throw G31MetalError.commandBufferFailed("Failed to allocate GPU compute command buffer.")
                 }
-                try renderer.encodeTile(
-                    commandBuffer: gpuCmd,
-                    profile: profile,
-                    width: width,
-                    stripH: stripH,
-                    outH: outH,
-                    fullHeight: height,
-                    rowStart: start,
-                    haloTop: start - lo,
-                    ev: recipe.exposure,
-                    iso: clampedISO,
-                    apply2DEffects: true,
-                    outputFloat: false,
-                    outputEncodedSRGB: true,
-                    clipCounterBuffer: clipBuf
-                )
+                if let look, let g4Renderer = self.g4Renderer {
+                    try g4Renderer.encode(gpuCmd, pool: renderer.tilePool, look: look,
+                        strip: stripH, rows: outH, top: start-lo, fullHeight: height,
+                        ev: recipe.exposure, iso: clampedISO, counters: clipBuf)
+                } else if let profile {
+                    try renderer.encodeTile(
+                        commandBuffer: gpuCmd,
+                        profile: profile,
+                        width: width,
+                        stripH: stripH,
+                        outH: outH,
+                        fullHeight: height,
+                        rowStart: start,
+                        haloTop: start - lo,
+                        ev: recipe.exposure,
+                        iso: clampedISO,
+                        apply2DEffects: true,
+                        outputFloat: false,
+                        outputEncodedSRGB: true,
+                        clipCounterBuffer: clipBuf
+                    )
+                } else {
+                    throw CameraFailure("No matching native profile.")
+                }
                 gpuCmd.commit()
                 gpuCmd.waitUntilCompleted()
                 if let err = gpuCmd.error {
@@ -440,6 +463,7 @@ final class RawEngine {
                     mipmapLevel: 0
                 )
                 gpuAccum += max(0, ProcessInfo.processInfo.systemUptime - tGpu0)
+                if look != nil { sampleFootprint() }
                 trace?.tile(inTex, start: start, rows: outH, halo: start - lo, decode: decCmd, develop: gpuCmd)
                 start = stop
             }
@@ -464,7 +488,7 @@ final class RawEngine {
             throw CameraFailure("Could not construct final sRGB CGImage from G3.1 Metal output.")
         }
 
-        let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.6.2 (\(profileID.displayName))")
+        let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.7.0 (\(name))")
         let jpegData = try encodeJPEG(cgImage: cgImage, metadata: metadata, quality: 0.95)
         let encodeSeconds = max(0, ProcessInfo.processInfo.systemUptime - tEnc0)
         let totalElapsed = max(0, ProcessInfo.processInfo.systemUptime - totalStart) + decoded.setupDurationSeconds
@@ -474,7 +498,8 @@ final class RawEngine {
         let hlPct = (Double(clipPtr[0]) / Double(totalPixels)) * 100.0
         let shPct = (Double(clipPtr[1]) / Double(totalPixels)) * 100.0
 
-        let diagnostics = RenderDiagnostics(
+        sampleFootprint()
+        var diagnostics = RenderDiagnostics(
             decoderVersion: decoded.selectedDecoder,
             workingColorSpace: Self.g31WorkingSpaceDescription,
             renderDurationSeconds: totalElapsed,
@@ -483,9 +508,9 @@ final class RawEngine {
             jpegByteCount: jpegData.count,
             extendedDynamicRangeAmount: decoded.appliedEDR,
             baselineExposureEV: decoded.appliedBaselineExp,
-            renderingEngine: "\(G31ColorMatrices.engineVersion) (Native Metal)",
-            profileID: profileID.rawValue,
-            profileParametersSHA256: profileID.frozenParametersSHA256,
+            renderingEngine: look == nil ? "\(G31ColorMatrices.engineVersion) (Native Metal)" : "PureRAW-Signature-G4 (Native Metal)",
+            profileID: identifier,
+            profileParametersSHA256: digest,
             lensQualificationStatus: qualification.rawValue,
             fallbackReason: nil,
             lensShadingReconciliation: Self.lensShadingReconciliationNote,
@@ -498,6 +523,7 @@ final class RawEngine {
             shadowClippedPercent: shPct,
             recipe: recipe
         )
+        if look != nil { diagnostics.sampledPeakFootprintMB = peak }
         let preview = ThumbnailCache.thumbnail(from: jpegData)
         return RenderedJPEG(data: jpegData, diagnostics: diagnostics, preview: preview)
     }
@@ -612,7 +638,7 @@ final class RawEngine {
             let gpuRenderSeconds = max(0, ProcessInfo.processInfo.systemUptime - renderStart)
 
             let encodeStart = ProcessInfo.processInfo.systemUptime
-            let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.6.2 (Engine 1.0 Legacy)")
+            let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.7.0 (Engine 1.0 Legacy)")
             let jpegData = try encodeJPEG(cgImage: cgImage, metadata: metadata, quality: 0.94)
             let encodeSeconds = max(0, ProcessInfo.processInfo.systemUptime - encodeStart)
             let elapsed = max(0, ProcessInfo.processInfo.systemUptime - start)
@@ -688,7 +714,7 @@ final class RawEngine {
         switch recipe.profile {
         case .neutral:
             return image
-        case .authentic, .documentary, .classic, .character:
+        case .authentic, .documentary, .classic, .character, .g4Natural, .g4Authentic, .g4Cinema:
             let matrix = CIFilter.colorMatrix()
             matrix.inputImage = image
             matrix.rVector = CIVector(x: 0.96, y: 0.03, z: 0.01, w: 0)
