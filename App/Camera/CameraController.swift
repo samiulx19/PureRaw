@@ -469,6 +469,8 @@ final class CameraController: ObservableObject {
                 throw CameraFailure("The camera could not establish a live photo connection. Retry after closing other camera apps.")
             }
             let probe = CapabilityReader.probeVideo(session: session, device: device)
+            try DeviceControls.configurePreviewToneMapping(device)
+            publishPreviewDeviceMetadataLocked(device)
             current.message = nil
             current.aeafLocked = false
             highlightController.reset()
@@ -535,8 +537,6 @@ final class CameraController: ObservableObject {
             session.addOutput(photos)
         }
         if photos.isAppleProRAWEnabled { photos.isAppleProRAWEnabled = false }
-        try DeviceControls.configurePreviewToneMapping(device)
-        publishPreviewDeviceMetadataLocked(device)
         applyPreviewRotationLocked()
     }
 

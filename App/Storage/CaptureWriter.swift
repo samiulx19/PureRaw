@@ -55,6 +55,9 @@ enum CaptureWriter {
                 let rendered = try engine.render(dngData: raw.data, recipe: options.recipe, context: renderCtx)
                 renderedJPEG = rendered
                 metadata.renderDiagnostics = rendered.diagnostics
+                if let monitor, let decoded = rendered.diagnostics.decodedSampleMeanLinearY {
+                    metadata.decodedMinusVideoSampleEV = MonitorLuma.delta(saved: decoded, preview: monitor.inputLinearY)
+                }
                 if let monitor, let jpeg = CIImage(data: rendered.data),
                    let mean = MonitorLuma.mean(jpeg, context: FlatRAW.context) {
                     metadata.jpegMeanLinearY = mean

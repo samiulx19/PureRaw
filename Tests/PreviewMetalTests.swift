@@ -33,7 +33,7 @@ final class PreviewMetalTests: XCTestCase {
             let tex: MTLTexture
             if preview {
                 tex = try gpu.encode(scene, mode:mode, iso:320, command:cmd)
-                XCTAssertEqual(tex.width,1440)
+                XCTAssertEqual(tex.width, scene.extent.width == 4032 ? 1440 : 1920)
                 XCTAssertEqual(tex.height,1080)
             } else {
                 tex = try gpu.develop(scene, size:full, mode:mode, iso:320, command:cmd)

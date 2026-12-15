@@ -233,6 +233,7 @@ struct RenderDiagnostics: Codable, Equatable {
     let gpuRenderDurationSeconds: Double?
     let encodeDurationSeconds: Double?
     var sampledPeakFootprintMB: Double? = nil
+    var decodedSampleMeanLinearY: Double? = nil
     let memoryFootprintMB: Double?
     let thermalStateAtRender: String?
     let highlightClippedPercent: Double?

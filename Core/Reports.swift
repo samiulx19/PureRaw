@@ -85,6 +85,7 @@ struct CaptureMetadata: Encodable {
     var deviceAtRequest: CameraReadings?
     var previewAtRequest: PreviewFrameTelemetry?
     var metalPreview: MonitorReading?
+    var decodedMinusVideoSampleEV: Double?
     var jpegMeanLinearY: Double?
     var jpegMinusPreviewEV: Double?
     var deliveredMinusPreviewExposureEV: Double?

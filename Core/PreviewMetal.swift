@@ -42,6 +42,7 @@ struct MonitorReading: Encodable {
     let engine: RenderingEngineMode
     let width, height: Int
     let iso, seconds, targetOffsetEV, zoom: Double
+    let inputLinearY: Double
     let meanLinearY: Double
 
     func matches(_ format: CaptureFormat, _ selection: RenderSelection) -> Bool {

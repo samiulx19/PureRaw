@@ -32,12 +32,13 @@ private final class MonitorWorker {
                     cmd.commit()
                     cmd.waitUntilCompleted()
                     if let error = cmd.error { throw error }
-                    guard let displayed = CIImage(mtlTexture: out, options: [.colorSpace: MonitorLuma.srgb]),
+                    guard let inputY = MonitorLuma.mean(image, context: pipeline.context),
+                          let displayed = CIImage(mtlTexture: out, options: [.colorSpace: MonitorLuma.srgb]),
                           let y = MonitorLuma.mean(displayed, context: pipeline.context) else { return }
                     analyzer.displayed(MonitorReading(stamp: stamp, format: format, recipe: selection.recipe,
                         engine: selection.engine, width: out.width, height: out.height, iso: readings.iso,
                         seconds: readings.seconds, targetOffsetEV: readings.exposureTargetOffset,
-                        zoom: readings.videoZoomFactor ?? 1, meanLinearY: y))
+                        zoom: readings.videoZoomFactor ?? 1, inputLinearY: inputY, meanLinearY: y))
                 } catch {
                     DispatchQueue.main.async { failure() }
                 }

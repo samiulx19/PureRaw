@@ -38,6 +38,7 @@ jobs:
         id: parity
         run: |
           log="$RUNNER_TEMP/swift-tests.log"
+          grep -E '^MONITOR |Executed [0-9]+ tests, with' "$log" | tail -10 >> "$GITHUB_STEP_SUMMARY" || true
           grep -E '^G4(RESULT|TRANSFER) ' "$log" >> "$GITHUB_STEP_SUMMARY" || true
           echo "result=$(grep -E '^G4(RESULT|TRANSFER) ' "$log" | cut -c 10- | paste -sd '|' -)" >> "$GITHUB_OUTPUT"
           grep -E 'G4ERROR|error:' "$log" | head -6 | while read -r message; do echo "::error::$message"; done || true

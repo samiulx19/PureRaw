@@ -356,6 +356,8 @@ final class RawEngine {
         clipPtr[0] = 0
         clipPtr[1] = 0
 
+        // Sample only completed strips. Reuse Phase 2A's sample when enabled.
+        var meter: LinearTileSampler? = trace == nil ? LinearTileSampler(width: width, height: height) : nil
         let bytesPerRow = width * 4
         var finalRGBA = Data(count: bytesPerRow * height)
         var decodeAccum = decoded.setupDurationSeconds
@@ -443,6 +445,7 @@ final class RawEngine {
                 )
                 gpuAccum += max(0, ProcessInfo.processInfo.systemUptime - tGpu0)
                 if look != nil { sampleFootprint() }
+                meter?.append(inTex, start: start, count: outH, haloTop: start - lo)
                 trace?.tile(inTex, start: start, rows: outH, halo: start - lo, decode: decCmd, develop: gpuCmd)
                 start = stop
             }
@@ -503,6 +506,13 @@ final class RawEngine {
             shadowClippedPercent: shPct,
             recipe: recipe
         )
+        if let rgb = meter?.rgb ?? trace?.linear?.rgb, rgb.count >= 3 {
+            var sum = 0.0
+            for i in stride(from: 0, to: rgb.count-2, by: 3) {
+                sum += 0.2627 * Double(rgb[i]) + 0.6780 * Double(rgb[i+1]) + 0.0593 * Double(rgb[i+2])
+            }
+            if sum.isFinite { diagnostics.decodedSampleMeanLinearY = sum / Double(rgb.count / 3) }
+        }
         if look != nil { diagnostics.sampledPeakFootprintMB = peak }
         let preview = ThumbnailCache.thumbnail(from: jpegData)
         return RenderedJPEG(data: jpegData, diagnostics: diagnostics, preview: preview)
