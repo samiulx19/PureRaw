@@ -124,6 +124,7 @@ final class CameraController: ObservableObject {
     private var lastHighlightApply: Double = 0
     private var lastMetricsPublish: Double = 0
     private var persistedLensType: String?
+    private var stillRotation = GravityRotation()
     private var currentRotationAngle: CGFloat = 90
     private var currentFallbackOrientation: AVCaptureVideoOrientation = .portrait
 
@@ -172,6 +173,12 @@ final class CameraController: ObservableObject {
         updateThermalState()
         current.metrics.availableStorageBytes = store.availableStorageBytes()
         state = current
+
+        levelMonitor.onGravity = { [weak self] x, y, timestamp in
+            self?.enqueue { camera in
+                camera.stillRotation.update(x: x, y: y, timestamp: timestamp)
+            }
+        }
 
         analyzer.onExposureMetrics = { [weak self] brightFraction, medianLuma in
             self?.enqueue { camera in
@@ -368,20 +375,11 @@ final class CameraController: ObservableObject {
             if angle != camera.currentRotationAngle { camera.resetEvidence() }
             camera.currentRotationAngle = angle
             camera.currentFallbackOrientation = fallback
-            camera.applyConnectionRotationLocked()
+            camera.applyPreviewRotationLocked()
         }
     }
 
-    private func applyConnectionRotationLocked() {
-        if let photoConn = photos.connection(with: .video) {
-            if #available(iOS 17.0, *) {
-                if photoConn.isVideoRotationAngleSupported(currentRotationAngle) {
-                    photoConn.videoRotationAngle = currentRotationAngle
-                }
-            } else if photoConn.isVideoOrientationSupported {
-                photoConn.videoOrientation = currentFallbackOrientation
-            }
-        }
+    private func applyPreviewRotationLocked() {
         analyzer.updateRotation(angle: currentRotationAngle, fallbackOrientation: currentFallbackOrientation)
     }
 
@@ -481,7 +479,7 @@ final class CameraController: ObservableObject {
             persistedLensType = lens.deviceType
             UserDefaults.standard.set(lens.deviceType, forKey: PrefKey.lensType)
             syncAnalyzerAttachment(device: device)
-            applyConnectionRotationLocked()
+            applyPreviewRotationLocked()
             refresh(lens, device: device, probe: probe)
             controlHistory.removeAll()
             resetEvidence()
@@ -541,7 +539,7 @@ final class CameraController: ObservableObject {
         if photos.isAppleProRAWEnabled { photos.isAppleProRAWEnabled = false }
         DeviceControls.configurePreviewToneMapping(device, reduceISPToneMapping: current.reduceISPToneMapping)
         publishPreviewDeviceMetadataLocked(device)
-        applyConnectionRotationLocked()
+        applyPreviewRotationLocked()
     }
 
     private func publishPreviewDeviceMetadataLocked(_ device: AVCaptureDevice) {
@@ -1005,13 +1003,34 @@ final class CameraController: ObservableObject {
             publish()
             return
         }
-        guard photos.connection(with: .video)?.isActive == true else {
+        guard let connection = photos.connection(with: .video), connection.isActive else {
             current.capturing = false
             setPhase(.failed("The photo connection is inactive. Retry to reopen the camera."))
             return
         }
 
-        applyConnectionRotationLocked()
+        // Only the still connection follows gravity. Preview and metering follow the UI.
+        let degrees = stillRotation.degrees(at: ProcessInfo.processInfo.systemUptime) ?? Int(currentRotationAngle)
+        let photoAngle: Double
+        if #available(iOS 17.0, *), connection.isVideoRotationAngleSupported(CGFloat(degrees)) {
+            connection.videoRotationAngle = CGFloat(degrees)
+            photoAngle = Double(connection.videoRotationAngle)
+        } else {
+            if connection.isVideoOrientationSupported {
+                switch degrees {
+                case 0: connection.videoOrientation = .landscapeRight
+                case 180: connection.videoOrientation = .landscapeLeft
+                case 270: connection.videoOrientation = .portraitUpsideDown
+                default: connection.videoOrientation = .portrait
+                }
+            }
+            switch connection.videoOrientation {
+            case .landscapeRight: photoAngle = 0
+            case .landscapeLeft: photoAngle = 180
+            case .portraitUpsideDown: photoAngle = 270
+            default: photoAngle = 90
+            }
+        }
         let captureStart = ProcessInfo.processInfo.systemUptime
         let settings = AVCapturePhotoSettings(rawPixelFormatType: type, rawFileType: .dng,
                                               processedFormat: nil, processedFileType: nil)
@@ -1027,7 +1046,7 @@ final class CameraController: ObservableObject {
             requestedManual: current.mode == .manual ? manualTargets : nil, hardware: readings,
             adjustingExposure: device.isAdjustingExposure,
             meteringXY: device.isExposurePointOfInterestSupported ? [Double(point.x), Double(point.y)] : nil,
-            locked: current.aeafLocked, rotationDegrees: Double(currentRotationAngle),
+            locked: current.aeafLocked, rotationDegrees: photoAngle,
             previewMode: current.previewMode, reduceISP: current.reduceISPToneMapping,
             requestedEngine: current.renderingEngine, overrideEnabled: current.allowUnqualifiedG31,
             recipe: options.recipe, destination: options.destination, format: options.format, logJSON: options.logJSON,

@@ -2,7 +2,7 @@ name: PureRAW unsigned iOS build
 
 on:
   push:
-    branches: [main, milestone/v0.2, milestone/v0.3, milestone/v0.4, milestone/v0.5, integration/g3.1-phase1, milestone/v0.6.0-native-g3.1, codex/v0.6.1-phase2a-diagnostics]
+    branches: [main, milestone/v0.2, milestone/v0.3, milestone/v0.4, milestone/v0.5, integration/g3.1-phase1, milestone/v0.6.0-native-g3.1, codex/v0.6.1-phase2a-diagnostics, codex/v0.6.2-shadow-orientation]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -28,7 +28,10 @@ jobs:
           xcodegen --version
 
       - name: Test format selection, reports and file persistence
-        run: swift test
+        run: |
+          set -o pipefail
+          swift test 2>&1 | tee "$RUNNER_TEMP/swift-tests.log"
+          grep -F 'Phase 2A U8 observation parity passed' "$RUNNER_TEMP/swift-tests.log"
 
       - name: Generate project and compile for iPhone
         run: |
@@ -48,13 +51,13 @@ jobs:
         run: |
           bash scripts/package-ipa.sh \
             build/DerivedData/Build/Products/Release-iphoneos/PureRAW.app \
-            build/PureRAW-V0.6.1-Phase2A-unsigned.ipa
-          shasum -a 256 build/PureRAW-V0.6.1-Phase2A-unsigned.ipa >> "$GITHUB_STEP_SUMMARY"
+            build/PureRAW-V0.6.2-unsigned.ipa
+          shasum -a 256 build/PureRAW-V0.6.2-unsigned.ipa >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload IPA
         uses: actions/upload-artifact@v7
         with:
-          name: PureRAW-V0.6.1-Phase2A-unsigned-arm64
-          path: build/PureRAW-V0.6.1-Phase2A-unsigned.ipa
+          name: PureRAW-V0.6.2-unsigned-arm64
+          path: build/PureRAW-V0.6.2-unsigned.ipa
           if-no-files-found: error
           compression-level: 0

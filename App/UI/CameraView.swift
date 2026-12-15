@@ -145,17 +145,19 @@ struct CameraView: View {
             camera.setActive(scenePhase == .active)
             camera.updateAnalysis(currentAnalysisSettings)
             camera.levelMonitor.hapticsEnabled = hapticsEnabled
-            camera.levelMonitor.setActive(levelEnabled && scenePhase == .active)
+            camera.levelMonitor.setActive(scenePhase == .active, levelEnabled: levelEnabled)
         }
+        .onDisappear { camera.levelMonitor.setActive(false, levelEnabled: false) }
         .onChange(of: scenePhase) { phase in
+            if phase == .active { syncOrientation() }
             camera.setActive(phase == .active)
-            camera.levelMonitor.setActive(levelEnabled && phase == .active)
+            camera.levelMonitor.setActive(phase == .active, levelEnabled: levelEnabled)
         }
         .onChange(of: currentAnalysisSettings) { updated in
             camera.updateAnalysis(updated)
         }
         .onChange(of: levelEnabled) { enabled in
-            camera.levelMonitor.setActive(enabled && scenePhase == .active)
+            camera.levelMonitor.setActive(scenePhase == .active, levelEnabled: enabled)
         }
         .onChange(of: hapticsEnabled) { enabled in
             camera.levelMonitor.hapticsEnabled = enabled
