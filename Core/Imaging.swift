@@ -234,6 +234,13 @@ struct RenderDiagnostics: Codable, Equatable {
     let encodeDurationSeconds: Double?
     var sampledPeakFootprintMB: Double? = nil
     var decodedSampleMeanLinearY: Double? = nil
+    var lensDeviceType: String? = nil
+    var textureNoiseMode: String? = nil
+    var appliedColorNoiseReduction: Double? = nil
+    var appliedLuminanceNoiseReduction: Double? = nil
+    var chromaBilateralStrength: Double? = nil
+    var filmicMicroGrainAmount: Double? = nil
+    var opticalFalloffStops: Double? = nil
     let memoryFootprintMB: Double?
     let thermalStateAtRender: String?
     let highlightClippedPercent: Double?

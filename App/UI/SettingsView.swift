@@ -65,7 +65,7 @@ struct SettingsView: View {
                 }
             }
         } header: {
-            Text("Observation · 0.8.0")
+            Text("Observation · 0.8.5")
         } footer: {
             Text("Off at launch. While on, every capture also saves the original DNG, JSON, available JPEG and sampled preview in Files → PureRAW → Diagnostics → Phase2A, even for JPEG or Photos only. These private copies remain until you delete them in Files. Use RAW+JPEG for complete evidence. Replay is optional and can warm the phone.")
         }
@@ -165,7 +165,21 @@ struct SettingsView: View {
                     }
 
                     if selection.engine.isNative {
-                        Toggle("Allow G4 / G3.1 on Ultra Wide / Tele / ISO > 800", isOn: Binding(
+                        Picker("Texture & Noise", selection: Binding(
+                            get: { camera.state.textureNoiseMode },
+                            set: { camera.setTextureNoiseMode($0) }
+                        )) {
+                            ForEach(TextureNoiseMode.allCases) { m in Text(m.rawValue).tag(m) }
+                        }
+
+                        if selection.engine == .g4NativeMetal {
+                            Toggle("Restrict G4 to Wide (26mm) only", isOn: Binding(
+                                get: { camera.state.restrictG4ToWideOnly },
+                                set: { camera.setRestrictG4ToWideOnly($0) }
+                            ))
+                        }
+
+                        Toggle("Allow native Metal above ISO 800 / restricted lenses", isOn: Binding(
                             get: { camera.state.allowUnqualifiedG31 },
                             set: { camera.setAllowUnqualifiedG31($0) }
                         ))
@@ -261,7 +275,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Processing")
                 } footer: {
-                    Text("Native Metal renders G4 Natural, G4 Authentic, G4 Cinema, V2 Neutral, Documentary (provisional default), Classic and Character in Float32 linear Rec.2020. Wide (26mm, ISO ≤ 800) is provisionally qualified; Ultra Wide, Telephoto and ISO > 800 fall back to Engine 1.0 unless enabled above. G4 uses a neutral preview. The selected look is applied to the saved JPEG.")
+                    Text("G4 Native Metal qualifies 13mm Ultra Wide, 26mm Wide, and 52mm Telephoto up to ISO 800 (unless restricted to Wide-only above). \(camera.state.textureNoiseMode.rawValue): \(camera.state.textureNoiseMode.shortDescription) Frozen G4 LUTs and color science remain untouched.")
                 }
 
                 observationSection
@@ -345,6 +359,12 @@ struct SettingsView: View {
                     if let last = camera.state.lastCapture?.record.renderDiagnostics {
                         LabeledContent("Last capture engine", value: last.renderingEngine ?? "Unknown")
                         LabeledContent("Last JPEG profile", value: last.profileID ?? "Unknown")
+                        if let tex = last.textureNoiseMode {
+                            LabeledContent("Last texture mode", value: tex)
+                        }
+                        if let cnr = last.appliedColorNoiseReduction, let lnr = last.appliedLuminanceNoiseReduction {
+                            LabeledContent("Last NR (Chroma / Luma)", value: String(format: "%.2f / %.2f", cnr, lnr))
+                        }
                         if let reason = last.fallbackReason { Text(reason).foregroundStyle(.orange) }
                     }
                     LabeledContent("Indexed captures", value: "\(camera.state.library.count)")

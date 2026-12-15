@@ -34,6 +34,8 @@ struct CameraState {
     var evidenceStatus: String?
     var exposureStrategy: ExposureStrategy = .standard
     var previewMode: PreviewPipelineMode = .exposureAwareMetal
+    var textureNoiseMode: TextureNoiseMode = .leicaOrganic
+    var restrictG4ToWideOnly: Bool = false
     var allowUnqualifiedG31: Bool = false
     var userBiasEV: Double = 0
     var adaptiveEV: Double = 0
@@ -138,6 +140,8 @@ final class CameraController: ObservableObject {
         static let lensType = "lastLensDeviceType"
         static let exposureStrategy = "exposureStrategy"
         static let previewMode = "previewPipelineMode"
+        static let textureNoiseMode = "textureNoiseMode"
+        static let restrictG4ToWideOnly = "restrictG4ToWideOnly"
         static let allowUnqualifiedG31 = "allowUnqualifiedG31"
         static let manualKelvin = "persistedManualKelvin"
     }
@@ -159,6 +163,13 @@ final class CameraController: ObservableObject {
             current.previewMode = restoredPreview
         }
         rendering.persist(defaults)
+        if let rawTex = defaults.string(forKey: PrefKey.textureNoiseMode),
+           let restoredTex = TextureNoiseMode(rawValue: rawTex) {
+            current.textureNoiseMode = restoredTex
+        }
+        if defaults.object(forKey: PrefKey.restrictG4ToWideOnly) != nil {
+            current.restrictG4ToWideOnly = defaults.bool(forKey: PrefKey.restrictG4ToWideOnly)
+        }
         if defaults.object(forKey: PrefKey.allowUnqualifiedG31) != nil {
             current.allowUnqualifiedG31 = defaults.bool(forKey: PrefKey.allowUnqualifiedG31)
         }
@@ -583,6 +594,24 @@ final class CameraController: ObservableObject {
             guard camera.current.allowUnqualifiedG31 != enabled else { return }
             camera.current.allowUnqualifiedG31 = enabled
             UserDefaults.standard.set(enabled, forKey: PrefKey.allowUnqualifiedG31)
+            camera.publish()
+        }
+    }
+
+    func setTextureNoiseMode(_ mode: TextureNoiseMode) {
+        enqueue { camera in
+            guard camera.current.textureNoiseMode != mode else { return }
+            camera.current.textureNoiseMode = mode
+            UserDefaults.standard.set(mode.rawValue, forKey: PrefKey.textureNoiseMode)
+            camera.publish()
+        }
+    }
+
+    func setRestrictG4ToWideOnly(_ enabled: Bool) {
+        enqueue { camera in
+            guard camera.current.restrictG4ToWideOnly != enabled else { return }
+            camera.current.restrictG4ToWideOnly = enabled
+            UserDefaults.standard.set(enabled, forKey: PrefKey.restrictG4ToWideOnly)
             camera.publish()
         }
     }
@@ -1054,13 +1083,18 @@ final class CameraController: ObservableObject {
                     camera.queueGate.begin()
                     camera.current.processingCount = camera.queueGate.inFlight
                     camera.current.metrics.processingQueueDepth = camera.queueGate.inFlight
-                    // The in-flight request owns the engine and qualification override.
+                    // The in-flight request owns the engine, texture mode, and qualification overrides.
                     let delivered = ProcessInfo.processInfo.systemUptime
                     let allowUnqual = request.overrideEnabled
+                    let texMode = camera.current.textureNoiseMode
+                    let restrictWide = camera.current.restrictG4ToWideOnly
                     camera.processingQueue.async {
                         let outcome = CaptureWriter.processAndSave(
                             raw, options: options, engine: camera.engine, store: camera.store,
-                            allowUnqualifiedG31: allowUnqual, observation: observation, delivered: delivered, monitor: monitor
+                            allowUnqualifiedG31: allowUnqual,
+                            restrictG4ToWideOnly: restrictWide,
+                            textureMode: texMode,
+                            observation: observation, delivered: delivered, monitor: monitor
                         )
                         camera.enqueue { controller in
                             controller.queueGate.end()
@@ -1351,6 +1385,7 @@ final class CameraController: ObservableObject {
             let engineMode = selection.engine
             let recipe = selection.recipe
             let allowUnqual = camera.current.allowUnqualifiedG31
+            let texMode = camera.current.textureNoiseMode
             camera.publish()
 
             camera.processingQueue.async {
@@ -1366,7 +1401,9 @@ final class CameraController: ObservableObject {
                         engineMode: engineMode,
                         lensDeviceType: G31QualificationPolicy.wideDeviceType,
                         captureISO: nil,
-                        allowUnqualifiedG31: allowUnqual || engineMode.isNative
+                        allowUnqualifiedG31: allowUnqual || engineMode.isNative,
+                        restrictG4ToWideOnly: false,
+                        textureMode: texMode
                     )
                     let rendered = try camera.engine.render(dngData: data, recipe: recipe, context: renderCtx)
                     let saved = try camera.store.saveRenderedImport(

@@ -75,6 +75,8 @@ struct RenderContext {
     var lensDeviceType: String? = G31QualificationPolicy.wideDeviceType
     var captureISO: Double? = nil
     var allowUnqualifiedG31: Bool = false
+    var restrictG4ToWideOnly: Bool = false
+    var textureMode: TextureNoiseMode = .leicaOrganic
     var isCancelled: (() -> Bool)? = nil
     var observation: RenderObservation? = nil
 }
@@ -108,6 +110,7 @@ final class RawEngine {
     }()
 
     private var g4Renderer: G4Metal?
+    private var leicaTexture: LeicaTextureMetal?
     private lazy var nativeDecodeContext: CIContext? = {
         guard let dev = metalRenderer?.device else { return nil }
         return NativeLinearPipeline.context(dev)
@@ -115,6 +118,7 @@ final class RawEngine {
 
     func purgeGPUPool() {
         metalRenderer?.tilePool.purge()
+        leicaTexture?.purge()
     }
 
     // MARK: - Primary Entrypoint with Explicit Qualification Routing
@@ -132,16 +136,24 @@ final class RawEngine {
             profile: recipe.profile,
             lensDeviceType: renderCtx.lensDeviceType,
             iso: effectiveISO,
-            allowUnqualifiedG31: renderCtx.allowUnqualifiedG31
+            allowUnqualifiedG31: renderCtx.allowUnqualifiedG31,
+            restrictG4ToWideOnly: renderCtx.restrictG4ToWideOnly
         )
 
         if let target = routing.native {
             if let renderer = metalRenderer, let decodeCtx = nativeDecodeContext {
+                let texturePlan = TextureNoisePlan.resolve(
+                    mode: renderCtx.textureMode,
+                    iso: effectiveISO,
+                    profile: recipe.profile
+                )
                 return try renderNative(
                     target: target,
                     dngData: dngData,
                     recipe: recipe,
                     iso: effectiveISO,
+                    lensDeviceType: renderCtx.lensDeviceType,
+                    texturePlan: texturePlan,
                     qualification: routing.qualification,
                     renderer: renderer,
                     decodeContext: decodeCtx,
@@ -185,7 +197,7 @@ final class RawEngine {
         let qual = G31QualificationPolicy.evaluate(lensDeviceType: lensDeviceType, iso: effectiveISO)
         defer { renderer.tilePool.purge() }
 
-        let decoded = try prepareQualifiedRAWFilter(dngData: dngData, target: .g31(.neutral))
+        let decoded = try prepareQualifiedRAWFilter(dngData: dngData, target: .g31(.neutral), texturePlan: nil)
         let ordered: [G31ProfileID] = [.neutral, .documentary, .classic, .character]
         var results: [(profile: G31ProfileID, rendered: RenderedJPEG)] = []
         results.reserveCapacity(4)
@@ -200,6 +212,8 @@ final class RawEngine {
                 dngData: dngData,
                 recipe: rec.clamped(),
                 iso: effectiveISO,
+                lensDeviceType: lensDeviceType,
+                texturePlan: TextureNoisePlan.resolve(mode: .pureUnfiltered, iso: effectiveISO, profile: pid.colorProfile),
                 qualification: qual,
                 renderer: renderer,
                 decodeContext: decodeCtx,
@@ -220,10 +234,17 @@ final class RawEngine {
         let appliedBaselineExp: Double
         let lensCorrectionEnabled: Bool
         let decoderEV: Float
+        let appliedColorNR: Double
+        let appliedLumaNR: Double
         let setupDurationSeconds: Double
     }
 
-    private func prepareQualifiedRAWFilter(dngData: Data, target: NativeProfile, trace: RenderObservation? = nil) throws -> QualifiedDecodedRAW {
+    private func prepareQualifiedRAWFilter(
+        dngData: Data,
+        target: NativeProfile,
+        texturePlan: TextureNoisePlan?,
+        trace: RenderObservation? = nil
+    ) throws -> QualifiedDecodedRAW {
         let t0 = ProcessInfo.processInfo.systemUptime
         guard let rawFilter = CIRAWFilter(imageData: dngData, identifierHint: AVFileType.dng.rawValue) else {
             throw CameraFailure("CIRAWFilter could not decode the Bayer DNG data.")
@@ -231,7 +252,7 @@ final class RawEngine {
 
         // Explicitly avoid Apple's RAW 9 CoreML decoder on iOS 27; select highest supported pre-9 decoder.
         trace?.defaults = (rawFilter.exposure, rawFilter.baselineExposure, rawFilter.decoderVersion.rawValue)
-        let selectedDecoder = NativeLinearPipeline.configure(rawFilter, for: target)
+        let selectedDecoder = NativeLinearPipeline.configure(rawFilter, for: target, texturePlan: texturePlan)
 
         guard let image = rawFilter.outputImage else {
             throw CameraFailure("RAW decoder produced no image.")
@@ -250,6 +271,8 @@ final class RawEngine {
             appliedBaselineExp: Double(rawFilter.baselineExposure),
             lensCorrectionEnabled: rawFilter.isLensCorrectionEnabled,
             decoderEV: rawFilter.exposure,
+            appliedColorNR: Double(rawFilter.colorNoiseReductionAmount),
+            appliedLumaNR: Double(rawFilter.luminanceNoiseReductionAmount),
             setupDurationSeconds: elapsed
         )
     }
@@ -259,6 +282,8 @@ final class RawEngine {
         dngData: Data,
         recipe: ProcessingRecipe,
         iso: Double,
+        lensDeviceType: String?,
+        texturePlan: TextureNoisePlan,
         qualification: LensQualificationStatus,
         renderer: G31MetalRenderer,
         decodeContext: CIContext,
@@ -266,10 +291,11 @@ final class RawEngine {
         trace: RenderObservation? = nil
     ) throws -> RenderedJPEG {
         return try autoreleasepool {
-            let decoded = try prepareQualifiedRAWFilter(dngData: dngData, target: target, trace: trace)
+            let decoded = try prepareQualifiedRAWFilter(dngData: dngData, target: target, texturePlan: texturePlan, trace: trace)
             defer {
                 if ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical {
                     renderer.tilePool.purge()
+                    leicaTexture?.purge()
                 }
             }
             return try executeNativeTiledMetal(
@@ -278,6 +304,8 @@ final class RawEngine {
                 dngData: dngData,
                 recipe: recipe.clamped(),
                 iso: iso,
+                lensDeviceType: lensDeviceType,
+                texturePlan: texturePlan,
                 qualification: qualification,
                 renderer: renderer,
                 decodeContext: decodeContext,
@@ -292,6 +320,8 @@ final class RawEngine {
         dngData: Data,
         recipe: ProcessingRecipe,
         iso: Double,
+        lensDeviceType: String?,
+        texturePlan: TextureNoisePlan,
         qualification: LensQualificationStatus,
         renderer: G31MetalRenderer,
         decodeContext: CIContext,
@@ -331,7 +361,11 @@ final class RawEngine {
         let clampedISO = min(25600.0, max(16.0, iso))
         let tileRows = 256
         let longEdge = max(width, height)
-        let halo = profile.map { G31CPUEngine.requiredHalo(for: $0, longEdge: longEdge) } ?? (2 * G4Metal.radius(longEdge))
+        let baseHalo = profile.map { G31CPUEngine.requiredHalo(for: $0, longEdge: longEdge) } ?? (2 * G4Metal.radius(longEdge))
+        let halo = max(baseHalo, texturePlan.needsMetalPass ? 2 : 0)
+        if texturePlan.needsMetalPass && leicaTexture == nil {
+            leicaTexture = try LeicaTextureMetal(device: renderer.device)
+        }
         let maxStripH = min(height, tileRows + 2 * halo)
         let maxOutH = min(height, tileRows)
         let needMicro = look != nil || (profileID?.isV2Neutral == false && (profile?.microcontrast.amount ?? 0) > 0)
@@ -401,10 +435,21 @@ final class RawEngine {
                 }
                 decodeAccum += max(0, ProcessInfo.processInfo.systemUptime - tDec0)
 
-                // 2. Run native Guided-Filter microcontrast + fused creative kernel on GPU.
+                // 2. Run optional V0.8.5 Leica Organic chroma-bilateral & polish pass, then frozen native creative kernel on GPU.
                 let tGpu0 = ProcessInfo.processInfo.systemUptime
                 guard let gpuCmd = renderer.commandQueue.makeCommandBuffer() else {
                     throw G31MetalError.commandBufferFailed("Failed to allocate GPU compute command buffer.")
+                }
+                if texturePlan.needsMetalPass, let leica = self.leicaTexture {
+                    try leica.encodeInPlace(
+                        commandBuffer: gpuCmd,
+                        inRec2020: inTex,
+                        stripHeight: stripH,
+                        fullWidth: width,
+                        fullHeight: height,
+                        stripTopRow: lo,
+                        plan: texturePlan
+                    )
                 }
                 if let look, let g4Renderer = self.g4Renderer {
                     try g4Renderer.encode(gpuCmd, pool: renderer.tilePool, look: look,
@@ -470,7 +515,7 @@ final class RawEngine {
             throw CameraFailure("Could not construct final sRGB CGImage from native Metal output.")
         }
 
-        let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.8.0 (\(name))")
+        let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.8.5 (\(name))")
         let jpegData = try encodeJPEG(cgImage: cgImage, metadata: metadata, quality: 0.95)
         let encodeSeconds = max(0, ProcessInfo.processInfo.systemUptime - tEnc0)
         let totalElapsed = max(0, ProcessInfo.processInfo.systemUptime - totalStart) + decoded.setupDurationSeconds
@@ -514,6 +559,13 @@ final class RawEngine {
             if sum.isFinite { diagnostics.decodedSampleMeanLinearY = sum / Double(rgb.count / 3) }
         }
         if look != nil { diagnostics.sampledPeakFootprintMB = peak }
+        diagnostics.lensDeviceType = lensDeviceType
+        diagnostics.textureNoiseMode = texturePlan.mode.rawValue
+        diagnostics.appliedColorNoiseReduction = decoded.appliedColorNR
+        diagnostics.appliedLuminanceNoiseReduction = decoded.appliedLumaNR
+        diagnostics.chromaBilateralStrength = Double(texturePlan.chromaBilateralStrength)
+        diagnostics.filmicMicroGrainAmount = Double(texturePlan.microGrainAmount)
+        diagnostics.opticalFalloffStops = Double(texturePlan.opticalFalloffStops)
         let preview = ThumbnailCache.thumbnail(from: jpegData)
         return RenderedJPEG(data: jpegData, diagnostics: diagnostics, preview: preview)
     }

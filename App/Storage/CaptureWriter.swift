@@ -30,7 +30,10 @@ enum CaptureWriter {
     // Processing / file queue only. Preserves original DNG bytes and retains recovery DNG if JPEG rendering fails.
     static func processAndSave(_ raw: CapturedRAW, options: SaveOptions, engine: RawEngine,
                                store: CaptureStore,
-                               allowUnqualifiedG31: Bool = false, observation: CaptureObservation? = nil,
+                               allowUnqualifiedG31: Bool = false,
+                               restrictG4ToWideOnly: Bool = false,
+                               textureMode: TextureNoiseMode = .leicaOrganic,
+                               observation: CaptureObservation? = nil,
                                delivered: Double, monitor: MonitorReading? = nil) -> (shot: SavedShot, thumbnail: UIImage?, record: CaptureRecord, failed: Bool) {
         let engineMode = options.selection.engine
         let started = ProcessInfo.processInfo.systemUptime
@@ -50,7 +53,10 @@ enum CaptureWriter {
                     engineMode: engineMode,
                     lensDeviceType: metadata.lens.deviceType,
                     captureISO: metadata.isoSpeedRatings?.first ?? metadata.deviceAtRequest?.iso,
-                    allowUnqualifiedG31: allowUnqualifiedG31, observation: observation?.render
+                    allowUnqualifiedG31: allowUnqualifiedG31,
+                    restrictG4ToWideOnly: restrictG4ToWideOnly,
+                    textureMode: textureMode,
+                    observation: observation?.render
                 )
                 let rendered = try engine.render(dngData: raw.data, recipe: options.recipe, context: renderCtx)
                 renderedJPEG = rendered
@@ -206,7 +212,10 @@ enum CaptureWriter {
                 if jpegPayload != nil {
                     shot.replay = ObservationReplay(folder: folder, recipe: options.recipe, mode: engineMode,
                         lens: metadata.lens.deviceType, iso: metadata.isoSpeedRatings?.first ?? metadata.deviceAtRequest?.iso,
-                        overrideEnabled: allowUnqualifiedG31, dngHash: originalHash)
+                        overrideEnabled: allowUnqualifiedG31,
+                        restrictG4ToWideOnly: restrictG4ToWideOnly,
+                        textureMode: textureMode,
+                        dngHash: originalHash)
                 }
                 let totalMS = (ProcessInfo.processInfo.systemUptime - exportStart) * 1000
                 let preview = observation.preview.rejection ?? "matched"

@@ -9,6 +9,8 @@ struct ObservationReplay {
     let lens: String
     let iso: Double?
     let overrideEnabled: Bool
+    var restrictG4ToWideOnly: Bool = false
+    var textureMode: TextureNoiseMode = .leicaOrganic
     let dngHash: String
 
     struct Pass: Encodable {
@@ -46,7 +48,10 @@ struct ObservationReplay {
             let pass = try autoreleasepool { () throws -> Pass in
                 let tap = tapped ? RenderObservation() : nil
                 let context = RenderContext(engineMode: mode, lensDeviceType: lens, captureISO: iso,
-                                            allowUnqualifiedG31: overrideEnabled, observation: tap)
+                                            allowUnqualifiedG31: overrideEnabled,
+                                            restrictG4ToWideOnly: restrictG4ToWideOnly,
+                                            textureMode: textureMode,
+                                            observation: tap)
                 let start = ProcessInfo.processInfo.systemUptime
                 let result = try engine.render(dngData: source, recipe: recipe, context: context)
                 let wall = (ProcessInfo.processInfo.systemUptime - start) * 1000

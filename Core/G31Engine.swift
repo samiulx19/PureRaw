@@ -221,21 +221,34 @@ struct G31ProfileParameters: Equatable {
 
 enum LensQualificationStatus: String, Codable, Equatable {
     case provisionallyQualifiedWide = "provisionally_qualified_wide"
+    case provisionallyQualifiedUltraWide = "provisionally_qualified_ultrawide"
+    case provisionallyQualifiedTelephoto = "provisionally_qualified_telephoto"
     case unqualifiedUltraWide = "unqualified_ultrawide"
     case unqualifiedTelephoto = "unqualified_telephoto"
     case unqualifiedHighISO = "unqualified_high_iso"
     case unqualifiedUnknownLens = "unqualified_unknown_lens"
 
-    var isProvisionallyQualified: Bool { self == .provisionallyQualifiedWide }
+    var isProvisionallyQualified: Bool {
+        switch self {
+        case .provisionallyQualifiedWide, .provisionallyQualifiedUltraWide, .provisionallyQualifiedTelephoto:
+            return true
+        default:
+            return false
+        }
+    }
 
     var humanDescription: String {
         switch self {
         case .provisionallyQualifiedWide:
-            return "Provisionally qualified (Wide 26mm, ISO ≤ 800; verified on 2 physical iPhone 12 Pro captures)"
+            return "Provisionally qualified (Wide 26mm, ISO ≤ 800)"
+        case .provisionallyQualifiedUltraWide:
+            return "Provisionally qualified for G4 Multi-Lens (Ultra Wide 13mm, ISO ≤ 800)"
+        case .provisionallyQualifiedTelephoto:
+            return "Provisionally qualified for G4 Multi-Lens (Telephoto 52mm, ISO ≤ 800)"
         case .unqualifiedUltraWide:
-            return "Unqualified lens (Ultra Wide 13mm not yet decoder-qualified)"
+            return "Unqualified lens (Ultra Wide 13mm restricted or G3.1 Wide-only)"
         case .unqualifiedTelephoto:
-            return "Unqualified lens (Telephoto 52mm not yet decoder-qualified)"
+            return "Unqualified lens (Telephoto 52mm restricted or G3.1 Wide-only)"
         case .unqualifiedHighISO:
             return "Unqualified high-ISO capture (ISO > 800 not yet decoder-qualified)"
         case .unqualifiedUnknownLens:
@@ -257,15 +270,29 @@ enum G31QualificationPolicy {
     static let ultraWideDeviceType = "AVCaptureDeviceTypeBuiltInUltraWideCamera"
     static let telephotoDeviceType = "AVCaptureDeviceTypeBuiltInTelephotoCamera"
 
+    /// Legacy Wide-only evaluation preserved for G3.1 and existing tests.
     static func evaluate(lensDeviceType: String?, iso: Double?) -> LensQualificationStatus {
+        evaluate(lensDeviceType: lensDeviceType, iso: iso, multiLensEnabled: false)
+    }
+
+    /// Multi-lens evaluation: when `multiLensEnabled` is true (G4 Metal default), 13mm Ultra Wide,
+    /// 26mm Wide, and 52mm Telephoto all qualify natively when ISO <= 800.
+    static func evaluate(lensDeviceType: String?, iso: Double?, multiLensEnabled: Bool) -> LensQualificationStatus {
         guard let dev = lensDeviceType else { return .unqualifiedUnknownLens }
-        if dev == ultraWideDeviceType { return .unqualifiedUltraWide }
-        if dev == telephotoDeviceType { return .unqualifiedTelephoto }
-        guard dev == wideDeviceType else { return .unqualifiedUnknownLens }
-        if let iso, iso.isFinite, iso > maxQualifiedISO {
-            return .unqualifiedHighISO
+        let highISO = (iso != nil && iso!.isFinite && iso! > maxQualifiedISO)
+
+        if dev == wideDeviceType {
+            return highISO ? .unqualifiedHighISO : .provisionallyQualifiedWide
         }
-        return .provisionallyQualifiedWide
+        if dev == ultraWideDeviceType {
+            guard multiLensEnabled else { return .unqualifiedUltraWide }
+            return highISO ? .unqualifiedHighISO : .provisionallyQualifiedUltraWide
+        }
+        if dev == telephotoDeviceType {
+            guard multiLensEnabled else { return .unqualifiedTelephoto }
+            return highISO ? .unqualifiedHighISO : .provisionallyQualifiedTelephoto
+        }
+        return .unqualifiedUnknownLens
     }
 
     static func route(
@@ -273,9 +300,11 @@ enum G31QualificationPolicy {
         profile: ColorProfile,
         lensDeviceType: String?,
         iso: Double?,
-        allowUnqualifiedG31: Bool
+        allowUnqualifiedG31: Bool,
+        restrictG4ToWideOnly: Bool = false
     ) -> EngineRoutingDecision {
-        let qual = evaluate(lensDeviceType: lensDeviceType, iso: iso)
+        let multiLens = (requestedMode == .g4NativeMetal && !restrictG4ToWideOnly)
+        let qual = evaluate(lensDeviceType: lensDeviceType, iso: iso, multiLensEnabled: multiLens)
         guard requestedMode.isNative else {
             return EngineRoutingDecision(native: nil, qualification: qual, fallbackReason: nil)
         }

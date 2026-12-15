@@ -24,7 +24,7 @@ enum NativeLinearPipeline {
     }
 
     @discardableResult
-    static func configure(_ rawFilter: CIRAWFilter, for target: NativeProfile) -> String {
+    static func configure(_ rawFilter: CIRAWFilter, for target: NativeProfile, texturePlan: TextureNoisePlan? = nil) -> String {
         let supported = rawFilter.supportedDecoderVersions
         let selectedDecoder: String
         if let chosenRaw = RawDecoderPolicy.selectPreVersion9(from: supported.map(\.rawValue)),
@@ -35,9 +35,10 @@ enum NativeLinearPipeline {
             selectedDecoder = rawFilter.decoderVersion.rawValue
         }
 
-        // Qualified V0.5.2 linear Rec.2020/D65 configuration (zero double-processing):
-        // - boost=0, shadowBoost=0, localToneMap=0, sharpness=0, NR=0, gamutMapping=false
+        // Qualified linear Rec.2020/D65 configuration (zero double-processing, zero artificial sharpening):
+        // - boost=0, shadowBoost=0, localToneMap=0, sharpness=0, detail=0, contrast=0, gamutMapping=false
         // - extendedDynamicRangeAmount=1.0 preserves full linear highlight headroom above 1.0
+        // - V0.8.5 ISO-adaptive chroma vs luminance NR applied cleanly when texturePlan != nil (0.0 in Pure Unfiltered / default).
         rawFilter.isDraftModeEnabled = false
         rawFilter.scaleFactor = 1.0
         rawFilter.boostAmount = 0.0
@@ -45,8 +46,10 @@ enum NativeLinearPipeline {
         rawFilter.localToneMapAmount = 0.0
         rawFilter.sharpnessAmount = 0.0
         rawFilter.moireReductionAmount = 0.0
-        rawFilter.luminanceNoiseReductionAmount = 0.0
-        rawFilter.colorNoiseReductionAmount = 0.0
+        if rawFilter.isDetailSupported { rawFilter.detailAmount = 0.0 }
+        if rawFilter.isContrastSupported { rawFilter.contrastAmount = 0.0 }
+        rawFilter.luminanceNoiseReductionAmount = rawFilter.isLuminanceNoiseReductionSupported ? (texturePlan?.decoderLumaNR ?? 0.0) : 0.0
+        rawFilter.colorNoiseReductionAmount = rawFilter.isColorNoiseReductionSupported ? (texturePlan?.decoderColorNR ?? 0.0) : 0.0
         rawFilter.shadowBias = 0.0 // Match DecoderQualifier across lens-specific DNG defaults.
         rawFilter.extendedDynamicRangeAmount = 1.0
         rawFilter.isGamutMappingEnabled = false
