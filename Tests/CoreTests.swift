@@ -196,7 +196,13 @@ final class CoreTests: XCTestCase {
     func testProcessingRecipeDefaultsClampingAndCodable() throws {
         for profile in ColorProfile.allCases {
             let recipe = ProcessingRecipe.defaultRecipe(for: profile)
-            let expectedSchema = (profile == .documentary || profile == .classic || profile == .character) ? 2 : 1
+            let expectedSchema: Int
+            switch profile {
+            case .documentary, .classic, .character, .g4Natural, .g4Authentic, .g4Cinema:
+                expectedSchema = 2
+            case .neutral, .authentic, .monochrome:
+                expectedSchema = 1
+            }
             XCTAssertEqual(recipe.schemaVersion, expectedSchema)
             XCTAssertEqual(recipe.profile, profile)
             XCTAssertEqual(recipe, recipe.clamped())
