@@ -65,7 +65,7 @@ struct SettingsView: View {
                 }
             }
         } header: {
-            Text("Observation · 0.8.5")
+            Text("Observation · 0.9.0")
         } footer: {
             Text("Off at launch. While on, every capture also saves the original DNG, JSON, available JPEG and sampled preview in Files → PureRAW → Diagnostics → Phase2A, even for JPEG or Photos only. These private copies remain until you delete them in Files. Use RAW+JPEG for complete evidence. Replay is optional and can warm the phone.")
         }

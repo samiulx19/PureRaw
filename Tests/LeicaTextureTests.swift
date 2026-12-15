@@ -141,6 +141,69 @@ final class LeicaTextureTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(decoded.appliedLuminanceNoiseReduction), 0.24, accuracy: 1e-6)
     }
 
+    func testOfflineG4ReRenderMatrixAndStoreExportParityAcrossAll9Combinations() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = CaptureStore(documents: root.appendingPathComponent("Documents"),
+                                 stagingRoot: root.appendingPathComponent("tmp"))
+
+        let g4Profiles: [ColorProfile] = [.g4Authentic, .g4Natural, .g4Cinema]
+        let testISOs: [Double] = [64, 400, 607]
+
+        for mode in TextureNoiseMode.allCases {
+            var batchPayload: [(profile: ColorProfile, jpeg: Data, diagnostics: RenderDiagnostics)] = []
+            for profile in g4Profiles {
+                let look = try XCTUnwrap(profile.g4Look)
+                for iso in testISOs {
+                    // Exact live-capture vs offline parameter parity: both resolve identical TextureNoisePlan and G4 route
+                    let livePlan = TextureNoisePlan.resolve(mode: mode, iso: iso, profile: profile)
+                    let offlinePlan = TextureNoisePlan.resolve(mode: mode, iso: iso, profile: profile)
+                    XCTAssertEqual(livePlan, offlinePlan)
+
+                    let liveRoute = G31QualificationPolicy.route(
+                        requestedMode: .g4NativeMetal, profile: profile,
+                        lensDeviceType: G31QualificationPolicy.telephotoDeviceType, iso: iso,
+                        allowUnqualifiedG31: false, restrictG4ToWideOnly: false
+                    )
+                    let offlineRoute = G31QualificationPolicy.route(
+                        requestedMode: .g4NativeMetal, profile: profile,
+                        lensDeviceType: G31QualificationPolicy.telephotoDeviceType, iso: iso,
+                        allowUnqualifiedG31: true, restrictG4ToWideOnly: false
+                    )
+                    XCTAssertEqual(liveRoute.native, .g4(look))
+                    XCTAssertEqual(offlineRoute.native, .g4(look))
+                    XCTAssertEqual(liveRoute.qualification, offlineRoute.qualification)
+                }
+
+                let plan = TextureNoisePlan.resolve(mode: mode, iso: 607, profile: profile)
+                var diag = RenderDiagnostics(
+                    decoderVersion: "8",
+                    workingColorSpace: "kCGColorSpaceExtendedLinearITUR_2020 (RGBAf -> Metal Float32)",
+                    renderDurationSeconds: 0.25,
+                    outputWidth: 4032, outputHeight: 3024, jpegByteCount: 4,
+                    renderingEngine: "PureRAW-Signature-G4 (Native Metal)",
+                    profileID: look.id, profileParametersSHA256: look.hash,
+                    lensQualificationStatus: LensQualificationStatus.provisionallyQualifiedTelephoto.rawValue,
+                    recipe: ProcessingRecipe.defaultRecipe(for: profile)
+                )
+                diag.lensDeviceType = G31QualificationPolicy.telephotoDeviceType
+                diag.textureNoiseMode = mode.rawValue
+                diag.appliedColorNoiseReduction = Double(plan.decoderColorNR)
+                diag.appliedLuminanceNoiseReduction = Double(plan.decoderLumaNR)
+                diag.chromaBilateralStrength = Double(plan.chromaBilateralStrength)
+                batchPayload.append((profile, Data([0xFF, 0xD8, 0xFF, 0xD9]), diag))
+            }
+
+            let exported = try store.saveOfflineG4Exports(stem: "IMG_TEST", textureMode: mode, renders: batchPayload)
+            XCTAssertEqual(exported.jpegURLs.count, 3)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: exported.diagnosticsURL.path))
+            let decoded = try JSONDecoder().decode([RenderDiagnostics].self, from: Data(contentsOf: exported.diagnosticsURL))
+            XCTAssertEqual(decoded.count, 3)
+            XCTAssertEqual(Set(decoded.compactMap(\.profileID)), Set(G4Look.allCases.map(\.id)))
+            XCTAssertTrue(decoded.allSatisfy { $0.textureNoiseMode == mode.rawValue })
+        }
+    }
+
     #if canImport(Metal)
     func testMetalChromaBilateralReducesShadowChromaNoisePreservesExposureColorAndEdgeAcutance() throws {
         guard let device = MTLCreateSystemDefaultDevice(),

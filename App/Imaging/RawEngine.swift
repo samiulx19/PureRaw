@@ -178,6 +178,45 @@ final class RawEngine {
         )
     }
 
+    /// Offline Gallery DNG re-render across any subset of the three frozen G4 profiles
+    /// (`G4 Authentic`, `G4 Natural`, `G4 Cinema`) and any `TextureNoiseMode`
+    /// (`Leica Organic`, `Pure Unfiltered`, `Low-Light Clean`).
+    /// Routes directly through `self.render(dngData:recipe:context:)` for exact parameter parity with live capture.
+    func renderOfflineG4Profiles(
+        dngData: Data,
+        profiles: [ColorProfile],
+        textureMode: TextureNoiseMode,
+        ev: Double = 0.0,
+        lensDeviceType: String? = G31QualificationPolicy.wideDeviceType,
+        captureISO: Double? = nil,
+        isCancelled: (() -> Bool)? = nil
+    ) throws -> [(profile: ColorProfile, rendered: RenderedJPEG)] {
+        let g4Profiles = profiles.filter { $0.g4Look != nil }
+        guard !g4Profiles.isEmpty else {
+            throw CameraFailure("Select at least one G4 profile for offline G4 rendering.")
+        }
+        defer { purgeGPUPool() }
+        var results: [(profile: ColorProfile, rendered: RenderedJPEG)] = []
+        results.reserveCapacity(g4Profiles.count)
+        for profile in g4Profiles {
+            if isCancelled?() == true { throw G31MetalError.cancelled }
+            var rec = ProcessingRecipe.defaultRecipe(for: profile)
+            rec.exposure = ev
+            let ctx = RenderContext(
+                engineMode: .g4NativeMetal,
+                lensDeviceType: lensDeviceType ?? G31QualificationPolicy.wideDeviceType,
+                captureISO: captureISO,
+                allowUnqualifiedG31: true,
+                restrictG4ToWideOnly: false,
+                textureMode: textureMode,
+                isCancelled: isCancelled
+            )
+            let rendered = try render(dngData: dngData, recipe: rec.clamped(), context: ctx)
+            results.append((profile, rendered))
+        }
+        return results
+    }
+
     // MARK: - Batch Render All 4 Frozen G3.1 Profiles from a Single DNG
 
     /// Decodes the DNG once via qualified `CIRAWFilter` and renders all four frozen G3.1 profiles
@@ -515,7 +554,7 @@ final class RawEngine {
             throw CameraFailure("Could not construct final sRGB CGImage from native Metal output.")
         }
 
-        let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.8.5 (\(name))")
+        let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.9.0 (\(name))")
         let jpegData = try encodeJPEG(cgImage: cgImage, metadata: metadata, quality: 0.95)
         let encodeSeconds = max(0, ProcessInfo.processInfo.systemUptime - tEnc0)
         let totalElapsed = max(0, ProcessInfo.processInfo.systemUptime - totalStart) + decoded.setupDurationSeconds
@@ -680,7 +719,7 @@ final class RawEngine {
             let gpuRenderSeconds = max(0, ProcessInfo.processInfo.systemUptime - renderStart)
 
             let encodeStart = ProcessInfo.processInfo.systemUptime
-            let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.8.0 (Engine 1.0 Legacy)")
+            let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.9.0 (Engine 1.0 Legacy)")
             let jpegData = try encodeJPEG(cgImage: cgImage, metadata: metadata, quality: 0.94)
             let encodeSeconds = max(0, ProcessInfo.processInfo.systemUptime - encodeStart)
             let elapsed = max(0, ProcessInfo.processInfo.systemUptime - start)

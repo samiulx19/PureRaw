@@ -320,4 +320,33 @@ struct CaptureStore {
         try data.write(to: diagURL, options: .atomic)
         return BatchExportResult(folder: folder, jpegURLs: jpegURLs, diagnosticsURL: diagURL)
     }
+
+    /// Saves offline G4 re-rendered JPEGs (1 or all 3 G4 profiles) + diagnostics JSON into
+    /// Documents/Exports/<stem>-G4-<mode>-<id>/ without ever touching the source DNG.
+    func saveOfflineG4Exports(
+        stem: String,
+        textureMode: TextureNoiseMode,
+        renders: [(profile: ColorProfile, jpeg: Data, diagnostics: RenderDiagnostics)]
+    ) throws -> BatchExportResult {
+        let fm = FileManager.default
+        let exportsDir = try localDirectory("Exports")
+        let safeStem = stem.isEmpty ? "capture" : stem.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
+        let modeTag = textureMode.rawValue.replacingOccurrences(of: " ", with: "-")
+        let folder = exportsDir.appendingPathComponent("\(safeStem)-G4-\(modeTag)-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+
+        var jpegURLs: [URL] = []
+        var diagList: [RenderDiagnostics] = []
+        for item in renders {
+            let profTag = item.profile.rawValue.replacingOccurrences(of: " ", with: "-")
+            let url = folder.appendingPathComponent("\(safeStem)_\(profTag)_\(modeTag).jpg")
+            try item.jpeg.write(to: url, options: .atomic)
+            jpegURLs.append(url)
+            diagList.append(item.diagnostics)
+        }
+        let diagURL = folder.appendingPathComponent("\(safeStem)_G4-\(modeTag)-Diagnostics.json")
+        let data = try encode(diagList)
+        try data.write(to: diagURL, options: .atomic)
+        return BatchExportResult(folder: folder, jpegURLs: jpegURLs, diagnosticsURL: diagURL)
+    }
 }

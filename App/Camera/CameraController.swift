@@ -1441,6 +1441,81 @@ final class CameraController: ObservableObject {
         }
     }
 
+    /// Offline Gallery DNG re-rendering through any G4 profile(s) (`G4 Authentic`, `G4 Natural`, `G4 Cinema`)
+    /// and any `TextureNoiseMode` (`Leica Organic`, `Pure Unfiltered`, `Low-Light Clean`) with exact live-capture parity.
+    func renderOfflineG4(
+        dngURL: URL,
+        profiles: [ColorProfile],
+        textureMode: TextureNoiseMode,
+        ev: Double = 0.0,
+        lensDeviceType: String? = nil,
+        captureISO: Double? = nil,
+        completion: @escaping (BatchG31Export, UIImage?) -> Void
+    ) {
+        enqueue { camera in
+            guard !camera.current.batchExporting else { return }
+            camera.current.batchExporting = true
+            camera.current.lastBatchExport = nil
+            camera.publish()
+
+            camera.processingQueue.async {
+                let accessed = dngURL.startAccessingSecurityScopedResource()
+                defer { if accessed { dngURL.stopAccessingSecurityScopedResource() } }
+                let start = ProcessInfo.processInfo.systemUptime
+                let sourceName = dngURL.lastPathComponent
+                let stem = dngURL.deletingPathExtension().lastPathComponent
+                let result: BatchG31Export
+                var previewImage: UIImage?
+                do {
+                    let data = try Data(contentsOf: dngURL)
+                    let renders = try camera.engine.renderOfflineG4Profiles(
+                        dngData: data,
+                        profiles: profiles,
+                        textureMode: textureMode,
+                        ev: ev,
+                        lensDeviceType: lensDeviceType,
+                        captureISO: captureISO
+                    )
+                    let payload = renders.map { ($0.profile, $0.rendered.data, $0.rendered.diagnostics) }
+                    let saved = try camera.store.saveOfflineG4Exports(
+                        stem: stem,
+                        textureMode: textureMode,
+                        renders: payload
+                    )
+                    previewImage = renders.first?.rendered.preview
+                    let totalMs = Int(((ProcessInfo.processInfo.systemUptime - start) * 1000).rounded())
+                    let perProfile = renders.map {
+                        let d = $0.rendered.diagnostics
+                        let ms = Int((d.renderDurationSeconds * 1000).rounded())
+                        let nr = String(format: "C%.2f/L%.2f", d.appliedColorNoiseReduction ?? 0, d.appliedLuminanceNoiseReduction ?? 0)
+                        return "\($0.profile.rawValue): \(ms)ms (\(nr))"
+                    }.joined(separator: " · ")
+                    result = BatchG31Export(
+                        sourceName: sourceName,
+                        shareURLs: saved.jpegURLs + [saved.diagnosticsURL],
+                        diagnosticsURL: saved.diagnosticsURL,
+                        summary: "G4 Offline (\(textureMode.rawValue)) in \(totalMs) ms — \(perProfile). Saved to Files → Exports.",
+                        totalDurationMs: totalMs
+                    )
+                } catch {
+                    result = BatchG31Export(
+                        sourceName: sourceName,
+                        shareURLs: [],
+                        diagnosticsURL: nil,
+                        summary: "Offline G4 render failed: \(error.localizedDescription)",
+                        totalDurationMs: 0
+                    )
+                }
+                camera.enqueue { controller in
+                    controller.current.batchExporting = false
+                    controller.current.lastBatchExport = result
+                    controller.publish()
+                    DispatchQueue.main.async { completion(result, previewImage) }
+                }
+            }
+        }
+    }
+
     /// Renders a single original DNG through all four frozen G3.1 profiles (V2 Neutral, Documentary, Classic, Character)
     /// without modifying the source DNG, saving all 4 JPEGs + combined diagnostics JSON for easy side-by-side sharing.
     func renderAllFourG31Profiles(

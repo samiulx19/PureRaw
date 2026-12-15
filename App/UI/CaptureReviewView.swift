@@ -20,6 +20,13 @@ struct CaptureReviewView: View {
     @State private var confirmDelete = false
     @State private var batchExport: BatchG31Export?
     @State private var renderingAllFour = false
+    @State private var showOfflineDevelop = false
+    @State private var developProfileChoice: String = ColorProfile.g4Authentic.rawValue
+    @State private var developTextureMode: TextureNoiseMode = .leicaOrganic
+    @State private var developEV: Double = 0.0
+    @State private var developPreview: UIImage?
+    @State private var developBusy = false
+    @State private var developResult: BatchG31Export?
 
     @State private var scale: CGFloat = 1.0
     @State private var lastScale: CGFloat = 1.0
@@ -178,7 +185,8 @@ struct CaptureReviewView: View {
                             metaCell("SIZE", record.rawWidth > 0 ? "\(record.rawWidth)×\(record.rawHeight)" : "—")
                             if let profile = record.profile { metaCell("PROFILE", profile.rawValue) }
                             if let eng = record.renderingEngine {
-                                metaCell("ENGINE", eng.contains("G3.1") ? "G3.1 Metal" : "Engine 1.0")
+                                let label = eng.contains("G4") ? "G4 Metal" : (eng.contains("G3.1") ? "G3.1 Metal" : "Engine 1.0")
+                                metaCell("ENGINE", label)
                             }
                             if let dec = record.decoderVersion { metaCell("DECODER", "RAW \(dec)") }
                             if let sec = record.renderDurationSeconds {
@@ -221,6 +229,24 @@ struct CaptureReviewView: View {
                                         .padding(.horizontal, 11).padding(.vertical, 7)
                                         .background(Color.white.opacity(0.12), in: Capsule())
                                 }
+                                Button {
+                                    developTextureMode = camera.state.textureNoiseMode
+                                    if let p = record.profile, p.g4Look != nil {
+                                        developProfileChoice = p.rawValue
+                                    } else {
+                                        developProfileChoice = ColorProfile.g4Authentic.rawValue
+                                    }
+                                    developEV = 0.0
+                                    developResult = nil
+                                    developPreview = nil
+                                    showOfflineDevelop = true
+                                } label: {
+                                    Label("G4 Lab", systemImage: "wand.and.rays")
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 10).padding(.vertical, 7)
+                                        .background(Color.white.opacity(0.16), in: Capsule())
+                                }
+                                .disabled(developBusy || renderingAllFour || camera.state.batchExporting)
                                 Button {
                                     renderingAllFour = true
                                     batchExport = nil
@@ -290,6 +316,9 @@ struct CaptureReviewView: View {
             variant = jpegURL != nil ? .jpeg : .raw
             loadPreview()
         }
+        .sheet(isPresented: $showOfflineDevelop) {
+            offlineDevelopSheet
+        }
         .sheet(isPresented: $showJSON) {
             NavigationStack {
                 ScrollView {
@@ -320,6 +349,112 @@ struct CaptureReviewView: View {
         } message: {
             Text("Deletes local files in PureRAW’s Files folder. Copies already saved to Apple Photos are untouched.")
         }
+    }
+
+    private var inferredLensDeviceType: String {
+        let lower = record.lensName.lowercased()
+        if lower.contains("ultra") || record.lensFocalLength == "13mm" {
+            return G31QualificationPolicy.ultraWideDeviceType
+        }
+        if lower.contains("tele") || record.lensFocalLength == "52mm" {
+            return G31QualificationPolicy.telephotoDeviceType
+        }
+        return G31QualificationPolicy.wideDeviceType
+    }
+
+    private var offlineDevelopSheet: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Picker("G4 Profile", selection: $developProfileChoice) {
+                        Text("G4 Authentic").tag(ColorProfile.g4Authentic.rawValue)
+                        Text("G4 Natural").tag(ColorProfile.g4Natural.rawValue)
+                        Text("G4 Cinema").tag(ColorProfile.g4Cinema.rawValue)
+                        Text("All 3 G4 Profiles").tag("ALL_G4")
+                    }
+                    Picker("Texture & Noise", selection: $developTextureMode) {
+                        ForEach(TextureNoiseMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Text("Exposure trim").font(.caption)
+                            Spacer()
+                            Text(String(format: "%+.2f EV", developEV)).font(.caption.monospacedDigit())
+                        }
+                        Slider(value: $developEV, in: -2.0...2.0, step: 0.05)
+                    }
+                } header: {
+                    Text("Offline G4 Re-Render")
+                } footer: {
+                    Text("Uses the exact live-capture G4 Metal & \(developTextureMode.rawValue) pipeline on the original Bayer DNG without modifying the source capture.")
+                }
+
+                Section {
+                    Button {
+                        guard let dngURL else { return }
+                        let profiles: [ColorProfile] = developProfileChoice == "ALL_G4"
+                            ? [.g4Authentic, .g4Natural, .g4Cinema]
+                            : [ColorProfile(rawValue: developProfileChoice) ?? .g4Authentic]
+                        developBusy = true
+                        developResult = nil
+                        developPreview = nil
+                        camera.renderOfflineG4(
+                            dngURL: dngURL,
+                            profiles: profiles,
+                            textureMode: developTextureMode,
+                            ev: developEV,
+                            lensDeviceType: inferredLensDeviceType,
+                            captureISO: record.iso
+                        ) { res, preview in
+                            developBusy = false
+                            developResult = res
+                            developPreview = preview
+                        }
+                    } label: {
+                        HStack {
+                            if developBusy {
+                                ProgressView().padding(.trailing, 6)
+                                Text("Developing G4 Metal…")
+                            } else {
+                                Label(developProfileChoice == "ALL_G4"
+                                      ? "Render All 3 G4 Profiles"
+                                      : "Render \(developProfileChoice)",
+                                      systemImage: "sparkles")
+                            }
+                        }
+                    }
+                    .disabled(developBusy || dngURL == nil)
+
+                    if let img = developPreview {
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxHeight: 200)
+                            .frame(maxWidth: .infinity)
+                    }
+
+                    if let res = developResult {
+                        Text(res.summary).font(.caption)
+                        if !res.shareURLs.isEmpty {
+                            ShareLink(items: res.shareURLs) {
+                                Label("Share Rendered JPEG(s) + JSON", systemImage: "square.and.arrow.up")
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("G4 Offline Develop")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { showOfflineDevelop = false }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .tint(CameraStyle.accent)
     }
 
     private func metaCell(_ title: String, _ value: String) -> some View {
