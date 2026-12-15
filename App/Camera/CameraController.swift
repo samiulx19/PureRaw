@@ -33,8 +33,7 @@ struct CameraState {
     var evidenceArchive: URL?
     var evidenceStatus: String?
     var exposureStrategy: ExposureStrategy = .standard
-    var previewMode: PreviewPipelineMode = .standardISP
-    var reduceISPToneMapping: Bool = true
+    var previewMode: PreviewPipelineMode = .exposureAwareMetal
     var allowUnqualifiedG31: Bool = false
     var userBiasEV: Double = 0
     var adaptiveEV: Double = 0
@@ -139,7 +138,6 @@ final class CameraController: ObservableObject {
         static let lensType = "lastLensDeviceType"
         static let exposureStrategy = "exposureStrategy"
         static let previewMode = "previewPipelineMode"
-        static let reduceISPToneMapping = "reduceISPToneMapping"
         static let allowUnqualifiedG31 = "allowUnqualifiedG31"
         static let manualKelvin = "persistedManualKelvin"
     }
@@ -159,9 +157,6 @@ final class CameraController: ObservableObject {
         if let rawPreview = defaults.string(forKey: PrefKey.previewMode),
            let restoredPreview = PreviewPipelineMode(rawValue: rawPreview) {
             current.previewMode = restoredPreview
-        }
-        if defaults.object(forKey: PrefKey.reduceISPToneMapping) != nil {
-            current.reduceISPToneMapping = defaults.bool(forKey: PrefKey.reduceISPToneMapping)
         }
         rendering.persist(defaults)
         if defaults.object(forKey: PrefKey.allowUnqualifiedG31) != nil {
@@ -540,7 +535,7 @@ final class CameraController: ObservableObject {
             session.addOutput(photos)
         }
         if photos.isAppleProRAWEnabled { photos.isAppleProRAWEnabled = false }
-        DeviceControls.configurePreviewToneMapping(device, reduceISPToneMapping: current.reduceISPToneMapping)
+        try DeviceControls.configurePreviewToneMapping(device)
         publishPreviewDeviceMetadataLocked(device)
         applyPreviewRotationLocked()
     }
@@ -572,21 +567,6 @@ final class CameraController: ObservableObject {
             if camera.current.phase == .running, let device = camera.input?.device {
                 camera.publishPreviewDeviceMetadataLocked(device)
                 camera.syncAnalyzerAttachment(device: device)
-            }
-            camera.publish()
-        }
-    }
-
-    func setReduceISPToneMapping(_ enabled: Bool) {
-        enqueue { camera in
-            guard camera.current.reduceISPToneMapping != enabled else { return }
-            camera.current.reduceISPToneMapping = enabled
-            camera.resetEvidence()
-            UserDefaults.standard.set(enabled, forKey: PrefKey.reduceISPToneMapping)
-            if let device = camera.input?.device {
-                DeviceControls.configurePreviewToneMapping(device, reduceISPToneMapping: enabled)
-                camera.publishPreviewDeviceMetadataLocked(device)
-                camera.sampleControls()
             }
             camera.publish()
         }
@@ -778,6 +758,10 @@ final class CameraController: ObservableObject {
             } catch {
                 current.analysisActive = false
                 current.message = error.localizedDescription
+                if current.previewMode == .exposureAwareMetal {
+                    current.previewMode = .standardISP
+                    publishPreviewDeviceMetadataLocked(device)
+                }
             }
         } else {
             detachAnalyzer()
@@ -1035,6 +1019,8 @@ final class CameraController: ObservableObject {
         let now = sessionNow
         let uptime = ProcessInfo.processInfo.systemUptime
         let preview = analyzer.select(lens: selected.lens.id, sessionSeconds: now, uptime: uptime)
+        let monitor = current.previewMode == .exposureAwareMetal ? analyzer.monitorReading(
+            lens: selected.lens.id, sessionSeconds: now, uptime: uptime, options: options) : nil
         let point = device.isExposurePointOfInterestSupported ? device.exposurePointOfInterest : .zero
         let request = ObservationRequest(requestID: settings.uniqueID, sessionSeconds: now, uptimeSeconds: uptime,
             lens: selected.lens, mode: current.mode, strategy: current.exposureStrategy,
@@ -1043,7 +1029,7 @@ final class CameraController: ObservableObject {
             adjustingExposure: device.isAdjustingExposure,
             meteringXY: device.isExposurePointOfInterestSupported ? [Double(point.x), Double(point.y)] : nil,
             locked: current.aeafLocked, rotationDegrees: photoAngle,
-            previewMode: current.previewMode, reduceISP: current.reduceISPToneMapping,
+            previewMode: current.previewMode, reduceISP: true,
             requestedEngine: options.selection.engine, overrideEnabled: current.allowUnqualifiedG31,
             recipe: options.recipe, destination: options.destination, format: options.format, logJSON: options.logJSON,
             thermal: current.metrics.thermalStateLabel, queueDepth: current.processingCount, controls: controlHistory)
@@ -1074,7 +1060,7 @@ final class CameraController: ObservableObject {
                     camera.processingQueue.async {
                         let outcome = CaptureWriter.processAndSave(
                             raw, options: options, engine: camera.engine, store: camera.store,
-                            allowUnqualifiedG31: allowUnqual, observation: observation, delivered: delivered
+                            allowUnqualifiedG31: allowUnqual, observation: observation, delivered: delivered, monitor: monitor
                         )
                         camera.enqueue { controller in
                             controller.queueGate.end()

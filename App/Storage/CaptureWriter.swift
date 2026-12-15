@@ -1,6 +1,7 @@
 import AVFoundation
 import Photos
 import ImageIO
+import CoreImage
 import UniformTypeIdentifiers
 import UIKit
 
@@ -30,11 +31,16 @@ enum CaptureWriter {
     static func processAndSave(_ raw: CapturedRAW, options: SaveOptions, engine: RawEngine,
                                store: CaptureStore,
                                allowUnqualifiedG31: Bool = false, observation: CaptureObservation? = nil,
-                               delivered: Double) -> (shot: SavedShot, thumbnail: UIImage?, record: CaptureRecord, failed: Bool) {
+                               delivered: Double, monitor: MonitorReading? = nil) -> (shot: SavedShot, thumbnail: UIImage?, record: CaptureRecord, failed: Bool) {
         let engineMode = options.selection.engine
         let started = ProcessInfo.processInfo.systemUptime
         var metadata = raw.metadata
         metadata.captureFormat = options.format
+        metadata.metalPreview = monitor
+        if let monitor, let iso = metadata.isoSpeedRatings?.first, let seconds = metadata.exposureSeconds {
+            metadata.deliveredMinusPreviewExposureEV = MonitorLuma.delta(
+                saved: iso * seconds, preview: monitor.iso * monitor.seconds)
+        }
         var renderedJPEG: RenderedJPEG?
         var renderError: Error?
 
@@ -49,6 +55,11 @@ enum CaptureWriter {
                 let rendered = try engine.render(dngData: raw.data, recipe: options.recipe, context: renderCtx)
                 renderedJPEG = rendered
                 metadata.renderDiagnostics = rendered.diagnostics
+                if let monitor, let jpeg = CIImage(data: rendered.data),
+                   let mean = MonitorLuma.mean(jpeg, context: FlatRAW.context) {
+                    metadata.jpegMeanLinearY = mean
+                    metadata.jpegMinusPreviewEV = MonitorLuma.delta(saved: mean, preview: monitor.meanLinearY)
+                }
             } catch {
                 renderError = error
             }
@@ -86,6 +97,24 @@ enum CaptureWriter {
             }
         }
 
+        // Publish a derived copy only after the exact camera original is safe.
+        // A failed flat export must never roll back or replace a successful capture.
+        var flatURL: URL?
+        if options.format.savesDNG, let original = shot.shareableDNG, let dngPayload {
+            if let flat = FlatRAW.export(dngPayload) {
+                do {
+                    let url = FlatRAW.companion(for: original)
+                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try flat.write(to: url, options: .atomic)
+                    flatURL = url
+                } catch {
+                    issues.append("Flat copy unavailable. Original DNG retained.")
+                }
+            } else {
+                issues.append("Unsupported flat export layout. Original DNG retained.")
+            }
+        }
+
         if options.destination.includesPhotos && (dngPayload != nil || jpegPayload != nil) {
             do {
                 guard photosAllowed else {
@@ -94,10 +123,10 @@ enum CaptureWriter {
                 try PHPhotoLibrary.shared().performChangesAndWait {
                     if let dngData = dngPayload {
                         let resource = PHAssetResourceCreationOptions()
-                        resource.originalFilename = metadata.captureID.uuidString + ".dng"
+                        resource.originalFilename = flatURL?.lastPathComponent ?? (metadata.captureID.uuidString + ".dng")
                         resource.uniformTypeIdentifier = AVFileType.dng.rawValue
                         let request = PHAssetCreationRequest.forAsset()
-                        if let file = shot.shareableDNG {
+                        if let file = flatURL ?? shot.shareableDNG {
                             request.addResource(with: .photo, fileURL: file, options: resource)
                         } else {
                             request.addResource(with: .photo, data: dngData, options: resource)
@@ -211,6 +240,9 @@ final class GalleryThumbnailCache {
         }
         queue.async { [weak self] in
             let image: UIImage? = autoreleasepool {
+                if url.pathExtension.lowercased() == "dng", let data = try? Data(contentsOf: url) {
+                    return ThumbnailCache.flat(from: data, maxPixelSize: maxPixelSize)
+                }
                 guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
                     return nil
                 }
@@ -248,7 +280,14 @@ enum ThumbnailCache {
         return UIImage(data: data)
     }
 
+    static func flat(from data: Data, maxPixelSize: Int) -> UIImage? {
+        FlatRAW.thumbnail(data, maxEdge: maxPixelSize).map { UIImage(cgImage: $0) }
+    }
+
     static func thumbnail(from imageData: Data, maxPixelSize: Int = 512) -> UIImage? {
+        if imageData.starts(with: [0x4d,0x4d,0,42]) || imageData.starts(with: [0x49,0x49,42,0]) {
+            return flat(from: imageData, maxPixelSize: maxPixelSize)
+        }
         let inputOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithData(imageData as CFData, inputOptions) else { return nil }
         let options: [CFString: Any] = [

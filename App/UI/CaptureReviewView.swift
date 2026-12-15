@@ -208,6 +208,13 @@ struct CaptureReviewView: View {
 
                         HStack(spacing: 8) {
                             if let dngURL {
+                                let flat = FlatRAW.companion(for: dngURL)
+                                if FileManager.default.fileExists(atPath: flat.path) {
+                                    ShareLink(item: flat) {
+                                        Label("Flat DNG", systemImage: "square.and.arrow.up")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                }
                                 ShareLink(item: dngURL) {
                                     Label("DNG", systemImage: "square.and.arrow.up")
                                         .font(.caption.weight(.semibold))
@@ -346,7 +353,7 @@ struct CaptureReviewView: View {
                let img = autoreleasepool(invoking: { ThumbnailCache.thumbnail(from: data, maxPixelSize: 1600) }) {
                 DispatchQueue.main.async {
                     self.previewImage = img
-                    self.previewKindLabel = "RAW Preview (Embedded)"
+                    self.previewKindLabel = "Flat RAW · neutral sRGB"
                 }
                 return
             }

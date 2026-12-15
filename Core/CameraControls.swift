@@ -46,6 +46,7 @@ struct CameraReadings: Codable, Equatable {
     let kelvin: Double?
     let aperture: Double
     let exposureTargetOffset: Double
+    var videoZoomFactor: Double?
     let globalToneMappingEnabled: Bool
     let videoHDREnabled: Bool
     let customExposure: Bool
@@ -55,7 +56,7 @@ struct CameraReadings: Codable, Equatable {
     let lockedWB: Bool
 
     init(iso: Double, seconds: Double, bias: Double, position: Double, kelvin: Double?,
-         aperture: Double, exposureTargetOffset: Double = 0,
+         aperture: Double, exposureTargetOffset: Double = 0, videoZoomFactor: Double? = nil,
          globalToneMappingEnabled: Bool = false, videoHDREnabled: Bool = false,
          customExposure: Bool, automaticExposure: Bool,
          lockedExposure: Bool = false, lockedFocus: Bool, lockedWB: Bool) {
@@ -65,6 +66,7 @@ struct CameraReadings: Codable, Equatable {
         self.position = position
         self.kelvin = kelvin
         self.aperture = aperture
+        self.videoZoomFactor = videoZoomFactor
         self.exposureTargetOffset = exposureTargetOffset.isFinite ? exposureTargetOffset : 0
         self.globalToneMappingEnabled = globalToneMappingEnabled
         self.videoHDREnabled = videoHDREnabled

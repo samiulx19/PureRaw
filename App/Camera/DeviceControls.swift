@@ -82,7 +82,7 @@ enum DeviceControls {
         }
         return CameraReadings(iso: Double(d.iso), seconds: d.exposureDuration.seconds, bias: Double(d.exposureTargetBias),
                               position: Double(d.lensPosition), kelvin: temperature, aperture: Double(d.lensAperture),
-                              exposureTargetOffset: Double(d.exposureTargetOffset),
+                              exposureTargetOffset: Double(d.exposureTargetOffset), videoZoomFactor: Double(d.videoZoomFactor),
                               globalToneMappingEnabled: d.activeFormat.isGlobalToneMappingSupported ? d.isGlobalToneMappingEnabled : false,
                               videoHDREnabled: d.activeFormat.isVideoHDRSupported ? d.isVideoHDREnabled : false,
                               customExposure: d.exposureMode == .custom,
@@ -92,22 +92,15 @@ enum DeviceControls {
                               lockedWB: d.whiteBalanceMode == .locked)
     }
 
-    // Reduce Apple's live ISP Local Tone Mapping & Video HDR where public APIs allow,
-    // making the live preview more honest about single-frame Bayer RAW exposure.
-    static func configurePreviewToneMapping(_ d: AVCaptureDevice, reduceISPToneMapping: Bool) {
-        do {
-            try d.lockForConfiguration()
-            defer { d.unlockForConfiguration() }
-            if d.activeFormat.isVideoHDRSupported {
-                d.automaticallyAdjustsVideoHDREnabled = false
-                d.isVideoHDREnabled = !reduceISPToneMapping
-            }
-            if d.activeFormat.isGlobalToneMappingSupported {
-                d.isGlobalToneMappingEnabled = reduceISPToneMapping
-            }
-        } catch {
-            // Non-fatal: continue with default device tone mapping if configuration lock fails.
+    // GTM off does not disable the ISP's other processing.
+    static func configurePreviewToneMapping(_ d: AVCaptureDevice) throws {
+        try d.lockForConfiguration()
+        defer { d.unlockForConfiguration() }
+        if d.activeFormat.isVideoHDRSupported {
+            d.automaticallyAdjustsVideoHDREnabled = false
+            d.isVideoHDREnabled = false
         }
+        if d.activeFormat.isGlobalToneMappingSupported { d.isGlobalToneMappingEnabled = false }
     }
 
     // Called on the session queue after a committed graph. Callback fires once all hardware acknowledgements complete.

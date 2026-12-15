@@ -101,6 +101,21 @@ final class ProfileRoutingTests: XCTestCase {
         return bytes
     }
 
+    func testFlatDNGCopyAndThumbnailIntegrity() throws {
+        let source = wedge(baseline: (67055,41126))
+        let flat = try XCTUnwrap(FlatRAW.export(source))
+        XCTAssertEqual(source, wedge(baseline: (67055,41126)))
+        XCTAssertEqual(flat.prefix(source.count).suffix(640*480*2), source.suffix(640*480*2))
+        let raw = try XCTUnwrap(CIRAWFilter(imageData: flat, identifierHint: "com.adobe.raw-image"))
+        XCTAssertEqual(raw.baselineExposure, 0, accuracy: 0.0001)
+        let thumb = try XCTUnwrap(FlatRAW.thumbnail(flat, maxEdge: 320))
+        XCTAssertEqual(thumb.width, 320)
+        XCTAssertEqual(thumb.height, 240)
+        XCTAssertEqual(thumb.bitsPerComponent,8)
+        XCTAssertNil(FlatRAW.export(wedge()))
+        XCTAssertNil(FlatRAW.export(Data(source.prefix(36))))
+    }
+
     func testG4KeepsPerFileBaselineWithoutExtraExposure() throws {
         for tag in [(67055, 41126), (1931, 116668), (21753, 37187)] {
             let bytes = wedge(baseline: tag)

@@ -75,7 +75,7 @@ struct AutoMetering {
 
 enum PreviewPipelineMode: String, CaseIterable, Identifiable, Codable {
     case standardISP = "Standard Apple Preview"
-    case exposureAwareMetal = "Exposure-Aware Metal (Beta)"
+    case exposureAwareMetal = "PureRAW Metal 1080p (Default)"
 
     var id: Self { self }
     var shortLabel: String { self == .exposureAwareMetal ? "Metal" : "ISP" }

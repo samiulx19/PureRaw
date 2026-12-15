@@ -65,7 +65,7 @@ struct SettingsView: View {
                 }
             }
         } header: {
-            Text("Observation · 0.7.4")
+            Text("Observation · 0.8.0")
         } footer: {
             Text("Off at launch. While on, every capture also saves the original DNG, JSON, available JPEG and sampled preview in Files → PureRAW → Diagnostics → Phase2A, even for JPEG or Photos only. These private copies remain until you delete them in Files. Use RAW+JPEG for complete evidence. Replay is optional and can warm the phone.")
         }
@@ -123,7 +123,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Capture")
                 } footer: {
-                    Text("JPEG and RAW+JPEG always capture genuine Bayer DNG and render through PureRAW’s pipeline. Original DNGs are retained for recovery if JPEG rendering fails.")
+                    Text("JPEG and RAW+JPEG always capture genuine Bayer DNG and render through PureRAW’s pipeline. Files preserves the original and adds a Flat DNG copy for compatible Bayer files. Files + Photos sends that copy to Photos. Photos alone keeps the camera original. RAW editors choose their own display curve.")
                 }
 
                 // 2. DISPLAY
@@ -134,10 +134,6 @@ struct SettingsView: View {
                     )) {
                         ForEach(PreviewPipelineMode.allCases) { p in Text(p.rawValue).tag(p) }
                     }
-                    Toggle("Reduce ISP tone mapping (GTM)", isOn: Binding(
-                        get: { camera.state.reduceISPToneMapping },
-                        set: { camera.setReduceISPToneMapping($0) }
-                    ))
                     Picker("Composition guide", selection: $guide) {
                         ForEach(CompositionGuide.allCases) { g in Text(g.rawValue).tag(g) }
                     }
@@ -156,7 +152,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Display & Preview")
                 } footer: {
-                    Text("Enabling Global Tone Mapping (GTM) and disabling Video HDR reduces Apple ISP local shadow lifting. Exposure-Aware Metal (Beta) renders AVCaptureVideoDataOutput directly on the GPU for a more exposure-honest viewfinder, though processed ISP video cannot be inverted into exact linear Bayer RAW.")
+                    Text("Metal uses a capped video feed with the native G4 or G3.1 render path. RAW monitors neutral sRGB. Video is ISP processed and cannot show clipped sensor headroom. Video HDR and global tone mapping are off where supported.")
                 }
 
                 // 3. PROCESSING
@@ -279,8 +275,14 @@ struct SettingsView: View {
                     DisclosureGroup("Performance diagnostics (measured)") {
                         let m = camera.state.metrics
                         LabeledContent("Preview pipeline", value: camera.state.previewMode.rawValue)
+                        if let last = camera.state.lastCapture?.record, let reading = last.metalPreview {
+                            LabeledContent("Metal frame", value: "\(reading.width) × \(reading.height)")
+                            if let difference = last.jpegMinusPreviewEV {
+                                LabeledContent("JPEG minus monitor", value: String(format: "%+.3f EV", difference))
+                            }
+                        }
                         if let r = camera.readout.values {
-                            LabeledContent("Global tone mapping", value: r.globalToneMappingEnabled ? "On (ISP LTM reduced)" : "Off")
+                            LabeledContent("Global tone mapping", value: r.globalToneMappingEnabled ? "On" : "Off")
                             LabeledContent("Video HDR", value: r.videoHDREnabled ? "On" : "Off")
                             LabeledContent("Exposure target offset", value: ExposureMeterReading.from(exposureTargetOffset: r.exposureTargetOffset).label)
                         }

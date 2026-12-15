@@ -99,14 +99,10 @@ struct QuickToolsSheet: View {
                     }
                     .pickerStyle(.segmented)
 
-                    Toggle("Reduce ISP local tone mapping", isOn: Binding(
-                        get: { camera.state.reduceISPToneMapping },
-                        set: { camera.setReduceISPToneMapping($0) }
-                    ))
                 } header: {
                     Text("Exposure & Preview Reliability")
                 } footer: {
-                    Text("Balanced RAW (RAW) guards midtone visibility while bounding highlight clipping. Highlight Priority (HL) protects large bright regions with a midtone floor. Exposure-Aware Metal (Beta) renders ISP YCbCr frames with reduced shadow lifting; it is a validated preview approximation, not exact linear sensor RAW.")
+                    Text("Metal uses a capped video feed with the native G4 or G3.1 render path. RAW monitors neutral sRGB. Video is ISP processed and cannot show clipped sensor headroom. Video HDR and global tone mapping are off where supported.")
                 }
 
                 Section {

@@ -84,6 +84,10 @@ struct CaptureMetadata: Encodable {
     let orientation: Int?
     var deviceAtRequest: CameraReadings?
     var previewAtRequest: PreviewFrameTelemetry?
+    var metalPreview: MonitorReading?
+    var jpegMeanLinearY: Double?
+    var jpegMinusPreviewEV: Double?
+    var deliveredMinusPreviewExposureEV: Double?
     var captureFormat: CaptureFormat?
     var renderDiagnostics: RenderDiagnostics?
 }

@@ -169,7 +169,9 @@ struct CameraView: View {
             if state.previewMode == .exposureAwareMetal && state.phase == .running {
                 MetalCameraPreview(
                     analyzer: analyzer,
-                    activeProfile: colorProfile,
+                    selection: camera.rendering,
+                    format: captureFormat,
+                    failure: { [weak camera] in camera?.setPreviewMode(.standardISP) },
                     guide: guide,
                     overlayImage: analyzer.overlayImage,
                     interfaceOrientation: interfaceOrientation,
@@ -178,7 +180,7 @@ struct CameraView: View {
                     lockPoint: lockAction,
                     verticalEVDrag: verticalEVAction
                 )
-                .accessibilityLabel("Exposure-aware Metal live camera preview")
+                .accessibilityLabel("PureRAW Metal live camera preview")
             } else {
                 CameraPreview(
                     session: camera.session,
@@ -222,7 +224,7 @@ struct CameraView: View {
                         }
 
                         if state.previewMode == .exposureAwareMetal && state.phase == .running {
-                            Text("METAL PREVIEW · EST.")
+                            Text(captureFormat == .raw ? "METAL · FLAT" : "METAL · EST.")
                                 .font(.system(size: 9, weight: .bold, design: .monospaced))
                                 .foregroundStyle(CameraStyle.accent)
                                 .padding(.horizontal, 8).padding(.vertical, 4)

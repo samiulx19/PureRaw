@@ -1,26 +1,54 @@
 import AVFoundation
 import CoreVideo
+import CoreImage
 import Metal
 import MetalKit
 import SwiftUI
 import UIKit
 
-/// GPU-accelerated exposure-aware live preview prototype driven directly by AVCaptureVideoDataOutput
-/// via CVMetalTextureCache (zero CPU pixel copies, bounded 1-frame in-flight semaphore).
-///
-/// Limitation documented explicitly:
-/// Upstream AVCaptureVideoDataOutput delivers Apple ISP-processed YCbCr frames (reduced via
-/// isGlobalToneMappingEnabled=true and isVideoHDREnabled=false where supported), NOT raw Bayer sensor counts.
-/// This shader provides a validated exposure-honest tonal approximation (avoiding artificial shadow boost)
-/// and optional profile cue, not exact sensor RAW inversion.
+// The worker owns all command encoding and reusable textures. The main
+// thread owns the MTKView and snapshots format/profile before submission.
+private final class MonitorWorker {
+    let queue = DispatchQueue(label: "org.pureraw.preview.gpu", qos: .userInteractive)
+    let gate = DispatchSemaphore(value: 1)
+    private var pipeline: PreviewMetal?
+
+    func render(_ buffer: CVPixelBuffer, stamp: PreviewStamp, readings: CameraReadings,
+                selection: RenderSelection, format: CaptureFormat, drawable: CAMetalDrawable,
+                pass: MTLRenderPassDescriptor, analyzer: PreviewAnalyzer, failure: @escaping () -> Void) {
+        queue.async {
+            defer { self.gate.signal() }
+            autoreleasepool {
+                do {
+                    if self.pipeline == nil { self.pipeline = try PreviewMetal(device: drawable.texture.device) }
+                    guard let pipeline = self.pipeline, let cmd = pipeline.renderer.commandQueue.makeCommandBuffer() else {
+                        throw G31MetalError.metalUnavailable
+                    }
+                    let mode = MonitorMode(format: format, selection: selection)
+                    let image = CIImage(cvPixelBuffer: buffer)
+                    let out = try pipeline.encode(image, mode: mode, iso: readings.iso, command: cmd)
+                    try pipeline.display(out, pass: pass, command: cmd)
+                    cmd.present(drawable)
+                    cmd.commit()
+                    cmd.waitUntilCompleted()
+                    if let error = cmd.error { throw error }
+                    guard let displayed = CIImage(mtlTexture: out, options: [.colorSpace: MonitorLuma.srgb]),
+                          let y = MonitorLuma.mean(displayed, context: pipeline.context) else { return }
+                    analyzer.displayed(MonitorReading(stamp: stamp, format: format, recipe: selection.recipe,
+                        engine: selection.engine, width: out.width, height: out.height, iso: readings.iso,
+                        seconds: readings.seconds, targetOffsetEV: readings.exposureTargetOffset,
+                        zoom: readings.videoZoomFactor ?? 1, meanLinearY: y))
+                } catch {
+                    DispatchQueue.main.async { failure() }
+                }
+            }
+        }
+    }
+}
+
 final class MetalPreviewContainer: UIView {
     private let mtkView: MTKView
-    private let device: MTLDevice?
-    private let commandQueue: MTLCommandQueue?
-    private let pipelineState: MTLRenderPipelineState?
-    private var textureCache: CVMetalTextureCache?
-    private let renderSemaphore = DispatchSemaphore(value: 1)
-
+    private let worker = MonitorWorker()
     private let overlayLayer = CALayer()
     private let frameBorder = CAShapeLayer()
     private let guideLayer = CAShapeLayer()
@@ -34,7 +62,9 @@ final class MetalPreviewContainer: UIView {
     var lockPoint: ((CGPoint) -> Void)?
     var verticalEVDrag: ((Double, Bool) -> Void)?
     var hapticsEnabled = true
-    var activeProfile: ColorProfile = .neutral
+    var selection = RenderSelection.profile(.neutral)
+    var format = CaptureFormat.raw
+    var failure: () -> Void = {}
     var interfaceOrientation: UIInterfaceOrientation = .portrait
     var guide: CompositionGuide = .none {
         didSet { if oldValue != guide { setNeedsLayout() } }
@@ -49,129 +79,12 @@ final class MetalPreviewContainer: UIView {
         }
     }
 
-    private struct Uniforms {
-        var videoRange: Int32
-        var profileMode: Int32 // 0 = neutral, 1 = authentic cue, 2 = monochrome
-        var shadowLinearize: Float
-        var padding: Float
-    }
-
-    private static let shaderSource = """
-    #include <metal_stdlib>
-    using namespace metal;
-
-    struct VertexOut {
-        float4 position [[position]];
-        float2 texCoord;
-    };
-
-    struct PreviewUniforms {
-        int videoRange;
-        int profileMode;
-        float shadowLinearize;
-        float padding;
-    };
-
-    vertex VertexOut preview_vertex(uint vid [[vertex_id]]) {
-        const float2 pos[4] = {
-            float2(-1.0, -1.0), float2(1.0, -1.0),
-            float2(-1.0,  1.0), float2(1.0,  1.0)
-        };
-        const float2 uv[4] = {
-            float2(0.0, 1.0), float2(1.0, 1.0),
-            float2(0.0, 0.0), float2(1.0, 0.0)
-        };
-        VertexOut out;
-        out.position = float4(pos[vid], 0.0, 1.0);
-        out.texCoord = uv[vid];
-        return out;
-    }
-
-    fragment float4 preview_fragment(
-        VertexOut in [[stage_in]],
-        texture2d<float, access::sample> yTex [[texture(0)]],
-        texture2d<float, access::sample> uvTex [[texture(1)]],
-        constant PreviewUniforms& u [[buffer(0)]]) {
-        constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-        float y = yTex.sample(s, in.texCoord).r;
-        float2 uv = uvTex.sample(s, in.texCoord).rg;
-
-        if (u.videoRange != 0) {
-            y = clamp((y - (16.0f / 255.0f)) * (255.0f / 219.0f), 0.0f, 1.0f);
-            uv = (uv - float2(128.0f / 255.0f)) * (255.0f / 224.0f);
-        } else {
-            uv = uv - float2(0.5f);
-        }
-
-        // Rec.709 YCbCr -> sRGB
-        float3 rgb;
-        rgb.r = y + 1.5748f * uv.y;
-        rgb.g = y - 0.1873f * uv.x - 0.4681f * uv.y;
-        rgb.b = y + 1.8556f * uv.x;
-        rgb = clamp(rgb, 0.0f, 1.0f);
-
-        // Exposure-honest tonal toe: gently counteracts residual Apple ISP shadow lift
-        // so genuinely underexposed dark areas remain visibly dark rather than artificially brightened.
-        float3 lin = pow(rgb, float3(2.2f));
-        float luma = dot(lin, float3(0.2126f, 0.7152f, 0.0722f));
-        float shadowFactor = mix(u.shadowLinearize, 1.0f, smoothstep(0.01f, 0.22f, luma));
-        lin = pow(max(lin, float3(0.0f)), float3(shadowFactor));
-
-        if (u.profileMode == 2) {
-            // Monochrome cue
-            float m = dot(lin, float3(0.30f, 0.59f, 0.11f));
-            lin = float3(m);
-        } else if (u.profileMode == 1) {
-            // Legacy Authentic cue (restrained saturation)
-            float m = dot(lin, float3(0.2126f, 0.7152f, 0.0722f));
-            lin = mix(float3(m), lin, 0.92f);
-        } else if (u.profileMode == 3) {
-            // G3.1 Documentary lightweight preview cue (subtle midtone presence & clean colour; approximate only)
-            float m = dot(lin, float3(0.2126f, 0.7152f, 0.0722f));
-            lin = mix(float3(m), lin, 1.04f);
-            lin = pow(max(lin, float3(0.0f)), float3(1.03f));
-        } else if (u.profileMode == 4) {
-            // G3.1 Classic lightweight preview cue (richer colour density & deeper contrast; approximate only)
-            float m = dot(lin, float3(0.2126f, 0.7152f, 0.0722f));
-            lin = mix(float3(m), lin, 1.10f);
-            lin = pow(max(lin, float3(0.0f)), float3(1.08f));
-        } else if (u.profileMode == 5) {
-            // G3.1 Character lightweight preview cue (subtle warm highlight bias; approximate only)
-            lin *= float3(1.03f, 1.01f, 0.97f);
-            lin = pow(max(lin, float3(0.0f)), float3(1.02f));
-        }
-
-        float3 outSRGB = pow(clamp(lin, 0.0f, 1.0f), float3(1.0f / 2.2f));
-        return float4(outSRGB, 1.0f);
-    }
-    """
-
     override init(frame: CGRect) {
-        let dev = MTLCreateSystemDefaultDevice()
-        self.device = dev
-        self.commandQueue = dev?.makeCommandQueue()
-        self.mtkView = MTKView(frame: frame, device: dev)
-
-        if let dev,
-           let lib = try? dev.makeLibrary(source: Self.shaderSource, options: nil),
-           let vfn = lib.makeFunction(name: "preview_vertex"),
-           let ffn = lib.makeFunction(name: "preview_fragment") {
-            let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = vfn
-            desc.fragmentFunction = ffn
-            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-            self.pipelineState = try? dev.makeRenderPipelineState(descriptor: desc)
-        } else {
-            self.pipelineState = nil
-        }
-
+        self.mtkView = MTKView(frame: frame, device: MTLCreateSystemDefaultDevice())
         super.init(frame: frame)
         backgroundColor = .black
-
-        if let dev {
-            CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, dev, nil, &textureCache)
-        }
-
+        mtkView.autoResizeDrawable = false
+        mtkView.colorspace = MonitorLuma.srgb
         mtkView.colorPixelFormat = .bgra8Unorm
         mtkView.framebufferOnly = true
         mtkView.isPaused = true
@@ -234,83 +147,29 @@ final class MetalPreviewContainer: UIView {
         }
     }
 
-    func enqueueFrame(_ pixelBuffer: CVPixelBuffer) {
-        guard renderSemaphore.wait(timeout: .now()) == .success else { return }
-        guard let cache = textureCache,
-              let queue = commandQueue,
-              let pso = pipelineState else {
-            renderSemaphore.signal()
-            return
-        }
-
-        let w = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
-        let h = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
-        guard w > 0, h > 0 else {
-            renderSemaphore.signal()
-            return
-        }
-
-        let newAspect = CGFloat(w) / CGFloat(h)
-        if abs(newAspect - frameAspect) > 0.02 {
-            DispatchQueue.main.async { [weak self] in
-                self?.frameAspect = newAspect
-                self?.setNeedsLayout()
+    func bind(_ analyzer: PreviewAnalyzer) {
+        let gate = worker.gate
+        analyzer.setFrameHandler { [weak self, weak analyzer] buffer, stamp, readings in
+            guard gate.wait(timeout: .now()) == .success else { return }
+            DispatchQueue.main.async {
+                guard let self, let analyzer, self.window != nil else { gate.signal(); return }
+                guard self.mtkView.device != nil else { gate.signal(); self.failure(); return }
+                let aspect = CGFloat(CVPixelBufferGetWidth(buffer)) / CGFloat(CVPixelBufferGetHeight(buffer))
+                if abs(aspect - self.frameAspect) > 0.001 {
+                    self.frameAspect = aspect
+                    self.setNeedsLayout()
+                    self.layoutIfNeeded()
+                }
+                // Manual presentation outside MTKView.draw(in:) needs a fresh drawable each frame.
+                guard let layer = self.mtkView.layer as? CAMetalLayer,
+                      let drawable = layer.nextDrawable() else { gate.signal(); return }
+                let pass = MTLRenderPassDescriptor()
+                pass.colorAttachments[0].texture = drawable.texture
+                pass.colorAttachments[0].loadAction = .dontCare
+                pass.colorAttachments[0].storeAction = .store
+                self.worker.render(buffer, stamp: stamp, readings: readings, selection: self.selection,
+                    format: self.format, drawable: drawable, pass: pass, analyzer: analyzer, failure: self.failure)
             }
-        }
-
-        var yTexRef: CVMetalTexture?
-        var uvTexRef: CVMetalTexture?
-        let uvW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 1)
-        let uvH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1)
-        let s1 = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pixelBuffer, nil, .r8Unorm, w, h, 0, &yTexRef)
-        let s2 = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pixelBuffer, nil, .rg8Unorm, uvW, uvH, 1, &uvTexRef)
-        guard s1 == kCVReturnSuccess, s2 == kCVReturnSuccess,
-              let yTex = yTexRef.flatMap({ CVMetalTextureGetTexture($0) }),
-              let uvTex = uvTexRef.flatMap({ CVMetalTextureGetTexture($0) }) else {
-            renderSemaphore.signal()
-            return
-        }
-
-        let isVideoRange: Int32 = (CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) ? 1 : 0
-        let profCode: Int32
-        switch activeProfile {
-        case .neutral, .g4Natural, .g4Authentic, .g4Cinema: profCode = 0
-        case .authentic: profCode = 1
-        case .monochrome: profCode = 2
-        case .documentary: profCode = 3
-        case .classic: profCode = 4
-        case .character: profCode = 5
-        }
-
-        // Retain pixelBuffer and CVMetalTexture handles until GPU command buffer completion
-        // so CoreVideo cannot recycle the underlying IOSurface mid-draw.
-        let retainedY = yTexRef
-        let retainedUV = uvTexRef
-        let retainedBuffer = pixelBuffer
-
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            guard let drawable = self.mtkView.currentDrawable,
-                  let rpd = self.mtkView.currentRenderPassDescriptor,
-                  let cmd = queue.makeCommandBuffer(),
-                  let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
-                _ = (retainedY, retainedUV, retainedBuffer)
-                self.renderSemaphore.signal()
-                return
-            }
-            var u = Uniforms(videoRange: isVideoRange, profileMode: profCode, shadowLinearize: 1.18, padding: 0)
-            enc.setRenderPipelineState(pso)
-            enc.setFragmentTexture(yTex, index: 0)
-            enc.setFragmentTexture(uvTex, index: 1)
-            enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
-            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-            enc.endEncoding()
-            cmd.present(drawable)
-            cmd.addCompletedHandler { [weak self] _ in
-                _ = (retainedY, retainedUV, retainedBuffer)
-                self?.renderSemaphore.signal()
-            }
-            cmd.commit()
         }
     }
 
@@ -384,7 +243,8 @@ final class MetalPreviewContainer: UIView {
         let rect = imageRect
         mtkView.frame = rect
         let scale = window?.screen.scale ?? UIScreen.main.scale
-        mtkView.drawableSize = CGSize(width: max(1, rect.width * scale), height: max(1, rect.height * scale))
+        let cap = min(scale, 1920 / max(1, max(rect.width, rect.height)), 1080 / max(1, min(rect.width, rect.height)))
+        mtkView.drawableSize = CGSize(width: max(1, floor(rect.width * cap)), height: max(1, floor(rect.height * cap)))
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -423,7 +283,9 @@ final class MetalPreviewContainer: UIView {
 
 struct MetalCameraPreview: UIViewRepresentable {
     let analyzer: PreviewAnalyzer
-    let activeProfile: ColorProfile
+    let selection: RenderSelection
+    let format: CaptureFormat
+    let failure: () -> Void
     let guide: CompositionGuide
     let overlayImage: CGImage?
     let interfaceOrientation: UIInterfaceOrientation
@@ -435,14 +297,14 @@ struct MetalCameraPreview: UIViewRepresentable {
     func makeUIView(context: Context) -> MetalPreviewContainer {
         let view = MetalPreviewContainer()
         view.interfaceOrientation = interfaceOrientation
-        analyzer.onPreviewFrame = { [weak view] buffer in
-            view?.enqueueFrame(buffer)
-        }
+        view.bind(analyzer)
         return view
     }
 
     func updateUIView(_ uiView: MetalPreviewContainer, context: Context) {
-        uiView.activeProfile = activeProfile
+        uiView.selection = selection
+        uiView.format = format
+        uiView.failure = failure
         uiView.guide = guide
         uiView.overlayImage = overlayImage
         uiView.interfaceOrientation = interfaceOrientation
@@ -450,9 +312,6 @@ struct MetalCameraPreview: UIViewRepresentable {
         uiView.focusPoint = focusPoint
         uiView.lockPoint = lockPoint
         uiView.verticalEVDrag = verticalEVDrag
-        analyzer.onPreviewFrame = { [weak uiView] buffer in
-            uiView?.enqueueFrame(buffer)
-        }
         uiView.setNeedsLayout()
     }
 

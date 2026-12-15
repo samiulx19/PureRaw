@@ -37,11 +37,42 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
 
     var onExposureMetrics: ((Double, Double) -> Void)? // (brightFraction, medianLuma)
     var onMetrics: ((Double, Double, Int) -> Void)?
-    var onPreviewFrame: ((CVPixelBuffer) -> Void)?
+    typealias FrameHandler = (CVPixelBuffer, PreviewStamp, CameraReadings) -> Void
+    private var handler: FrameHandler?
+    private weak var cameraDevice: AVCaptureDevice?
+    private var lastMonitor: MonitorReading?
+    private var lastForwarded = -Double.infinity
+    private var videoFormat: OSType?
+    private var sensorSize: CMVideoDimensions?
+    private var appliedAngle: CGFloat?
+
+    func setFrameHandler(_ value: @escaping FrameHandler) {
+        stateLock.lock()
+        handler = value
+        stateLock.unlock()
+    }
+
+    func displayed(_ reading: MonitorReading) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if reading.stamp.generation == generation, reading.stamp.lensID == lensID {
+            lastMonitor = reading
+        }
+    }
+
+    func monitorReading(lens: String, sessionSeconds: Double?, uptime: Double, options: SaveOptions) -> MonitorReading? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let reading = lastMonitor, reading.matches(options.format, options.selection),
+              reading.stamp.rejection(lens: lens, generation: generation, sessionNow: sessionSeconds,
+                                      uptime: uptime, validFrom: validFrom) == nil else { return nil }
+        return reading
+    }
 
     func beginEpoch(lens: String, enabled: Bool, sessionSeconds: Double?) {
         stateLock.lock()
         generation &+= 1
+        lastMonitor = nil
         latest = nil
         validFrom = sessionSeconds
         lensID = lens
@@ -112,6 +143,8 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
             throw CameraFailure("This lens cannot attach the preview analysis output.")
         }
         output.alwaysDiscardsLateVideoFrames = true
+        output.automaticallyConfiguresOutputBufferDimensions = false
+        output.deliversPreviewSizedOutputBuffers = false
         session.addOutput(output)
         session.commitConfiguration()
 
@@ -121,7 +154,13 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
             detach(from: session)
             throw CameraFailure("No supported YCbCr preview plane is available for this lens.")
         }
-        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: type]
+        videoFormat = type
+        sensorSize = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+        appliedAngle = nil
+        updateRotation(angle: 0, fallbackOrientation: .landscapeRight)
+        stateLock.lock()
+        cameraDevice = device
+        stateLock.unlock()
         guard device.activeFormat == format, before.isSubset(of: Set(CapabilityReader.candidates(photos))) else {
             detach(from: session)
             throw CameraFailure("Preview analysis unavailable with this lens’s still-photo format.")
@@ -133,6 +172,9 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
     func detach(from session: AVCaptureSession) {
         beginEpoch(lens: "", enabled: false, sessionSeconds: nil)
         output.setSampleBufferDelegate(nil, queue: nil)
+        if let type = videoFormat { output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: type] }
+        videoFormat = nil
+        appliedAngle = nil
         if session.outputs.contains(where: { $0 === output }) {
             session.beginConfiguration()
             session.removeOutput(output)
@@ -146,7 +188,11 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
     }
 
     func updateRotation(angle: CGFloat, fallbackOrientation: AVCaptureVideoOrientation) {
-        guard let connection = output.connection(with: .video) else { return }
+        guard let connection = output.connection(with: .video), let type = videoFormat,
+              let sensor = sensorSize, appliedAngle != angle else { return }
+        // Remove the old orientation's dimensions before rotating the connection.
+        let key = kCVPixelBufferPixelFormatTypeKey as String
+        output.videoSettings = [key: type]
         if #available(iOS 17.0, *) {
             if connection.isVideoRotationAngleSupported(angle) {
                 connection.videoRotationAngle = angle
@@ -154,6 +200,18 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
         } else if connection.isVideoOrientationSupported {
             connection.videoOrientation = fallbackOrientation
         }
+        let portrait: Bool
+        if #available(iOS 17.0, *) {
+            portrait = Int(connection.videoRotationAngle.rounded()) % 180 == 90
+        } else {
+            portrait = connection.videoOrientation == .portrait || connection.videoOrientation == .portraitUpsideDown
+        }
+        let w = Int(sensor.width), h = Int(sensor.height)
+        if let size = PreviewSize.fit(portrait ? h : w, portrait ? w : h) {
+            output.videoSettings = [key: type, kCVPixelBufferWidthKey as String: size.width,
+                                    kCVPixelBufferHeightKey as String: size.height]
+        }
+        appliedAngle = angle
     }
 
     func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
@@ -177,6 +235,7 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
         let constrained = thermalConstrained
         let devMeta = deviceMeta
         let collect = collecting
+        let sink = handler, device = cameraDevice
         let stamp = PreviewStamp(lensID: lensID, generation: generation,
             presentationSeconds: CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds, arrivalUptime: now)
         stateLock.unlock()
@@ -184,9 +243,11 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
         guard active.needsVideoFeed else { return }
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
-        // Forward live CVPixelBuffer at full camera frame rate when Exposure-Aware Metal preview is active.
-        if active.metalPreviewActive {
-            onPreviewFrame?(buffer)
+        // Drop before GPU submission. Never hold a backlog of camera surfaces.
+        if active.metalPreviewActive, let sink, let device,
+           now - lastForwarded >= (constrained ? 0.065 : 0.030) {
+            lastForwarded = now
+            sink(buffer, stamp, DeviceControls.read(device))
         }
 
         // Independent observation. Do not change metering cadence or feed this grid into AE.

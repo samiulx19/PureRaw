@@ -467,7 +467,7 @@ final class RawEngine {
             throw CameraFailure("Could not construct final sRGB CGImage from native Metal output.")
         }
 
-        let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.7.4 (\(name))")
+        let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.8.0 (\(name))")
         let jpegData = try encodeJPEG(cgImage: cgImage, metadata: metadata, quality: 0.95)
         let encodeSeconds = max(0, ProcessInfo.processInfo.systemUptime - tEnc0)
         let totalElapsed = max(0, ProcessInfo.processInfo.systemUptime - totalStart) + decoded.setupDurationSeconds
@@ -618,7 +618,7 @@ final class RawEngine {
             let gpuRenderSeconds = max(0, ProcessInfo.processInfo.systemUptime - renderStart)
 
             let encodeStart = ProcessInfo.processInfo.systemUptime
-            let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.7.4 (Engine 1.0 Legacy)")
+            let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.8.0 (Engine 1.0 Legacy)")
             let jpegData = try encodeJPEG(cgImage: cgImage, metadata: metadata, quality: 0.94)
             let encodeSeconds = max(0, ProcessInfo.processInfo.systemUptime - encodeStart)
             let elapsed = max(0, ProcessInfo.processInfo.systemUptime - start)
