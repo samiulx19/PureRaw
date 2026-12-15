@@ -361,20 +361,24 @@ final class LeicaTextureMetal {
 
         float3 outRGB = rgb0;
 
-        // 1. Edge-aware Oklab (a, b) chroma-plane bilateral cleanup.
+        // 1. Edge-aware Oklab (a, b) chroma-plane bilateral cleanup (7x7 radius-3).
         // Leaves luminance L and exact linear Rec.2020 Y untouched (0.000 EV shift).
         if (u.chromaStrength > 0.0001f && y0 > 1e-7f) {
             float3 centerLab = rec2020_to_oklab(rgbPos);
+            // In deep shadows (Y < 0.14), cube-root Oklab amplifies Bayer chroma mottling;
+            // widen sigmaC gently in darks while keeping sigmaL tight so luminance edges stay razor-sharp.
+            float shadowBoost = 1.0f + 0.75f * (1.0f - l_smoothstep(y0, 0.02f, 0.14f));
+            float effSigmaC = u.sigmaC * shadowBoost;
             float inv2SigL2 = 0.5f / (u.sigmaL * u.sigmaL);
-            float inv2SigC2 = 0.5f / (u.sigmaC * u.sigmaC);
-            const float inv2SigS2 = 0.5f / (1.8f * 1.8f);
+            float inv2SigC2 = 0.5f / (effSigmaC * effSigmaC);
+            const float inv2SigS2 = 0.5f / (2.4f * 2.4f);
 
             float2 abAccum = float2(0.0f);
             float wSum = 0.0f;
 
-            for (int dy = -2; dy <= 2; ++dy) {
+            for (int dy = -3; dy <= 3; ++dy) {
                 int sy = clamp(int(gid.y) + dy, 0, u.height - 1);
-                for (int dx = -2; dx <= 2; ++dx) {
+                for (int dx = -3; dx <= 3; ++dx) {
                     int sx = clamp(int(gid.x) + dx, 0, u.width - 1);
                     float3 nRGB = max(src.read(uint2(sx, sy)).rgb, float3(0.0f));
                     float3 nLab = rec2020_to_oklab(nRGB);

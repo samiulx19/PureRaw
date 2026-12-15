@@ -362,7 +362,7 @@ final class RawEngine {
         let tileRows = 256
         let longEdge = max(width, height)
         let baseHalo = profile.map { G31CPUEngine.requiredHalo(for: $0, longEdge: longEdge) } ?? (2 * G4Metal.radius(longEdge))
-        let halo = max(baseHalo, texturePlan.needsMetalPass ? 2 : 0)
+        let halo = max(baseHalo, texturePlan.needsMetalPass ? 3 : 0)
         if texturePlan.needsMetalPass && leicaTexture == nil {
             leicaTexture = try LeicaTextureMetal(device: renderer.device)
         }
