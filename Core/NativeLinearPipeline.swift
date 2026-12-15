@@ -1,0 +1,57 @@
+import CoreImage
+import Metal
+
+/// Shared by qualified DNG export and the host transfer-function regression.
+enum NativeLinearPipeline {
+    static let rec2020LinearSpace = CGColorSpace(name: CGColorSpace.extendedLinearITUR_2020)!
+
+    static func context(_ dev: MTLDevice) -> CIContext {
+        return CIContext(mtlDevice: dev, options: [
+            .workingColorSpace: rec2020LinearSpace,
+            .workingFormat: CIFormat.RGBAf,
+            .cacheIntermediates: false,
+            .useSoftwareRenderer: false
+        ])
+    }
+
+    static func destination(_ inTex: MTLTexture, _ decCmd: MTLCommandBuffer) -> CIRenderDestination {
+        precondition(inTex.pixelFormat == .rgba32Float)
+        let dest = CIRenderDestination(mtlTexture: inTex, commandBuffer: decCmd)
+        dest.isFlipped = true
+        dest.colorSpace = rec2020LinearSpace
+        dest.alphaMode = .none
+        return dest
+    }
+
+    @discardableResult
+    static func configure(_ rawFilter: CIRAWFilter) -> String {
+        let supported = rawFilter.supportedDecoderVersions
+        let selectedDecoder: String
+        if let chosenRaw = RawDecoderPolicy.selectPreVersion9(from: supported.map(\.rawValue)),
+           let match = supported.first(where: { $0.rawValue == chosenRaw }) {
+            rawFilter.decoderVersion = match
+            selectedDecoder = match.rawValue
+        } else {
+            selectedDecoder = rawFilter.decoderVersion.rawValue
+        }
+
+        // Qualified V0.5.2 linear Rec.2020/D65 configuration (zero double-processing):
+        // - boost=0, shadowBoost=0, localToneMap=0, sharpness=0, NR=0, gamutMapping=false
+        // - extendedDynamicRangeAmount=1.0 preserves full linear highlight headroom above 1.0
+        // - isLensCorrectionEnabled=true reconciles Apple lens shading with desktop DNG FixVignetteRadial
+        rawFilter.isDraftModeEnabled = false
+        rawFilter.scaleFactor = 1.0
+        rawFilter.boostAmount = 0.0
+        rawFilter.boostShadowAmount = 0.0
+        rawFilter.localToneMapAmount = 0.0
+        rawFilter.sharpnessAmount = 0.0
+        rawFilter.moireReductionAmount = 0.0
+        rawFilter.luminanceNoiseReductionAmount = 0.0
+        rawFilter.colorNoiseReductionAmount = 0.0
+        rawFilter.shadowBias = 0.0 // Match DecoderQualifier across lens-specific DNG defaults.
+        rawFilter.extendedDynamicRangeAmount = 1.0
+        rawFilter.isGamutMappingEnabled = false
+        rawFilter.isLensCorrectionEnabled = true
+        return selectedDecoder
+    }
+}

@@ -9,8 +9,6 @@ struct SettingsView: View {
 
     @AppStorage("storageDestination") private var destination: StorageDestination = .files
     @AppStorage("captureFormat") private var captureFormat: CaptureFormat = .raw
-    @AppStorage("colorProfile") private var colorProfile: ColorProfile = .documentary
-    @AppStorage("customRecipeJSON") private var customRecipeJSON = ""
     @AppStorage("logCaptureJSON") private var logJSON = true
     @AppStorage("compositionGuide") private var guide: CompositionGuide = .none
     @AppStorage("histogramMode") private var histogramMode: HistogramMode = .off
@@ -22,7 +20,15 @@ struct SettingsView: View {
     @AppStorage("hardwareShutterEnabled") private var hardwareShutterEnabled = true
     @AppStorage("hideStatusBar") private var hideStatusBar = false
 
-    @State private var recipe: ProcessingRecipe = ProcessingRecipe.defaultRecipe(for: .documentary)
+    private var selection: RenderSelection { camera.rendering }
+    private var recipe: ProcessingRecipe { selection.recipe }
+    private var recipeBinding: Binding<ProcessingRecipe> {
+        Binding(get: { recipe }, set: { updated in
+            guard updated.profile == selection.profile else { return }
+            camera.selectRendering(RenderSelection(recipe: updated, legacyNeutral: selection.engine == .v1Legacy))
+        })
+    }
+
     @State private var showRecipeTuning = false
     @State private var showDNGImporter = false
     @State private var showBatchDNGImporter = false
@@ -59,7 +65,7 @@ struct SettingsView: View {
                 }
             }
         } header: {
-            Text("Observation · 0.7.0")
+            Text("Observation · 0.7.1")
         } footer: {
             Text("Off at launch. While on, every capture also saves the original DNG, JSON, available JPEG and sampled preview in Files → PureRAW → Diagnostics → Phase2A, even for JPEG or Photos only. These private copies remain until you delete them in Files. Use RAW+JPEG for complete evidence. Replay is optional and can warm the phone.")
         }
@@ -156,68 +162,61 @@ struct SettingsView: View {
                 // 3. PROCESSING
                 Section {
                     Picker("Rendering engine", selection: Binding(
-                        get: { camera.state.renderingEngine },
-                        set: { next in
-                            camera.setRenderingEngine(next)
-                            if next == .g31NativeMetal && !colorProfile.isNative {
-                                colorProfile = .documentary
-                            } else if next == .v1Legacy && !ColorProfile.legacyFamily.contains(colorProfile) {
-                                colorProfile = .authentic
-                            }
-                        }
+                        get: { selection.engine },
+                        set: { camera.selectRendering(selection.switching(to: $0)) }
                     )) {
-                        ForEach(RenderingEngineMode.allCases) { eng in Text(eng == .g31NativeMetal ? "Native Metal · G4 / G3.1" : eng.rawValue).tag(eng) }
+                        ForEach(RenderingEngineMode.allCases) { eng in Text(eng.rawValue).tag(eng) }
                     }
 
-                    if camera.state.renderingEngine == .g31NativeMetal {
+                    if selection.engine.isNative {
                         Toggle("Allow G4 / G3.1 on Ultra Wide / Tele / ISO > 800", isOn: Binding(
                             get: { camera.state.allowUnqualifiedG31 },
                             set: { camera.setAllowUnqualifiedG31($0) }
                         ))
                     }
 
-                    Picker("Colour profile", selection: $colorProfile) {
-                        let choices = camera.state.renderingEngine == .g31NativeMetal
-                            ? ColorProfile.allCases
-                            : ColorProfile.legacyFamily
-                        ForEach(choices) { profile in Text(profile.rawValue).tag(profile) }
-                    }
-                    .onChange(of: colorProfile) { next in
-                        let defaults = ProcessingRecipe.defaultRecipe(for: next)
-                        recipe = defaults
-                        customRecipeJSON = RecipePersistence.encode(defaults)
+                    Picker("Colour profile", selection: Binding(
+                        get: { selection.key },
+                        set: { key in
+                            if let choice = RenderSelection.choices.first(where: { $0.key == key }) {
+                                camera.selectRendering(choice)
+                            }
+                        }
+                    )) {
+                        ForEach(RenderSelection.choices, id: \.key) { choice in
+                            Text(choice.label).tag(choice.key)
+                        }
                     }
 
-                    DisclosureGroup(colorProfile.isNative && camera.state.renderingEngine == .g31NativeMetal
+                    DisclosureGroup(selection.engine.isNative
                                     ? "Native exposure trim (frozen profile locked)"
                                     : "Recipe customization (Engine 1.0)",
                                     isExpanded: $showRecipeTuning) {
-                        recipeSlider("Exposure", value: $recipe.exposure, range: -2.0...2.0, format: "%+.2f EV")
-                        if !(colorProfile.isNative && camera.state.renderingEngine == .g31NativeMetal) {
-                            recipeSlider("Contrast", value: $recipe.contrast, range: -0.5...0.5, format: "%+.2f")
+                        recipeSlider("Exposure", value: recipeBinding.exposure, range: -2.0...2.0, format: "%+.2f EV")
+                        if !selection.engine.isNative {
+                            recipeSlider("Contrast", value: recipeBinding.contrast, range: -0.5...0.5, format: "%+.2f")
                             if !recipe.profile.isMonochrome {
-                                recipeSlider("Saturation", value: $recipe.saturation, range: -1.0...0.5, format: "%+.2f")
-                                recipeSlider("Warmth", value: $recipe.warmth, range: -0.5...0.5, format: "%+.2f")
+                                recipeSlider("Saturation", value: recipeBinding.saturation, range: -1.0...0.5, format: "%+.2f")
+                                recipeSlider("Warmth", value: recipeBinding.warmth, range: -0.5...0.5, format: "%+.2f")
                             }
-                            recipeSlider("Shadows", value: $recipe.shadows, range: -0.5...0.5, format: "%+.2f")
-                            recipeSlider("Highlights", value: $recipe.highlights, range: 0.0...1.0, format: "%.2f")
-                            recipeSlider("Sharpness", value: $recipe.sharpness, range: 0.0...1.0, format: "%.2f")
-                            recipeSlider("Noise reduction", value: $recipe.noiseReduction, range: 0.0...1.0, format: "%.2f")
-                            recipeSlider("Grain", value: $recipe.grain, range: 0.0...1.0, format: "%.2f")
+                            recipeSlider("Shadows", value: recipeBinding.shadows, range: -0.5...0.5, format: "%+.2f")
+                            recipeSlider("Highlights", value: recipeBinding.highlights, range: 0.0...1.0, format: "%.2f")
+                            recipeSlider("Sharpness", value: recipeBinding.sharpness, range: 0.0...1.0, format: "%.2f")
+                            recipeSlider("Noise reduction", value: recipeBinding.noiseReduction, range: 0.0...1.0, format: "%.2f")
+                            recipeSlider("Grain", value: recipeBinding.grain, range: 0.0...1.0, format: "%.2f")
                         } else {
                             Text("The selected native profile is frozen. Only exposure trim is adjustable.")
                                 .font(.caption2).foregroundStyle(.secondary)
                         }
-                        Button("Reset to \(colorProfile.rawValue) defaults") {
-                            recipe = ProcessingRecipe.defaultRecipe(for: colorProfile)
-                            customRecipeJSON = RecipePersistence.encode(recipe)
+                        Button("Reset to \(selection.label) defaults") {
+                            camera.selectRendering(.profile(selection.profile, legacyNeutral: !selection.engine.isNative))
                         }
                     }
 
                     Button {
                         showDNGImporter = true
                     } label: {
-                        Label("Import DNG & Render \(colorProfile.rawValue)", systemImage: "doc.badge.plus")
+                        Label("Import DNG & Render \(selection.label)", systemImage: "doc.badge.plus")
                     }
                     .disabled(camera.state.importingDNG || camera.state.batchExporting)
 
@@ -275,7 +274,7 @@ struct SettingsView: View {
                 Section {
                     Toggle("Log capture JSON diagnostics", isOn: $logJSON)
                     LabeledContent("RAW decoder policy", value: "CIRAWFilter (pre-RAW-9, EDR 1.0)")
-                    LabeledContent("Working space", value: camera.state.renderingEngine == .g31NativeMetal ? "Linear Rec.2020 (Float32 Metal)" : "Extended Linear sRGB (RGBAh)")
+                    LabeledContent("Working space", value: selection.engine.isNative ? "Linear Rec.2020 (Float32 Metal)" : "Extended Linear sRGB (RGBAh)")
 
                     DisclosureGroup("Performance diagnostics (measured)") {
                         let m = camera.state.metrics
@@ -339,7 +338,13 @@ struct SettingsView: View {
                 // 5. ABOUT
                 Section("About") {
                     LabeledContent("PureRAW", value: "v\(appVersion) (\(buildNumber))")
-                    LabeledContent("Active Engine", value: camera.state.renderingEngine.rawValue)
+                    LabeledContent("Active Engine", value: selection.engine.rawValue)
+                    LabeledContent("Active profile", value: selection.label)
+                    if let last = camera.state.lastCapture?.record.renderDiagnostics {
+                        LabeledContent("Last capture engine", value: last.renderingEngine ?? "Unknown")
+                        LabeledContent("Last JPEG profile", value: last.profileID ?? "Unknown")
+                        if let reason = last.fallbackReason { Text(reason).foregroundStyle(.orange) }
+                    }
                     LabeledContent("Indexed captures", value: "\(camera.state.library.count)")
                     LabeledContent("Physical rear lenses", value: "\(camera.state.lenses.count)")
                     if let repoURL = URL(string: "https://github.com/samiulx19/PureRaw") {
@@ -356,15 +361,9 @@ struct SettingsView: View {
             }
         }
         .tint(CameraStyle.accent)
-        .onAppear {
-            recipe = RecipePersistence.load(profile: colorProfile, rawJSON: customRecipeJSON)
-        }
-        .onChange(of: recipe) { updated in
-            customRecipeJSON = RecipePersistence.encode(updated)
-        }
         .fileImporter(isPresented: $showDNGImporter, allowedContentTypes: dngContentTypes) { result in
             if case .success(let url) = result {
-                camera.renderImportedDNG(url: url, recipe: recipe, logJSON: logJSON)
+                camera.renderImportedDNG(url: url, selection: selection, logJSON: logJSON)
             }
         }
         .fileImporter(isPresented: $showBatchDNGImporter, allowedContentTypes: dngContentTypes) { result in

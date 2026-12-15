@@ -7,9 +7,10 @@ final class G4Tests: XCTestCase {
             XCTAssertNotNil(profile.g4Look)
             func native(_ mode: RenderingEngineMode, _ iso: Double, _ lens: String, _ override: Bool) -> Bool {
                 G31QualificationPolicy.route(requestedMode: mode, profile: profile,
-                    lensDeviceType: lens, iso: iso, allowUnqualifiedG31: override).useNativeG31
+                    lensDeviceType: lens, iso: iso, allowUnqualifiedG31: override).native == .g4(profile.g4Look!)
             }
             let wide = G31QualificationPolicy.wideDeviceType
+            XCTAssertTrue(native(.g4NativeMetal,800,wide,false))
             XCTAssertTrue(native(.g31NativeMetal,800,wide,false))
             XCTAssertFalse(native(.g31NativeMetal,801,wide,false))
             XCTAssertFalse(native(.g31NativeMetal,100,G31QualificationPolicy.telephotoDeviceType,false))

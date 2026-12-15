@@ -2,7 +2,7 @@ name: PureRAW unsigned iOS build
 
 on:
   push:
-    branches: [main, milestone/v0.2, milestone/v0.3, milestone/v0.4, milestone/v0.5, integration/g3.1-phase1, milestone/v0.6.0-native-g3.1, codex/v0.6.1-phase2a-diagnostics, codex/v0.6.2-shadow-orientation, codex/v0.7.0-signature-g4]
+    branches: [main, milestone/v0.2, milestone/v0.3, milestone/v0.4, milestone/v0.5, integration/g3.1-phase1, milestone/v0.6.0-native-g3.1, codex/v0.6.1-phase2a-diagnostics, codex/v0.6.2-shadow-orientation, codex/v0.7.0-signature-g4, codex/v0.7.1-profile-routing]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -38,8 +38,8 @@ jobs:
         id: parity
         run: |
           log="$RUNNER_TEMP/swift-tests.log"
-          grep '^G4RESULT ' "$log" >> "$GITHUB_STEP_SUMMARY" || true
-          echo "result=$(grep '^G4RESULT ' "$log" | cut -c 10- | paste -sd '|' -)" >> "$GITHUB_OUTPUT"
+          grep -E '^G4(RESULT|TRANSFER) ' "$log" >> "$GITHUB_STEP_SUMMARY" || true
+          echo "result=$(grep -E '^G4(RESULT|TRANSFER) ' "$log" | cut -c 10- | paste -sd '|' -)" >> "$GITHUB_OUTPUT"
           grep -E 'G4ERROR|error:' "$log" | head -6 | while read -r message; do echo "::error::$message"; done || true
 
       - name: G4 ${{ steps.parity.outputs.result }}
@@ -65,15 +65,15 @@ jobs:
         run: |
           bash scripts/package-ipa.sh \
             build/DerivedData/Build/Products/Release-iphoneos/PureRAW.app \
-            build/PureRAW-V0.7.0-unsigned.ipa
-          shasum -a 256 build/PureRAW-V0.7.0-unsigned.ipa >> "$GITHUB_STEP_SUMMARY"
+            build/PureRAW-V0.7.1-unsigned.ipa
+          shasum -a 256 build/PureRAW-V0.7.1-unsigned.ipa >> "$GITHUB_STEP_SUMMARY"
 
-          echo "sha=$(shasum -a 256 build/PureRAW-V0.7.0-unsigned.ipa | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          echo "sha=$(shasum -a 256 build/PureRAW-V0.7.1-unsigned.ipa | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
 
       - name: Upload IPA ${{ steps.ipa.outputs.sha }}
         uses: actions/upload-artifact@v7
         with:
-          name: PureRAW-V0.7.0-unsigned-arm64
-          path: build/PureRAW-V0.7.0-unsigned.ipa
+          name: PureRAW-V0.7.1-unsigned-arm64
+          path: build/PureRAW-V0.7.1-unsigned.ipa
           if-no-files-found: error
           compression-level: 0

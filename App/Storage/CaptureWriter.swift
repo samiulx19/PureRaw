@@ -29,9 +29,9 @@ enum CaptureWriter {
     // Processing / file queue only. Preserves original DNG bytes and retains recovery DNG if JPEG rendering fails.
     static func processAndSave(_ raw: CapturedRAW, options: SaveOptions, engine: RawEngine,
                                store: CaptureStore,
-                               engineMode: RenderingEngineMode = .g31NativeMetal,
                                allowUnqualifiedG31: Bool = false, observation: CaptureObservation? = nil,
                                delivered: Double) -> (shot: SavedShot, thumbnail: UIImage?, record: CaptureRecord, failed: Bool) {
+        let engineMode = options.selection.engine
         let started = ProcessInfo.processInfo.systemUptime
         var metadata = raw.metadata
         metadata.captureFormat = options.format
@@ -63,6 +63,9 @@ enum CaptureWriter {
         var locations: [String] = []
         var issues: [String] = []
 
+        if let reason = renderedJPEG?.diagnostics.fallbackReason {
+            issues.append("JPEG used Engine 1.0. " + reason)
+        }
         if let renderError {
             issues.append("JPEG render failed (\(renderError.localizedDescription)). Retained original DNG.")
         }

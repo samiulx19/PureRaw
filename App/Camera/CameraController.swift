@@ -35,7 +35,6 @@ struct CameraState {
     var exposureStrategy: ExposureStrategy = .balancedRAW
     var previewMode: PreviewPipelineMode = .standardISP
     var reduceISPToneMapping: Bool = true
-    var renderingEngine: RenderingEngineMode = .g31NativeMetal
     var allowUnqualifiedG31: Bool = false
     var highlightOffsetEV: Double = 0
     var lenses: [Lens] = []
@@ -87,6 +86,8 @@ final class CameraController: ObservableObject {
     let analyzer = PreviewAnalyzer()
     let levelMonitor = LevelMonitor()
     @Published private(set) var state = CameraState()
+    // Main-thread UI state. Camera queues consume only immutable snapshots.
+    @Published private(set) var rendering = RenderSelection.restore(.standard)
 
     private let queue = DispatchQueue(label: "org.pureraw.camera.session", qos: .userInitiated)
     private let fileQueue = DispatchQueue(label: "org.pureraw.camera.files", qos: .userInitiated)
@@ -134,7 +135,6 @@ final class CameraController: ObservableObject {
         static let exposureStrategy = "exposureStrategy"
         static let previewMode = "previewPipelineMode"
         static let reduceISPToneMapping = "reduceISPToneMapping"
-        static let renderingEngine = "renderingEngineMode"
         static let allowUnqualifiedG31 = "allowUnqualifiedG31"
         static let manualKelvin = "persistedManualKelvin"
     }
@@ -158,10 +158,7 @@ final class CameraController: ObservableObject {
         if defaults.object(forKey: PrefKey.reduceISPToneMapping) != nil {
             current.reduceISPToneMapping = defaults.bool(forKey: PrefKey.reduceISPToneMapping)
         }
-        if let rawEngine = defaults.string(forKey: PrefKey.renderingEngine),
-           let restoredEngine = RenderingEngineMode(rawValue: rawEngine) {
-            current.renderingEngine = restoredEngine
-        }
+        rendering.persist(defaults)
         if defaults.object(forKey: PrefKey.allowUnqualifiedG31) != nil {
             current.allowUnqualifiedG31 = defaults.bool(forKey: PrefKey.allowUnqualifiedG31)
         }
@@ -589,13 +586,10 @@ final class CameraController: ObservableObject {
         }
     }
 
-    func setRenderingEngine(_ mode: RenderingEngineMode) {
-        enqueue { camera in
-            guard camera.current.renderingEngine != mode else { return }
-            camera.current.renderingEngine = mode
-            UserDefaults.standard.set(mode.rawValue, forKey: PrefKey.renderingEngine)
-            camera.publish()
-        }
+    func selectRendering(_ selection: RenderSelection) {
+        guard rendering != selection else { return }
+        rendering = selection
+        selection.persist(.standard)
     }
 
     func setAllowUnqualifiedG31(_ enabled: Bool) {
@@ -1048,7 +1042,7 @@ final class CameraController: ObservableObject {
             meteringXY: device.isExposurePointOfInterestSupported ? [Double(point.x), Double(point.y)] : nil,
             locked: current.aeafLocked, rotationDegrees: photoAngle,
             previewMode: current.previewMode, reduceISP: current.reduceISPToneMapping,
-            requestedEngine: current.renderingEngine, overrideEnabled: current.allowUnqualifiedG31,
+            requestedEngine: options.selection.engine, overrideEnabled: current.allowUnqualifiedG31,
             recipe: options.recipe, destination: options.destination, format: options.format, logJSON: options.logJSON,
             thermal: current.metrics.thermalStateLabel, queueDepth: current.processingCount, controls: controlHistory)
         let observation = current.observationEnabled ? CaptureObservation(request: request, preview: preview) : nil
@@ -1068,14 +1062,13 @@ final class CameraController: ObservableObject {
                     camera.queueGate.begin()
                     camera.current.processingCount = camera.queueGate.inFlight
                     camera.current.metrics.processingQueueDepth = camera.queueGate.inFlight
-                    // Keep V0.6.0's live decision point. The request and actual route are separate evidence.
+                    // The in-flight request owns the engine and qualification override.
                     let delivered = ProcessInfo.processInfo.systemUptime
-                    let engineMode = camera.current.renderingEngine
-                    let allowUnqual = camera.current.allowUnqualifiedG31
+                    let allowUnqual = request.overrideEnabled
                     camera.processingQueue.async {
                         let outcome = CaptureWriter.processAndSave(
                             raw, options: options, engine: camera.engine, store: camera.store,
-                            engineMode: engineMode, allowUnqualifiedG31: allowUnqual, observation: observation, delivered: delivered
+                            allowUnqualifiedG31: allowUnqual, observation: observation, delivered: delivered
                         )
                         camera.enqueue { controller in
                             controller.queueGate.end()
@@ -1346,12 +1339,13 @@ final class CameraController: ObservableObject {
         }
     }
 
-    func renderImportedDNG(url: URL, recipe: ProcessingRecipe, logJSON: Bool) {
+    func renderImportedDNG(url: URL, selection: RenderSelection, logJSON: Bool) {
         enqueue { camera in
             guard !camera.current.importingDNG else { return }
             camera.current.importingDNG = true
             camera.current.lastImport = nil
-            let engineMode = camera.current.renderingEngine
+            let engineMode = selection.engine
+            let recipe = selection.recipe
             let allowUnqual = camera.current.allowUnqualifiedG31
             camera.publish()
 
@@ -1363,12 +1357,12 @@ final class CameraController: ObservableObject {
                 let outcome: ImportedRender
                 do {
                     let data = try Data(contentsOf: url)
-                    // Imported DNGs have unknown lens metadata; allow G3.1 when requested by user.
+                    // Imported DNGs have unknown lens metadata; explicit native imports retain the existing import policy.
                     let renderCtx = RenderContext(
                         engineMode: engineMode,
                         lensDeviceType: G31QualificationPolicy.wideDeviceType,
                         captureISO: nil,
-                        allowUnqualifiedG31: allowUnqual || engineMode == .g31NativeMetal
+                        allowUnqualifiedG31: allowUnqual || engineMode.isNative
                     )
                     let rendered = try camera.engine.render(dngData: data, recipe: recipe, context: renderCtx)
                     let saved = try camera.store.saveRenderedImport(

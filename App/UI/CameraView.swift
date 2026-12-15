@@ -15,24 +15,6 @@ enum CameraStyle {
     }
 }
 
-enum RecipePersistence {
-    static func load(profile: ColorProfile, rawJSON: String) -> ProcessingRecipe {
-        if !rawJSON.isEmpty,
-           let data = rawJSON.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode(ProcessingRecipe.self, from: data),
-           decoded.profile == profile {
-            return decoded.clamped()
-        }
-        return ProcessingRecipe.defaultRecipe(for: profile)
-    }
-
-    static func encode(_ recipe: ProcessingRecipe) -> String {
-        guard let data = try? JSONEncoder().encode(recipe.clamped()),
-              let text = String(data: data, encoding: .utf8) else { return "" }
-        return text
-    }
-}
-
 struct CameraView: View {
     @ObservedObject var camera: CameraController
     @ObservedObject private var analyzer: PreviewAnalyzer
@@ -51,8 +33,7 @@ struct CameraView: View {
 
     @AppStorage("storageDestination") private var destination: StorageDestination = .files
     @AppStorage("captureFormat") private var captureFormat: CaptureFormat = .raw
-    @AppStorage("colorProfile") private var colorProfile: ColorProfile = .documentary
-    @AppStorage("customRecipeJSON") private var customRecipeJSON = ""
+    private var colorProfile: ColorProfile { camera.rendering.profile }
     @AppStorage("logCaptureJSON") private var logJSON = true
     @AppStorage("compositionGuide") private var guide: CompositionGuide = .none
     @AppStorage("histogramMode") private var histogramMode: HistogramMode = .off
@@ -75,11 +56,8 @@ struct CameraView: View {
     private var canShoot: Bool {
         state.canCapture && (!destination.includesPhotos || state.photosAllowed)
     }
-    private var activeRecipe: ProcessingRecipe {
-        RecipePersistence.load(profile: colorProfile, rawJSON: customRecipeJSON)
-    }
     private var currentSaveOptions: SaveOptions {
-        SaveOptions(destination: destination, format: captureFormat, recipe: activeRecipe, logJSON: logJSON)
+        SaveOptions(destination: destination, format: captureFormat, selection: camera.rendering, logJSON: logJSON)
     }
     private var currentAnalysisSettings: AnalysisSettings {
         AnalysisSettings(
@@ -548,30 +526,16 @@ struct CameraView: View {
     }
 
     private var profileMenu: some View {
-        let isG31Engine = state.renderingEngine == .g31NativeMetal
-        let activeBadge = isG31Engine && colorProfile.isNative ? (colorProfile.g4Look == nil ? "G3.1" : "G4") : "V1"
+        let activeBadge = camera.rendering.engine.shortLabel
         return Menu {
-            if isG31Engine {
-                Section("Signature G4 (Native Metal)") {
-                    ForEach(ColorProfile.g4Family) { profile in
-                        profileMenuItem(profile, subtitle: nil)
-                    }
-                }
-                Section("PureRAW G3.1 (Native Metal)") {
-                    ForEach(ColorProfile.g31Family) { profile in
-                        profileMenuItem(profile, subtitle: profile == .documentary ? "Default" : nil)
-                    }
-                }
-                Section("Engine 1.0 (Legacy)") {
-                    profileMenuItem(.authentic, subtitle: "Legacy")
-                    profileMenuItem(.monochrome, subtitle: "Legacy")
-                }
-            } else {
-                Section("Engine 1.0 (Legacy)") {
-                    ForEach(ColorProfile.legacyFamily) { profile in
-                        profileMenuItem(profile, subtitle: nil)
-                    }
-                }
+            Section("Signature G4 (Native Metal)") {
+                ForEach(ColorProfile.g4Family) { profile in profileMenuItem(.profile(profile)) }
+            }
+            Section("PureRAW G3.1 (Native Metal)") {
+                ForEach(ColorProfile.g31Family) { profile in profileMenuItem(.profile(profile)) }
+            }
+            Section("Engine 1.0 (Legacy)") {
+                ForEach(ColorProfile.legacyFamily) { profile in profileMenuItem(.profile(profile, legacyNeutral: true)) }
             }
         } label: {
             VStack(alignment: .trailing, spacing: 2) {
@@ -582,7 +546,7 @@ struct CameraView: View {
                     Circle()
                         .fill(captureFormat.rendersJPEG ? CameraStyle.accent : .white.opacity(0.35))
                         .frame(width: 6, height: 6)
-                    Text(colorProfile.rawValue)
+                    Text(camera.rendering.label)
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(captureFormat.rendersJPEG ? .white : .white.opacity(0.55))
                 }
@@ -590,18 +554,16 @@ struct CameraView: View {
             .padding(.horizontal, 9).padding(.vertical, 6)
             .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
         }
-        .accessibilityLabel("Colour profile for rendered JPEG, \(colorProfile.rawValue)")
+        .accessibilityLabel("Colour profile for rendered JPEG, \(camera.rendering.label)")
     }
 
-    private func profileMenuItem(_ profile: ColorProfile, subtitle: String?) -> some View {
+    private func profileMenuItem(_ choice: RenderSelection) -> some View {
         Button {
-            colorProfile = profile
-            let defaults = ProcessingRecipe.defaultRecipe(for: profile)
-            customRecipeJSON = RecipePersistence.encode(defaults)
+            camera.selectRendering(choice)
             if hapticsEnabled { UISelectionFeedbackGenerator().selectionChanged() }
         } label: {
-            let title = subtitle.map { "\(profile.rawValue) (\($0))" } ?? profile.rawValue
-            if colorProfile == profile {
+            let title = choice.label
+            if camera.rendering.engine == choice.engine && colorProfile == choice.profile {
                 Label(title, systemImage: "checkmark")
             } else {
                 Text(title)

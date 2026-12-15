@@ -13,11 +13,19 @@ import simd
 // Do NOT alter creative coefficients or relax numerical acceptance thresholds.
 
 enum RenderingEngineMode: String, CaseIterable, Identifiable, Codable {
+    case g4NativeMetal = "G4 Native Metal"
     case g31NativeMetal = "G3.1 Native Metal (Beta)"
     case v1Legacy = "Engine 1.0 (Legacy)"
 
     var id: Self { self }
-    var shortLabel: String { self == .g31NativeMetal ? "G3.1" : "V1" }
+    var isNative: Bool { self != .v1Legacy }
+    var shortLabel: String {
+        switch self {
+        case .g4NativeMetal: return "G4"
+        case .g31NativeMetal: return "G3.1"
+        case .v1Legacy: return "V1"
+        }
+    }
 }
 
 enum G31ProfileID: String, CaseIterable, Identifiable, Codable {
@@ -237,7 +245,8 @@ enum LensQualificationStatus: String, Codable, Equatable {
 }
 
 struct EngineRoutingDecision: Equatable {
-    let useNativeG31: Bool
+    let native: NativeProfile?
+    var useNativeG31: Bool { native?.engine == .g31NativeMetal }
     let qualification: LensQualificationStatus
     let fallbackReason: String?
 }
@@ -267,24 +276,29 @@ enum G31QualificationPolicy {
         allowUnqualifiedG31: Bool
     ) -> EngineRoutingDecision {
         let qual = evaluate(lensDeviceType: lensDeviceType, iso: iso)
-        guard requestedMode == .g31NativeMetal else {
-            return EngineRoutingDecision(useNativeG31: false, qualification: qual, fallbackReason: nil)
+        guard requestedMode.isNative else {
+            return EngineRoutingDecision(native: nil, qualification: qual, fallbackReason: nil)
         }
-        guard profile.isNative else {
+        let target: NativeProfile
+        if let look = profile.g4Look {
+            target = .g4(look)
+        } else if let id = profile.g31ProfileID {
+            target = .g31(id)
+        } else {
             return EngineRoutingDecision(
-                useNativeG31: false,
+                native: nil,
                 qualification: qual,
                 fallbackReason: "Profile '\(profile.rawValue)' belongs to Engine 1.0 (Legacy)."
             )
         }
         if !qual.isProvisionallyQualified && !allowUnqualifiedG31 {
             return EngineRoutingDecision(
-                useNativeG31: false,
+                native: nil,
                 qualification: qual,
                 fallbackReason: "Explicit fallback to Engine 1.0: \(qual.humanDescription)."
             )
         }
-        return EngineRoutingDecision(useNativeG31: true, qualification: qual, fallbackReason: nil)
+        return EngineRoutingDecision(native: target, qualification: qual, fallbackReason: nil)
     }
 }
 

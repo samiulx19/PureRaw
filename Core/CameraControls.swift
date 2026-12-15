@@ -201,7 +201,8 @@ enum StorageDestination: String, CaseIterable, Identifiable, Codable {
 struct SaveOptions {
     let destination: StorageDestination
     let format: CaptureFormat
-    let recipe: ProcessingRecipe
+    let selection: RenderSelection
+    var recipe: ProcessingRecipe { selection.recipe }
     let logJSON: Bool
 }
 

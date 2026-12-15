@@ -91,7 +91,6 @@ final class RawEngine {
     static let lensShadingReconciliationNote = "CIRAWFilter isLensCorrectionEnabled=true (reconciles Apple lens shading with desktop LibRaw v2-r2 + DNG OpcodeList3 FixVignetteRadial; verified within -0.0008..-0.0034 EV on Wide iPhone 12 Pro)"
 
     private let legacyWorkingSpace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
-    private let rec2020LinearSpace = CGColorSpace(name: CGColorSpace.extendedLinearITUR_2020)!
     private let outputColorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
 
     private lazy var legacyContext: CIContext = {
@@ -109,14 +108,9 @@ final class RawEngine {
     }()
 
     private var g4Renderer: G4Metal?
-    private lazy var g31DecodeContext: CIContext? = {
+    private lazy var nativeDecodeContext: CIContext? = {
         guard let dev = metalRenderer?.device else { return nil }
-        return CIContext(mtlDevice: dev, options: [
-            .workingColorSpace: rec2020LinearSpace,
-            .workingFormat: CIFormat.RGBAf,
-            .cacheIntermediates: false,
-            .useSoftwareRenderer: false
-        ])
+        return NativeLinearPipeline.context(dev)
     }()
 
     func purgeGPUPool() {
@@ -141,9 +135,10 @@ final class RawEngine {
             allowUnqualifiedG31: renderCtx.allowUnqualifiedG31
         )
 
-        if routing.useNativeG31 {
-            if let renderer = metalRenderer, let decodeCtx = g31DecodeContext {
+        if let target = routing.native {
+            if let renderer = metalRenderer, let decodeCtx = nativeDecodeContext {
                 return try renderNative(
+                    target: target,
                     dngData: dngData,
                     recipe: recipe,
                     iso: effectiveISO,
@@ -183,7 +178,7 @@ final class RawEngine {
         captureISO: Double? = nil,
         isCancelled: (() -> Bool)? = nil
     ) throws -> [(profile: G31ProfileID, rendered: RenderedJPEG)] {
-        guard let renderer = metalRenderer, let decodeCtx = g31DecodeContext else {
+        guard let renderer = metalRenderer, let decodeCtx = nativeDecodeContext else {
             throw G31MetalError.metalUnavailable
         }
         let effectiveISO = extractISO(from: dngData) ?? captureISO ?? 100.0
@@ -200,6 +195,7 @@ final class RawEngine {
             var rec = ProcessingRecipe.defaultRecipe(for: pid.colorProfile)
             rec.exposure = ev
             let rendered = try executeNativeTiledMetal(
+                target: .g31(pid),
                 decoded: decoded,
                 dngData: dngData,
                 recipe: rec.clamped(),
@@ -233,33 +229,7 @@ final class RawEngine {
 
         // Explicitly avoid Apple's RAW 9 CoreML decoder on iOS 27; select highest supported pre-9 decoder.
         trace?.defaults = (rawFilter.exposure, rawFilter.baselineExposure, rawFilter.decoderVersion.rawValue)
-        let supported = rawFilter.supportedDecoderVersions
-        let selectedDecoder: String
-        if let chosenRaw = RawDecoderPolicy.selectPreVersion9(from: supported.map(\.rawValue)),
-           let match = supported.first(where: { $0.rawValue == chosenRaw }) {
-            rawFilter.decoderVersion = match
-            selectedDecoder = match.rawValue
-        } else {
-            selectedDecoder = rawFilter.decoderVersion.rawValue
-        }
-
-        // Qualified V0.5.2 linear Rec.2020/D65 configuration (zero double-processing):
-        // - boost=0, shadowBoost=0, localToneMap=0, sharpness=0, NR=0, gamutMapping=false
-        // - extendedDynamicRangeAmount=1.0 preserves full linear highlight headroom above 1.0
-        // - isLensCorrectionEnabled=true reconciles Apple lens shading with desktop DNG FixVignetteRadial
-        rawFilter.isDraftModeEnabled = false
-        rawFilter.scaleFactor = 1.0
-        rawFilter.boostAmount = 0.0
-        rawFilter.boostShadowAmount = 0.0
-        rawFilter.localToneMapAmount = 0.0
-        rawFilter.sharpnessAmount = 0.0
-        rawFilter.moireReductionAmount = 0.0
-        rawFilter.luminanceNoiseReductionAmount = 0.0
-        rawFilter.colorNoiseReductionAmount = 0.0
-        rawFilter.shadowBias = 0.0 // Match DecoderQualifier across lens-specific DNG defaults.
-        rawFilter.extendedDynamicRangeAmount = 1.0
-        rawFilter.isGamutMappingEnabled = false
-        rawFilter.isLensCorrectionEnabled = true
+        let selectedDecoder = NativeLinearPipeline.configure(rawFilter)
 
         guard let image = rawFilter.outputImage else {
             throw CameraFailure("RAW decoder produced no image.")
@@ -281,6 +251,7 @@ final class RawEngine {
     }
 
     private func renderNative(
+        target: NativeProfile,
         dngData: Data,
         recipe: ProcessingRecipe,
         iso: Double,
@@ -298,6 +269,7 @@ final class RawEngine {
                 }
             }
             return try executeNativeTiledMetal(
+                target: target,
                 decoded: decoded,
                 dngData: dngData,
                 recipe: recipe.clamped(),
@@ -311,6 +283,7 @@ final class RawEngine {
     }
 
     private func executeNativeTiledMetal(
+        target: NativeProfile,
         decoded: QualifiedDecodedRAW,
         dngData: Data,
         recipe: ProcessingRecipe,
@@ -323,21 +296,26 @@ final class RawEngine {
     ) throws -> RenderedJPEG {
         let totalStart = ProcessInfo.processInfo.systemUptime
         trace?.recipeGain = Double(Float(pow(2.0, recipe.exposure)))
-        let profileID = recipe.profile.g31ProfileID
-        let look = recipe.profile.g4Look
+        let profileID: G31ProfileID?
+        let look: G4Look?
         let name: String
         let identifier: String
         let digest: String
-        if let look {
+        switch target {
+        case .g4(let selected):
+            look = selected
+            profileID = nil
             if g4Renderer == nil { g4Renderer = try G4Metal(device: renderer.device) }
             name = recipe.profile.rawValue
-            identifier = look.id
-            digest = look.hash
-        } else if let profileID {
-            name = profileID.displayName
-            identifier = profileID.rawValue
-            digest = profileID.frozenParametersSHA256
-        } else { throw CameraFailure("Invalid native profile.") }
+            identifier = selected.id
+            digest = selected.hash
+        case .g31(let selected):
+            profileID = selected
+            look = nil
+            name = selected.displayName
+            identifier = selected.rawValue
+            digest = selected.frozenParametersSHA256
+        }
         var peak = Self.currentMemoryFootprintMB()
         func sampleFootprint() {
             if let value = Self.currentMemoryFootprintMB() { peak = max(peak ?? 0, value) }
@@ -403,10 +381,7 @@ final class RawEngine {
                 guard let decCmd = renderer.commandQueue.makeCommandBuffer() else {
                     throw G31MetalError.commandBufferFailed("Failed to allocate decode command buffer.")
                 }
-                let dest = CIRenderDestination(mtlTexture: inTex, commandBuffer: decCmd)
-                dest.isFlipped = true
-                dest.colorSpace = rec2020LinearSpace
-                dest.alphaMode = .none
+                let dest = NativeLinearPipeline.destination(inTex, decCmd)
                 // With isFlipped=true, Metal row 0 maps to top of inTex (destY = inTex.height - 1).
                 // Placing srcRect at y = inTex.height - stripH maps visual rows [lo..<hi] to Metal rows [0..<stripH]
                 // identically for full tiles (stripH == inTex.height) and the shorter final tile (stripH < inTex.height).
@@ -420,7 +395,7 @@ final class RawEngine {
                 }
                 decodeAccum += max(0, ProcessInfo.processInfo.systemUptime - tDec0)
 
-                // 2. Run G3.1 Guided-Filter microcontrast + fused creative kernel on GPU.
+                // 2. Run native Guided-Filter microcontrast + fused creative kernel on GPU.
                 let tGpu0 = ProcessInfo.processInfo.systemUptime
                 guard let gpuCmd = renderer.commandQueue.makeCommandBuffer() else {
                     throw G31MetalError.commandBufferFailed("Failed to allocate GPU compute command buffer.")
@@ -485,10 +460,10 @@ final class RawEngine {
                 shouldInterpolate: false,
                 intent: .defaultIntent
               ) else {
-            throw CameraFailure("Could not construct final sRGB CGImage from G3.1 Metal output.")
+            throw CameraFailure("Could not construct final sRGB CGImage from native Metal output.")
         }
 
-        let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.7.0 (\(name))")
+        let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.7.1 (\(name))")
         let jpegData = try encodeJPEG(cgImage: cgImage, metadata: metadata, quality: 0.95)
         let encodeSeconds = max(0, ProcessInfo.processInfo.systemUptime - tEnc0)
         let totalElapsed = max(0, ProcessInfo.processInfo.systemUptime - totalStart) + decoded.setupDurationSeconds
@@ -638,7 +613,7 @@ final class RawEngine {
             let gpuRenderSeconds = max(0, ProcessInfo.processInfo.systemUptime - renderStart)
 
             let encodeStart = ProcessInfo.processInfo.systemUptime
-            let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.7.0 (Engine 1.0 Legacy)")
+            let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.7.1 (Engine 1.0 Legacy)")
             let jpegData = try encodeJPEG(cgImage: cgImage, metadata: metadata, quality: 0.94)
             let encodeSeconds = max(0, ProcessInfo.processInfo.systemUptime - encodeStart)
             let elapsed = max(0, ProcessInfo.processInfo.systemUptime - start)
