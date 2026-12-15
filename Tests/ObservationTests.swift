@@ -8,7 +8,7 @@ import Metal
 final class ObservationTests: XCTestCase {
     func testG4StrategyUsesOneOffsetAtAnyPreviewLevel() throws {
         let range = try XCTUnwrap(AdjustmentRange(-3, 3))
-        let cases: [(ExposureStrategy, Double)] = [(.standard, -0.45), (.balancedRAW, -0.8), (.highlightPriority, -1.2)]
+        let cases: [(ExposureStrategy, Double)] = [(.standard, 0), (.balancedRAW, -0.35), (.highlightPriority, -0.85)]
         for (strategy, expected) in cases {
             for preview in [-0.9, 0.0, 0.3] {
                 let policy = AutoMetering(g4: true, strategy: strategy, mode: .auto, adaptiveEV: preview)
@@ -20,6 +20,17 @@ final class ObservationTests: XCTestCase {
                 XCTAssertEqual(manual.assistanceEV, 0)
             }
         }
+    }
+
+    func testStandardClearsQueuedG4Compensation() throws {
+        let range = try XCTUnwrap(AdjustmentRange(-3, 3))
+        var pending = PendingAdjustments()
+        for strategy in [ExposureStrategy.highlightPriority, .balancedRAW, .standard] {
+            let policy = AutoMetering(g4: true, strategy: strategy, mode: .auto, adaptiveEV: -1)
+            pending.merge(.bias(try XCTUnwrap(policy.target(userEV: 0, range: range))))
+        }
+        XCTAssertEqual(pending.bias, 0)
+        XCTAssertFalse(pending.isEmpty)
     }
 
     func testLeavingG4RestoresUserEVAndAdaptiveStrategies() throws {

@@ -67,9 +67,9 @@ struct AutoMetering {
         guard mode == .auto else { return 0 }
         guard g4 else { return strategy == .standard ? 0 : adaptiveEV }
         switch strategy {
-        case .standard: return -0.45
-        case .balancedRAW: return -0.8
-        case .highlightPriority: return -1.2
+        case .standard: return 0
+        case .balancedRAW: return -0.35
+        case .highlightPriority: return -0.85
         }
     }
 

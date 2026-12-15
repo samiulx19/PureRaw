@@ -178,6 +178,14 @@ final class G4Metal {
         float detail = u.medium*(1+.55f*window)*(smallZ-largeBand.read(p).x)+u.fine*(z-smallZ);
         float stops = clamp(.09f*tanh(gate*detail/.09f),lo-z,hi-z);
         rgb *= exp2(stops);
+        // Post-acuity linear Rec.2020 shoulder. Scale all channels together.
+        // Unit slope at Y=0.65, asymptotic white, no change below the join.
+        float sceneY = dot(rgb, REC_XYZ_Y);
+        if (sceneY > 0.65f) {
+            float t = (sceneY - 0.65f) / 0.35f;
+            float mappedY = 0.65f + 0.35f * t * rsqrt(1.0f + t*t);
+            rgb *= mappedY / sceneY;
+        }
         // Preserve chromaticity for out-of-table positive EV excursions.
         rgb *= 4.0f/max(4.0f,max(rgb.x,max(rgb.y,rgb.z)));
         float3 result = g4_sample(rgb,table);

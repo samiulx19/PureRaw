@@ -32,7 +32,7 @@ struct CameraState {
     var evidenceBusy = false
     var evidenceArchive: URL?
     var evidenceStatus: String?
-    var exposureStrategy: ExposureStrategy = .balancedRAW
+    var exposureStrategy: ExposureStrategy = .standard
     var previewMode: PreviewPipelineMode = .standardISP
     var reduceISPToneMapping: Bool = true
     var allowUnqualifiedG31: Bool = false

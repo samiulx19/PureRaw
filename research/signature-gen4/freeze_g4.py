@@ -25,14 +25,14 @@ def shoulder():
     return lut*scale[...,None]
 
 
-def develop(scene,iso,name,lut):
+def develop(scene,iso,name,lut, *, pre_lut=None):
     bands = g.detail(scene,iso)
     result = np.empty_like(scene)
     for start in range(0,len(scene),160):
         s = slice(start,start+160)
         patch = [b[s] for b in bands]
         x = v.adjusted(scene[s],patch) if name=="Authentic" else g.adjusted(scene[s],patch,PROFILES[name])
-        result[s] = v.lookup(x,lut)
+        result[s] = v.lookup(x if pre_lut is None else pre_lut(x),lut)
     return result
 
 
