@@ -81,7 +81,7 @@ struct RenderContext {
 
 /// PureRAW Native Imaging Engine:
 /// - **Native G3.1 Metal Engine (`PureRAW-Signature-G3.1`)**: Uses qualified pre-RAW-9 `CIRAWFilter`
-///   (`boost=0`, `EDR=1.0`, `isGamutMappingEnabled=false`, `isLensCorrectionEnabled=true`, linear Rec.2020/D65 Float32)
+///   (`boost=0`, `EDR=1.0`, `isGamutMappingEnabled=false`, `profile-specific lens correction`, linear Rec.2020/D65 Float32)
 ///   streaming 256-row tiles directly into `G31MetalRenderer` with zero double-processing.
 /// - **Legacy Engine 1.0 (`PureRAW-Engine-1.0`)**: Preserved intact as an explicitly selectable mode and
 ///   automatic fallback for unqualified lenses/high-ISO configurations.
@@ -185,7 +185,7 @@ final class RawEngine {
         let qual = G31QualificationPolicy.evaluate(lensDeviceType: lensDeviceType, iso: effectiveISO)
         defer { renderer.tilePool.purge() }
 
-        let decoded = try prepareQualifiedRAWFilter(dngData: dngData)
+        let decoded = try prepareQualifiedRAWFilter(dngData: dngData, target: .g31(.neutral))
         let ordered: [G31ProfileID] = [.neutral, .documentary, .classic, .character]
         var results: [(profile: G31ProfileID, rendered: RenderedJPEG)] = []
         results.reserveCapacity(4)
@@ -218,10 +218,12 @@ final class RawEngine {
         let selectedDecoder: String
         let appliedEDR: Double
         let appliedBaselineExp: Double
+        let lensCorrectionEnabled: Bool
+        let decoderEV: Float
         let setupDurationSeconds: Double
     }
 
-    private func prepareQualifiedRAWFilter(dngData: Data, trace: RenderObservation? = nil) throws -> QualifiedDecodedRAW {
+    private func prepareQualifiedRAWFilter(dngData: Data, target: NativeProfile, trace: RenderObservation? = nil) throws -> QualifiedDecodedRAW {
         let t0 = ProcessInfo.processInfo.systemUptime
         guard let rawFilter = CIRAWFilter(imageData: dngData, identifierHint: AVFileType.dng.rawValue) else {
             throw CameraFailure("CIRAWFilter could not decode the Bayer DNG data.")
@@ -229,7 +231,7 @@ final class RawEngine {
 
         // Explicitly avoid Apple's RAW 9 CoreML decoder on iOS 27; select highest supported pre-9 decoder.
         trace?.defaults = (rawFilter.exposure, rawFilter.baselineExposure, rawFilter.decoderVersion.rawValue)
-        let selectedDecoder = NativeLinearPipeline.configure(rawFilter)
+        let selectedDecoder = NativeLinearPipeline.configure(rawFilter, for: target)
 
         guard let image = rawFilter.outputImage else {
             throw CameraFailure("RAW decoder produced no image.")
@@ -246,6 +248,8 @@ final class RawEngine {
             selectedDecoder: selectedDecoder,
             appliedEDR: Double(rawFilter.extendedDynamicRangeAmount),
             appliedBaselineExp: Double(rawFilter.baselineExposure),
+            lensCorrectionEnabled: rawFilter.isLensCorrectionEnabled,
+            decoderEV: rawFilter.exposure,
             setupDurationSeconds: elapsed
         )
     }
@@ -262,7 +266,7 @@ final class RawEngine {
         trace: RenderObservation? = nil
     ) throws -> RenderedJPEG {
         return try autoreleasepool {
-            let decoded = try prepareQualifiedRAWFilter(dngData: dngData, trace: trace)
+            let decoded = try prepareQualifiedRAWFilter(dngData: dngData, target: target, trace: trace)
             defer {
                 if ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical {
                     renderer.tilePool.purge()
@@ -463,7 +467,7 @@ final class RawEngine {
             throw CameraFailure("Could not construct final sRGB CGImage from native Metal output.")
         }
 
-        let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.7.3 (\(name))")
+        let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.7.4 (\(name))")
         let jpegData = try encodeJPEG(cgImage: cgImage, metadata: metadata, quality: 0.95)
         let encodeSeconds = max(0, ProcessInfo.processInfo.systemUptime - tEnc0)
         let totalElapsed = max(0, ProcessInfo.processInfo.systemUptime - totalStart) + decoded.setupDurationSeconds
@@ -488,7 +492,8 @@ final class RawEngine {
             profileParametersSHA256: digest,
             lensQualificationStatus: qualification.rawValue,
             fallbackReason: nil,
-            lensShadingReconciliation: Self.lensShadingReconciliationNote,
+            lensShadingReconciliation: look == nil ? Self.lensShadingReconciliationNote :
+                "G4 Lab v2-r2 · CIRAWFilter isLensCorrectionEnabled=\(decoded.lensCorrectionEnabled), exposure=\(decoded.decoderEV) EV",
             decodeDurationSeconds: decodeAccum,
             gpuRenderDurationSeconds: gpuAccum,
             encodeDurationSeconds: encodeSeconds,
@@ -613,7 +618,7 @@ final class RawEngine {
             let gpuRenderSeconds = max(0, ProcessInfo.processInfo.systemUptime - renderStart)
 
             let encodeStart = ProcessInfo.processInfo.systemUptime
-            let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.7.3 (Engine 1.0 Legacy)")
+            let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.7.4 (Engine 1.0 Legacy)")
             let jpegData = try encodeJPEG(cgImage: cgImage, metadata: metadata, quality: 0.94)
             let encodeSeconds = max(0, ProcessInfo.processInfo.systemUptime - encodeStart)
             let elapsed = max(0, ProcessInfo.processInfo.systemUptime - start)

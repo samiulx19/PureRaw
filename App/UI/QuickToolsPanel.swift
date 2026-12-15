@@ -106,7 +106,7 @@ struct QuickToolsSheet: View {
                 } header: {
                     Text("Exposure & Preview Reliability")
                 } footer: {
-                    Text(camera.state.g4Metering ? "G4 Auto offsets before user EV · Standard 0.00 EV · Balanced RAW −0.35 EV · Highlight Priority −0.85 EV." : "Balanced RAW (RAW) guards midtone visibility while bounding highlight clipping. Highlight Priority (HL) protects large bright regions with a midtone floor. Exposure-Aware Metal (Beta) renders ISP YCbCr frames with reduced shadow lifting; it is a validated preview approximation, not exact linear sensor RAW.")
+                    Text("Balanced RAW (RAW) guards midtone visibility while bounding highlight clipping. Highlight Priority (HL) protects large bright regions with a midtone floor. Exposure-Aware Metal (Beta) renders ISP YCbCr frames with reduced shadow lifting; it is a validated preview approximation, not exact linear sensor RAW.")
                 }
 
                 Section {

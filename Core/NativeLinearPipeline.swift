@@ -24,7 +24,7 @@ enum NativeLinearPipeline {
     }
 
     @discardableResult
-    static func configure(_ rawFilter: CIRAWFilter) -> String {
+    static func configure(_ rawFilter: CIRAWFilter, for target: NativeProfile) -> String {
         let supported = rawFilter.supportedDecoderVersions
         let selectedDecoder: String
         if let chosenRaw = RawDecoderPolicy.selectPreVersion9(from: supported.map(\.rawValue)),
@@ -38,7 +38,6 @@ enum NativeLinearPipeline {
         // Qualified V0.5.2 linear Rec.2020/D65 configuration (zero double-processing):
         // - boost=0, shadowBoost=0, localToneMap=0, sharpness=0, NR=0, gamutMapping=false
         // - extendedDynamicRangeAmount=1.0 preserves full linear highlight headroom above 1.0
-        // - isLensCorrectionEnabled=true reconciles Apple lens shading with desktop DNG FixVignetteRadial
         rawFilter.isDraftModeEnabled = false
         rawFilter.scaleFactor = 1.0
         rawFilter.boostAmount = 0.0
@@ -51,7 +50,16 @@ enum NativeLinearPipeline {
         rawFilter.shadowBias = 0.0 // Match DecoderQualifier across lens-specific DNG defaults.
         rawFilter.extendedDynamicRangeAmount = 1.0
         rawFilter.isGamutMappingEnabled = false
-        rawFilter.isLensCorrectionEnabled = true
+        switch target {
+        case .g31:
+            // G3.1 qualification uses the lens-shading-matched Lab comparison.
+            rawFilter.isLensCorrectionEnabled = true
+        case .g4:
+            // Frozen G4 uses the plain v2-r2 decode, without OpcodeList3 radial gain.
+            // Keep the DNG baseline once. Recipe EV is applied later by Metal.
+            rawFilter.isLensCorrectionEnabled = false
+            rawFilter.exposure = 0
+        }
         return selectedDecoder
     }
 }

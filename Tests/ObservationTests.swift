@@ -6,37 +6,37 @@ import Metal
 #endif
 
 final class ObservationTests: XCTestCase {
-    func testG4StrategyUsesOneOffsetAtAnyPreviewLevel() throws {
+    func testProfilesAddNoFixedOffsetToMetering() throws {
         let range = try XCTUnwrap(AdjustmentRange(-3, 3))
-        let cases: [(ExposureStrategy, Double)] = [(.standard, 0), (.balancedRAW, -0.35), (.highlightPriority, -0.85)]
-        for (strategy, expected) in cases {
+        for strategy in ExposureStrategy.allCases {
             for preview in [-0.9, 0.0, 0.3] {
-                let policy = AutoMetering(g4: true, strategy: strategy, mode: .auto, adaptiveEV: preview)
+                let expected = strategy == .standard ? 0 : preview
+                let policy = AutoMetering(strategy: strategy, mode: .auto, adaptiveEV: preview)
                 XCTAssertEqual(policy.target(userEV: 0, range: range), expected)
                 XCTAssertEqual(policy.target(userEV: 0.2, range: range), expected + 0.2)
-                XCTAssertEqual(policy.target(userEV: -3, range: range), -3)
-                let manual = AutoMetering(g4: true, strategy: strategy, mode: .manual, adaptiveEV: preview)
+                XCTAssertEqual(policy.target(userEV: -3, range: range), max(-3, -3 + expected))
+                let manual = AutoMetering(strategy: strategy, mode: .manual, adaptiveEV: preview)
                 XCTAssertNil(manual.target(userEV: 0, range: range))
                 XCTAssertEqual(manual.assistanceEV, 0)
             }
         }
     }
 
-    func testStandardClearsQueuedG4Compensation() throws {
+    func testStandardClearsQueuedCompensation() throws {
         let range = try XCTUnwrap(AdjustmentRange(-3, 3))
         var pending = PendingAdjustments()
         for strategy in [ExposureStrategy.highlightPriority, .balancedRAW, .standard] {
-            let policy = AutoMetering(g4: true, strategy: strategy, mode: .auto, adaptiveEV: -1)
+            let policy = AutoMetering(strategy: strategy, mode: .auto, adaptiveEV: -1)
             pending.merge(.bias(try XCTUnwrap(policy.target(userEV: 0, range: range))))
         }
         XCTAssertEqual(pending.bias, 0)
         XCTAssertFalse(pending.isEmpty)
     }
 
-    func testLeavingG4RestoresUserEVAndAdaptiveStrategies() throws {
+    func testUserEVAndAdaptiveStrategies() throws {
         let range = try XCTUnwrap(AdjustmentRange(-3, 3))
         for strategy in ExposureStrategy.allCases {
-            let normal = AutoMetering(g4: false, strategy: strategy, mode: .auto, adaptiveEV: -0.4)
+            let normal = AutoMetering(strategy: strategy, mode: .auto, adaptiveEV: -0.4)
             XCTAssertEqual(normal.target(userEV: 0.1, range: range), strategy == .standard ? 0.1 : 0.1 - 0.4)
         }
     }

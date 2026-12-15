@@ -56,21 +56,15 @@ enum ExposureStrategy: String, CaseIterable, Identifiable, Codable {
     }
 }
 
-// G4 uses one fixed metering offset per strategy, never stacked with preview feedback.
+// Metering is independent of the selected JPEG renderer.
 struct AutoMetering {
-    let g4: Bool
     let strategy: ExposureStrategy
     let mode: CameraMode
     let adaptiveEV: Double
 
     var assistanceEV: Double {
         guard mode == .auto else { return 0 }
-        guard g4 else { return strategy == .standard ? 0 : adaptiveEV }
-        switch strategy {
-        case .standard: return 0
-        case .balancedRAW: return -0.35
-        case .highlightPriority: return -0.85
-        }
+        return strategy == .standard ? 0 : adaptiveEV
     }
 
     func target(userEV: Double, range: AdjustmentRange) -> Double? {

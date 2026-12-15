@@ -37,10 +37,9 @@ struct CameraState {
     var reduceISPToneMapping: Bool = true
     var allowUnqualifiedG31: Bool = false
     var userBiasEV: Double = 0
-    var g4Metering = false
     var adaptiveEV: Double = 0
     var metering: AutoMetering {
-        AutoMetering(g4: g4Metering, strategy: exposureStrategy, mode: mode, adaptiveEV: adaptiveEV)
+        AutoMetering(strategy: exposureStrategy, mode: mode, adaptiveEV: adaptiveEV)
     }
     var highlightOffsetEV: Double { metering.assistanceEV }
     var lenses: [Lens] = []
@@ -164,7 +163,6 @@ final class CameraController: ObservableObject {
         if defaults.object(forKey: PrefKey.reduceISPToneMapping) != nil {
             current.reduceISPToneMapping = defaults.bool(forKey: PrefKey.reduceISPToneMapping)
         }
-        current.g4Metering = rendering.engine == .g4NativeMetal
         rendering.persist(defaults)
         if defaults.object(forKey: PrefKey.allowUnqualifiedG31) != nil {
             current.allowUnqualifiedG31 = defaults.bool(forKey: PrefKey.allowUnqualifiedG31)
@@ -273,8 +271,8 @@ final class CameraController: ObservableObject {
 
     private func effectiveAnalysisSettings() -> AnalysisSettings {
         var s = analysisSettings
-        s.highlightPriorityActive = (!current.g4Metering && current.mode == .auto && current.exposureStrategy == .highlightPriority && !current.aeafLocked)
-        s.balancedRAWActive = (!current.g4Metering && current.mode == .auto && current.exposureStrategy == .balancedRAW && !current.aeafLocked)
+        s.highlightPriorityActive = (current.mode == .auto && current.exposureStrategy == .highlightPriority && !current.aeafLocked)
+        s.balancedRAWActive = (current.mode == .auto && current.exposureStrategy == .balancedRAW && !current.aeafLocked)
         s.metalPreviewActive = (current.previewMode == .exposureAwareMetal)
         s.observationActive = current.observationEnabled
         return s
@@ -598,20 +596,6 @@ final class CameraController: ObservableObject {
         guard rendering != selection else { return }
         rendering = selection
         selection.persist(.standard)
-        let g4 = selection.engine == .g4NativeMetal
-        enqueue { camera in
-            guard camera.current.g4Metering != g4 else { return }
-            camera.current.g4Metering = g4
-            camera.highlightController.reset()
-            camera.current.adaptiveEV = 0
-            camera.analyzer.updateSettings(camera.effectiveAnalysisSettings(),
-                                           thermalConstrained: camera.current.thermalConstrained)
-            if camera.current.phase == .running, let device = camera.input?.device {
-                camera.syncAnalyzerAttachment(device: device)
-            }
-            camera.reconcileAutoBias()
-            camera.publish()
-        }
     }
 
     func setAllowUnqualifiedG31(_ enabled: Bool) {
@@ -764,7 +748,7 @@ final class CameraController: ObservableObject {
 
     private func handleAutoExposureAssist(brightFraction: Double, medianLuma: Double) {
         guard foreground, current.phase == .running, current.mode == .auto,
-              !current.g4Metering, current.exposureStrategy != .standard, !current.aeafLocked,
+              current.exposureStrategy != .standard, !current.aeafLocked,
               pending == nil, current.selected?.controls?.bias != nil else { return }
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastHighlightApply >= 0.45 else { return }

@@ -61,7 +61,7 @@ final class ProfileRoutingTests: XCTestCase {
     }
 
     // Uncompressed 16-bit RGGB little-endian TIFF/DNG. Neutral one-stop patches.
-    private func wedge() -> Data {
+    private func wedge(baseline: (Int, Int)? = nil) -> Data {
         let w = 640, h = 480
         var bytes = Data()
         func short(_ n: Int) {
@@ -72,12 +72,12 @@ final class ProfileRoutingTests: XCTestCase {
         func tag(_ key: Int, _ type: Int, _ n: Int, _ value: Int) {
             short(key); short(type); long(n); long(value)
         }
-        let count = 24
+        let count = baseline == nil ? 24 : 25
         let model = Array("PureRAW Synthetic\0".utf8)
         let text = 8 + 2 + 12*count + 4
         let matrix = text + model.count
         let neutral = matrix + 72
-        let pixels = neutral + 24
+        let pixels = neutral + 24 + (baseline == nil ? 0 : 8)
         short(0x4949); short(42); long(8); short(count)
         tag(254,4,1,0); tag(256,4,1,w); tag(257,4,1,h); tag(258,3,1,16)
         tag(259,3,1,1); tag(262,3,1,32803); tag(273,4,1,pixels); tag(274,3,1,1)
@@ -85,10 +85,13 @@ final class ProfileRoutingTests: XCTestCase {
         tag(33421,3,2,0x00020002); tag(33422,1,4,0x02010100)
         tag(50706,1,4,0x0401); tag(50707,1,4,0x0101); tag(50708,2,model.count,text)
         tag(50710,1,3,0x020100); tag(50711,3,1,1); tag(50714,3,1,64)
-        tag(50717,4,1,4095); tag(50721,10,9,matrix); tag(50728,5,3,neutral); tag(50778,3,1,21)
+        tag(50717,4,1,4095); tag(50721,10,9,matrix); tag(50728,5,3,neutral)
+        if baseline != nil { tag(50730,10,1,neutral + 24) }
+        tag(50778,3,1,21)
         long(0); bytes.append(contentsOf:model)
         for n in [1052,0,0,0,1000,0,0,0,918] { long(n); long(1000) }
         for _ in 0..<3 { long(1); long(1) }
+        if let baseline { long(baseline.0); long(baseline.1) }
         XCTAssertEqual(bytes.count,pixels)
         var row = Data()
         for level in [128,256,512,1024,2048] {
@@ -98,9 +101,26 @@ final class ProfileRoutingTests: XCTestCase {
         return bytes
     }
 
+    func testG4KeepsPerFileBaselineWithoutExtraExposure() throws {
+        for tag in [(67055, 41126), (1931, 116668), (21753, 37187)] {
+            let bytes = wedge(baseline: tag)
+            for look in G4Look.allCases {
+                let filter = try XCTUnwrap(CIRAWFilter(imageData: bytes, identifierHint: "com.adobe.raw-image"))
+                let expected = Float(tag.0) / Float(tag.1)
+                filter.exposure = 0.75
+                NativeLinearPipeline.configure(filter, for: .g4(look))
+                XCTAssertEqual(filter.baselineExposure, expected, accuracy: 0.0001)
+                XCTAssertEqual(filter.exposure, 0)
+                XCTAssertEqual(filter.shadowBias, 0)
+                XCTAssertFalse(filter.isLensCorrectionEnabled)
+                XCTAssertNotNil(filter.outputImage)
+            }
+        }
+    }
+
     func testBayerToLinearMetalAndSingleSRGBEncoding() throws {
         let filter = try XCTUnwrap(CIRAWFilter(imageData:wedge(),identifierHint:"com.adobe.raw-image"))
-        NativeLinearPipeline.configure(filter)
+        NativeLinearPipeline.configure(filter, for: .g4(.authentic))
         XCTAssertEqual(filter.shadowBias,0)
         let image = try XCTUnwrap(filter.outputImage)
         let w = Int(image.extent.width), h = Int(image.extent.height)
