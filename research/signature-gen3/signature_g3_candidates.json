@@ -1,0 +1,114 @@
+{
+  "version": "PureRAW-Signature-G3.0",
+  "source": "PureRAW-decoder-v2-r2",
+  "residual": "identity",
+  "ev": 0.0,
+  "output": "sRGB D65 SDR",
+  "provenance": "Authored, uncalibrated Gen 3 photographic identity hypotheses built on PureRAW-decoder-v2-r2. No manufacturer fitting or proprietary coefficients. Periodic 12-sector cubic B-spline controls start at 0 deg (Oklab +a red-magenta) and advance by 30 deg.",
+  "sector_guide_deg": {
+    "0": "0 deg (Crimson/Magenta-Red)",
+    "1": "30 deg (Red/Vermilion)",
+    "2": "60 deg (Skin/Orange/Terracotta)",
+    "3": "90 deg (Yellow/Gold)",
+    "4": "120 deg (Yellow-Green/Chartreuse)",
+    "5": "150 deg (Leaf Green)",
+    "6": "180 deg (Emerald/Teal-Green)",
+    "7": "210 deg (Cyan)",
+    "8": "240 deg (Sky Blue)",
+    "9": "270 deg (Cobalt/Deep Blue)",
+    "10": "300 deg (Violet/Purple)",
+    "11": "330 deg (Magenta/Plum)"
+  },
+  "candidates": {
+    "Documentary": {
+      "name": "PureRAW Documentary",
+      "tone": {
+        "grey": 0.186,
+        "slope": 1.24,
+        "toe": 1.32,
+        "shoulder": 1.65,
+        "black_anchor": 0.0012
+      },
+      "hue_degrees": [0.0, -1.0, 0.5, -1.5, 2.5, 4.0, 2.0, 0.0, -1.5, -1.0, 0.5, 0.0],
+      "chroma_delta": [0.10, 0.14, 0.06, 0.04, 0.05, 0.10, 0.08, 0.04, 0.08, 0.08, 0.08, 0.08],
+      "density_stops": [0.14, 0.12, 0.03, 0.05, 0.14, 0.20, 0.15, 0.10, 0.16, 0.15, 0.12, 0.12],
+      "shadow_fade": 0.08,
+      "highlight_fade": 0.16,
+      "knee": 0.89,
+      "vignette_stops": 0.0,
+      "microcontrast": {
+        "amount": 0.12,
+        "sigma_lo": 2.0,
+        "sigma_hi": 18.0
+      },
+      "split_tone": {
+        "shadow_a": 0.0,
+        "shadow_b": 0.0,
+        "highlight_a": 0.0,
+        "highlight_b": 0.0
+      },
+      "intent": "Natural, restrained, believable documentary photography: grounded shadows without drama, strict neutral greys, faithful skin tones, clean foliage and gentle optical presence.",
+      "generalization_risk": "May read as conservative on very flat overcast architectural scenes compared to Classic or Character."
+    },
+    "Classic": {
+      "name": "PureRAW Classic",
+      "tone": {
+        "grey": 0.181,
+        "slope": 1.42,
+        "toe": 1.46,
+        "shoulder": 1.58,
+        "black_anchor": 0.0020
+      },
+      "hue_degrees": [-3.0, -4.5, 0.5, -3.5, 6.5, 9.0, 4.0, 1.0, 3.0, 3.0, -2.0, -3.0],
+      "chroma_delta": [0.28, 0.30, 0.12, 0.12, 0.18, 0.28, 0.22, 0.16, 0.24, 0.22, 0.24, 0.24],
+      "density_stops": [0.36, 0.28, 0.05, 0.14, 0.38, 0.50, 0.42, 0.32, 0.44, 0.40, 0.34, 0.32],
+      "shadow_fade": 0.14,
+      "highlight_fade": 0.22,
+      "knee": 0.85,
+      "vignette_stops": 0.22,
+      "microcontrast": {
+        "amount": 0.24,
+        "sigma_lo": 2.0,
+        "sigma_hi": 18.0
+      },
+      "split_tone": {
+        "shadow_a": 0.0,
+        "shadow_b": 0.0,
+        "highlight_a": 0.0,
+        "highlight_b": 0.0
+      },
+      "intent": "Xiaomi Leica Authentic-inspired sculptural weight: rich colour density in emerald foliage, crimson reds and deep blues, authoritative shadows with legible detail, luminous natural skin, subtle lens falloff and tactile 3D microcontrast.",
+      "generalization_risk": "Deep toe and black_anchor may feel strong on already underexposed night scenes; monitor very dark fabrics and deeply backlit shadows."
+    },
+    "Character": {
+      "name": "PureRAW Character",
+      "tone": {
+        "grey": 0.188,
+        "slope": 1.18,
+        "toe": 1.22,
+        "shoulder": 0.92,
+        "black_anchor": 0.0008
+      },
+      "hue_degrees": [5.0, 6.5, 2.0, -6.5, -13.5, -14.5, -8.5, -3.0, -7.0, -6.0, 3.0, 5.0],
+      "chroma_delta": [0.16, 0.24, 0.20, 0.14, -0.16, -0.24, -0.22, -0.24, -0.24, -0.14, 0.04, 0.08],
+      "density_stops": [0.20, 0.06, -0.08, -0.06, 0.24, 0.34, 0.28, 0.22, 0.26, 0.20, 0.14, 0.16],
+      "shadow_fade": 0.22,
+      "highlight_fade": 0.14,
+      "knee": 0.90,
+      "vignette_stops": 0.42,
+      "microcontrast": {
+        "amount": 0.18,
+        "sigma_lo": 2.0,
+        "sigma_hi": 18.0
+      },
+      "split_tone": {
+        "shadow_a": -0.0012,
+        "shadow_b": -0.0045,
+        "highlight_a": 0.001,
+        "highlight_b": 0.0035
+      },
+      "intent": "Atmospheric editorial character: open velvety shadows with a whisper of cool-slate depth, warm golden-amber midtones and long creamy highlight roll-off, muted olive-moss foliage, terracotta reds and wide-lens optical framing.",
+      "generalization_risk": "Warm highlight split-tone and olive green shift may look overly stylized on fluorescent interiors or yellow-heavy autumn/dry foliage."
+    }
+  }
+}

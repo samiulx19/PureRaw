@@ -12,15 +12,22 @@
     <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
     <key>LSRequiresIPhoneOS</key><true/>
+    <key>NSMotionUsageDescription</key><string>PureRAW uses gravity to orient photos and display the optional level.</string>
     <key>NSCameraUsageDescription</key><string>PureRAW uses the rear camera for the viewfinder and saves the Bayer RAW photos you take on this iPhone.</string>
     <key>UIFileSharingEnabled</key><true/>
+    <key>NSPhotoLibraryAddUsageDescription</key><string>Save your original Bayer DNG to Photos when you select Photos or Both.</string>
     <key>LSSupportsOpeningDocumentsInPlace</key><true/>
     <key>UIApplicationSceneManifest</key>
     <dict>
         <key>UIApplicationSupportsMultipleScenes</key><false/>
         <key>UISceneConfigurations</key><dict/>
     </dict>
-    <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
+    <key>UISupportedInterfaceOrientations</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
     <key>UILaunchScreen</key><dict/>
 </dict>
 </plist>

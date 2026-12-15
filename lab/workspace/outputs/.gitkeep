@@ -1,0 +1,1 @@
+# Keep empty workspace directory tracked; experimental outputs are excluded by .gitignore.

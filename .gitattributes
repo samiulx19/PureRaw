@@ -1,4 +1,10 @@
-* text=auto
-*.swift text eol=lf
-*.yml text eol=lf
-*.sh text eol=lf
+*.bin binary
+*.f32 binary
+research/signature-gen3/signature_g3_1_candidates.json text eol=lf
+research/signature-gen3/signature_g3.py text eol=lf
+research/signature-gen3/verify_g3.py text eol=lf
+research/signature-gen3/signature_g3_candidates.json text eol=lf
+research/engine-v2/experimental_profiles.json text eol=lf
+research/engine-v2/reference_engine.py text eol=lf
+lab/pureraw_lab/decoder_v2.py text eol=lf
+lab/pureraw_lab/engine_v2.py text eol=lf

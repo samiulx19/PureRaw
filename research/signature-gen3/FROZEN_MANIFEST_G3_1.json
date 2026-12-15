@@ -1,0 +1,31 @@
+{
+  "frozen_at_utc": "2026-12-11T08:31:27.837164+00:00",
+  "branch": "research/signature-gen3",
+  "baseline_commit": "63aab7cf43712b78e9054b2070a1171af66ed0cd",
+  "frozen_profiles": [
+    "V2 Neutral",
+    "G3.1 Documentary",
+    "G3.1 Classic",
+    "G3.1 Character"
+  ],
+  "provisional_default": "G3.1 Documentary",
+  "decoder_policy": "PureRAW-decoder-v2-r2",
+  "reserved_indices": [
+    5,
+    10,
+    12,
+    13,
+    14,
+    18
+  ],
+  "artifact_sha256": {
+    "research/signature-gen3/signature_g3_1_candidates.json": "6389ae5acce342d427698574fa8d75cee99e1edf79cdbff556f3b9cf30b11ce5",
+    "research/signature-gen3/signature_g3.py": "06ed02eefe3fdf902076a488bac7c9af79c75d8b2f99903eaa9f831938951d8e",
+    "research/signature-gen3/verify_g3.py": "4ae74f0aafbf715506b92178abcfabf8d12589970904edef8f6ef29c2434b9c0",
+    "research/signature-gen3/signature_g3_candidates.json": "8fae1f3feab8ad0984e0813e6342409ec431414602806e928e94948483967c9d",
+    "research/engine-v2/experimental_profiles.json": "ab7e6010ea3d00db6c47b90bc221c72156a426b97ab60be3dfa07628e017b429",
+    "research/engine-v2/reference_engine.py": "ed6a7388d89fcd74eb7ab1dce88e19a3322ea57e37d42b3c32bb324bf51ee6bd",
+    "lab/pureraw_lab/decoder_v2.py": "4d36e909507cad878ac0e9af87712dd622f221e17adb9d79ec3f2807a9fcb278",
+    "lab/pureraw_lab/engine_v2.py": "664c8472f7404afaf1f2c0be480becad0d90d8d25403860c7f0e644901663365"
+  }
+}

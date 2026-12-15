@@ -6,7 +6,7 @@ let package = Package(
     name: "PureRAWCore",
     platforms: [.macOS(.v13), .iOS(.v16)],
     targets: [
-        .target(name: "PureRAWCore", path: "Core"),
+        .target(name: "PureRAWCore", path: "Core", resources: [.process("G4Assets")]),
         .testTarget(name: "PureRAWCoreTests", dependencies: ["PureRAWCore"], path: "Tests")
     ]
 )

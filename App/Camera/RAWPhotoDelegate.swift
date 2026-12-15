@@ -13,17 +13,21 @@ final class RAWPhotoDelegate: NSObject, AVCapturePhotoCaptureDelegate {
     private let requestedFormat: OSType
     private let lens: Lens
     private let requestedAt = Date()
-    private let store: CaptureStore
+    private let readings: CameraReadings
+    private let previewTelemetry: PreviewFrameTelemetry?
     private let workQueue: DispatchQueue
-    private let completion: (Result<SavedCapture, Error>) -> Void
-    private var processed: Result<(Data, CaptureMetadata), Error>?
+    private let completion: (Result<CapturedRAW, Error>) -> Void
+    private var processed: Result<CapturedRAW, Error>?
+    private var completed = false
 
-    init(requestID: Int64, format: OSType, lens: Lens, store: CaptureStore,
-         workQueue: DispatchQueue, completion: @escaping (Result<SavedCapture, Error>) -> Void) {
+    init(requestID: Int64, format: OSType, lens: Lens, readings: CameraReadings,
+         previewTelemetry: PreviewFrameTelemetry? = nil,
+         workQueue: DispatchQueue, completion: @escaping (Result<CapturedRAW, Error>) -> Void) {
         self.requestID = requestID
         self.requestedFormat = format
         self.lens = lens
-        self.store = store
+        self.readings = readings
+        self.previewTelemetry = previewTelemetry
         self.workQueue = workQueue
         self.completion = completion
     }
@@ -61,9 +65,11 @@ final class RAWPhotoDelegate: NSObject, AVCapturePhotoCaptureDelegate {
                     exposureSeconds: numeric(kCGImagePropertyExifExposureTime),
                     fNumber: numeric(kCGImagePropertyExifFNumber),
                     focalLengthMM: numeric(kCGImagePropertyExifFocalLength),
-                    orientation: (photo.metadata[kCGImagePropertyOrientation as String] as? NSNumber)?.intValue
+                    orientation: (photo.metadata[kCGImagePropertyOrientation as String] as? NSNumber)?.intValue,
+                    deviceAtRequest: self.readings,
+                    previewAtRequest: self.previewTelemetry
                 )
-                return (data, metadata)
+                return CapturedRAW(data: data, metadata: metadata)
             }
         }
     }
@@ -71,17 +77,14 @@ final class RAWPhotoDelegate: NSObject, AVCapturePhotoCaptureDelegate {
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor settings: AVCaptureResolvedPhotoSettings,
                      error: Error?) {
         workQueue.async {
-            let result: Result<SavedCapture, Error> = Result {
+            guard !self.completed else { return }
+            self.completed = true
+            let result: Result<CapturedRAW, Error> = Result {
                 if let error { throw error }
                 guard settings.uniqueID == self.requestID, let processed = self.processed else {
                     throw CameraFailure("Capture ended without a matching RAW result.")
                 }
-                let (data, metadata) = try processed.get()
-                do {
-                    return try self.store.save(dng: data, metadata: metadata)
-                } catch {
-                    throw CameraFailure("Could not save the DNG and metadata. Check available storage. \(error.localizedDescription)")
-                }
+                return try processed.get()
             }
             self.processed = nil
             self.completion(result)
