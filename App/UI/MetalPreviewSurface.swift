@@ -85,7 +85,7 @@ final class MetalPreviewContainer: UIView {
         super.init(frame: frame)
         backgroundColor = .black
         mtkView.autoResizeDrawable = false
-        mtkView.colorspace = MonitorLuma.srgb
+        (mtkView.layer as? CAMetalLayer)?.colorspace = MonitorLuma.srgb
         mtkView.colorPixelFormat = .bgra8Unorm
         mtkView.framebufferOnly = true
         mtkView.isPaused = true
