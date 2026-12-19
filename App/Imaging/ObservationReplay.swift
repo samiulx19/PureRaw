@@ -11,6 +11,7 @@ struct ObservationReplay {
     let overrideEnabled: Bool
     var restrictG4ToWideOnly: Bool = false
     var textureMode: TextureNoiseMode = .leicaOrganic
+    var decodingPolicy: RawDecodingPolicy = .g4Legacy
     let dngHash: String
 
     struct Pass: Encodable {
@@ -51,6 +52,7 @@ struct ObservationReplay {
                                             allowUnqualifiedG31: overrideEnabled,
                                             restrictG4ToWideOnly: restrictG4ToWideOnly,
                                             textureMode: textureMode,
+                                            decodingPolicy: decodingPolicy,
                                             observation: tap)
                 let start = ProcessInfo.processInfo.systemUptime
                 let result = try engine.render(dngData: source, recipe: recipe, context: context)

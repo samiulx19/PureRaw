@@ -10,6 +10,8 @@ struct RenderSelection: Equatable {
         self.recipe = recipe.clamped()
         if recipe.profile.g4Look != nil {
             engine = .g4NativeMetal
+        } else if recipe.profile.g5Look != nil {
+            engine = .g5ExperimentalMetal
         } else if recipe.profile.isG31Supported && !(legacyNeutral && recipe.profile == .neutral) {
             engine = .g31NativeMetal
         } else {
@@ -25,12 +27,13 @@ struct RenderSelection: Equatable {
         guard mode != engine else { return self }
         switch mode {
         case .g4NativeMetal: return .profile(.g4Authentic)
+        case .g5ExperimentalMetal: return .profile(.g5Authentic)
         case .g31NativeMetal: return .profile(.documentary)
         case .v1Legacy: return .profile(.authentic)
         }
     }
 
-    static let choices: [RenderSelection] = (ColorProfile.g4Family + ColorProfile.g31Family).map { RenderSelection.profile($0) }
+    static let choices: [RenderSelection] = (ColorProfile.g4Family + ColorProfile.g5Family + ColorProfile.g31Family).map { RenderSelection.profile($0) }
         + ColorProfile.legacyFamily.map { RenderSelection.profile($0, legacyNeutral: true) }
     var key: String { engine.rawValue + "/" + profile.rawValue }
 
@@ -40,7 +43,13 @@ struct RenderSelection: Equatable {
     // on migration. Never restore a recipe from a different profile.
     static func restore(_ defaults: UserDefaults) -> Self {
         let stored = defaults.string(forKey: "renderingEngineMode").flatMap(RenderingEngineMode.init(rawValue:))
-        let fallback: ColorProfile = stored == .v1Legacy ? .authentic : (stored == .g4NativeMetal ? .g4Authentic : .documentary)
+        let fallback: ColorProfile
+        switch stored {
+        case .v1Legacy: fallback = .authentic
+        case .g4NativeMetal: fallback = .g4Authentic
+        case .g5ExperimentalMetal: fallback = .g5Authentic
+        case .g31NativeMetal, .none: fallback = .documentary
+        }
         let profile = defaults.string(forKey: "colorProfile").flatMap(ColorProfile.init(rawValue:)) ?? fallback
         let raw = defaults.string(forKey: "customRecipeJSON") ?? ""
         let decoded = try? JSONDecoder().decode(ProcessingRecipe.self, from: Data(raw.utf8))
@@ -64,11 +73,13 @@ extension ColorProfile {
 enum NativeProfile: Equatable {
     case g31(G31ProfileID)
     case g4(G4Look)
+    case g5(G5Look)
 
     var engine: RenderingEngineMode {
         switch self {
         case .g31: return .g31NativeMetal
         case .g4: return .g4NativeMetal
+        case .g5: return .g5ExperimentalMetal
         }
     }
 }

@@ -35,6 +35,7 @@ struct CameraState {
     var exposureStrategy: ExposureStrategy = .standard
     var previewMode: PreviewPipelineMode = .exposureAwareMetal
     var textureNoiseMode: TextureNoiseMode = .leicaOrganic
+    var decodingPolicy: RawDecodingPolicy = .g4Legacy
     var restrictG4ToWideOnly: Bool = false
     var allowUnqualifiedG31: Bool = false
     var userBiasEV: Double = 0
@@ -141,6 +142,7 @@ final class CameraController: ObservableObject {
         static let exposureStrategy = "exposureStrategy"
         static let previewMode = "previewPipelineMode"
         static let textureNoiseMode = "textureNoiseMode"
+        static let decodingPolicy = "rawDecodingPolicy"
         static let restrictG4ToWideOnly = "restrictG4ToWideOnly"
         static let allowUnqualifiedG31 = "allowUnqualifiedG31"
         static let manualKelvin = "persistedManualKelvin"
@@ -166,6 +168,10 @@ final class CameraController: ObservableObject {
         if let rawTex = defaults.string(forKey: PrefKey.textureNoiseMode),
            let restoredTex = TextureNoiseMode(rawValue: rawTex) {
             current.textureNoiseMode = restoredTex
+        }
+        if let rawPolicy = defaults.string(forKey: PrefKey.decodingPolicy),
+           let restoredPolicy = RawDecodingPolicy(rawValue: rawPolicy) {
+            current.decodingPolicy = restoredPolicy
         }
         if defaults.object(forKey: PrefKey.restrictG4ToWideOnly) != nil {
             current.restrictG4ToWideOnly = defaults.bool(forKey: PrefKey.restrictG4ToWideOnly)
@@ -612,6 +618,15 @@ final class CameraController: ObservableObject {
             guard camera.current.restrictG4ToWideOnly != enabled else { return }
             camera.current.restrictG4ToWideOnly = enabled
             UserDefaults.standard.set(enabled, forKey: PrefKey.restrictG4ToWideOnly)
+            camera.publish()
+        }
+    }
+
+    func setDecodingPolicy(_ policy: RawDecodingPolicy) {
+        enqueue { camera in
+            guard camera.current.decodingPolicy != policy else { return }
+            camera.current.decodingPolicy = policy
+            UserDefaults.standard.set(policy.rawValue, forKey: PrefKey.decodingPolicy)
             camera.publish()
         }
     }
@@ -1063,6 +1078,12 @@ final class CameraController: ObservableObject {
             recipe: options.recipe, destination: options.destination, format: options.format, logJSON: options.logJSON,
             thermal: current.metrics.thermalStateLabel, queueDepth: current.processingCount, controls: controlHistory)
         let observation = current.observationEnabled ? CaptureObservation(request: request, preview: preview) : nil
+        // V0.9.1 diagnostic fix: freeze all rendering/decoding/texture options atomically at shutter press
+        // so UI changes during RAW delivery cannot alter an in-flight capture.
+        let frozenAllowUnqual = current.allowUnqualifiedG31
+        let frozenTextureMode = current.textureNoiseMode
+        let frozenRestrictWide = current.restrictG4ToWideOnly
+        let frozenDecodingPolicy = current.decodingPolicy
         let delegate = RAWPhotoDelegate(requestID: settings.uniqueID, format: type, lens: selected.lens,
                                         readings: readings,
                                         previewTelemetry: preview.frame?.telemetry,
@@ -1083,17 +1104,14 @@ final class CameraController: ObservableObject {
                     camera.queueGate.begin()
                     camera.current.processingCount = camera.queueGate.inFlight
                     camera.current.metrics.processingQueueDepth = camera.queueGate.inFlight
-                    // The in-flight request owns the engine, texture mode, and qualification overrides.
                     let delivered = ProcessInfo.processInfo.systemUptime
-                    let allowUnqual = request.overrideEnabled
-                    let texMode = camera.current.textureNoiseMode
-                    let restrictWide = camera.current.restrictG4ToWideOnly
                     camera.processingQueue.async {
                         let outcome = CaptureWriter.processAndSave(
                             raw, options: options, engine: camera.engine, store: camera.store,
-                            allowUnqualifiedG31: allowUnqual,
-                            restrictG4ToWideOnly: restrictWide,
-                            textureMode: texMode,
+                            allowUnqualifiedG31: frozenAllowUnqual,
+                            restrictG4ToWideOnly: frozenRestrictWide,
+                            textureMode: frozenTextureMode,
+                            decodingPolicy: frozenDecodingPolicy,
                             observation: observation, delivered: delivered, monitor: monitor
                         )
                         camera.enqueue { controller in
@@ -1386,6 +1404,7 @@ final class CameraController: ObservableObject {
             let recipe = selection.recipe
             let allowUnqual = camera.current.allowUnqualifiedG31
             let texMode = camera.current.textureNoiseMode
+            let decPolicy = camera.current.decodingPolicy
             camera.publish()
 
             camera.processingQueue.async {
@@ -1403,7 +1422,8 @@ final class CameraController: ObservableObject {
                         captureISO: nil,
                         allowUnqualifiedG31: allowUnqual || engineMode.isNative,
                         restrictG4ToWideOnly: false,
-                        textureMode: texMode
+                        textureMode: texMode,
+                        decodingPolicy: decPolicy
                     )
                     let rendered = try camera.engine.render(dngData: data, recipe: recipe, context: renderCtx)
                     let saved = try camera.store.saveRenderedImport(
@@ -1441,12 +1461,13 @@ final class CameraController: ObservableObject {
         }
     }
 
-    /// Offline Gallery DNG re-rendering through any G4 profile(s) (`G4 Authentic`, `G4 Natural`, `G4 Cinema`)
-    /// and any `TextureNoiseMode` (`Leica Organic`, `Pure Unfiltered`, `Low-Light Clean`) with exact live-capture parity.
+    /// Offline Gallery DNG re-rendering through any G4 or experimental G5A profile(s),
+    /// any `TextureNoiseMode`, and explicit `RawDecodingPolicy` with exact live-capture parity.
     func renderOfflineG4(
         dngURL: URL,
         profiles: [ColorProfile],
         textureMode: TextureNoiseMode,
+        decodingPolicy: RawDecodingPolicy = .g4Legacy,
         ev: Double = 0.0,
         lensDeviceType: String? = nil,
         captureISO: Double? = nil,
@@ -1472,6 +1493,7 @@ final class CameraController: ObservableObject {
                         dngData: data,
                         profiles: profiles,
                         textureMode: textureMode,
+                        decodingPolicy: decodingPolicy,
                         ev: ev,
                         lensDeviceType: lensDeviceType,
                         captureISO: captureISO
@@ -1487,14 +1509,15 @@ final class CameraController: ObservableObject {
                     let perProfile = renders.map {
                         let d = $0.rendered.diagnostics
                         let ms = Int((d.renderDurationSeconds * 1000).rounded())
-                        let nr = String(format: "C%.2f/L%.2f", d.appliedColorNoiseReduction ?? 0, d.appliedLuminanceNoiseReduction ?? 0)
-                        return "\($0.profile.rawValue): \(ms)ms (\(nr))"
+                        let cEV = d.radialExposure?.cornerMinusCenterEV.map { String(format: "c-ctr %+.2fEV", $0) } ?? ""
+                        let clip = d.outputTelemetry.map { String(format: "any99 %.2f%%", $0.anyChannelClippedPercent) } ?? ""
+                        return "\($0.profile.rawValue): \(ms)ms \(cEV) \(clip)".trimmingCharacters(in: .whitespaces)
                     }.joined(separator: " · ")
                     result = BatchG31Export(
                         sourceName: sourceName,
                         shareURLs: saved.jpegURLs + [saved.diagnosticsURL],
                         diagnosticsURL: saved.diagnosticsURL,
-                        summary: "G4 Offline (\(textureMode.rawValue)) in \(totalMs) ms — \(perProfile). Saved to Files → Exports.",
+                        summary: "Offline (\(decodingPolicy.label), \(textureMode.rawValue)) in \(totalMs) ms — \(perProfile). Saved to Files → Exports.",
                         totalDurationMs: totalMs
                     )
                 } catch {
@@ -1502,7 +1525,84 @@ final class CameraController: ObservableObject {
                         sourceName: sourceName,
                         shareURLs: [],
                         diagnosticsURL: nil,
-                        summary: "Offline G4 render failed: \(error.localizedDescription)",
+                        summary: "Offline render failed: \(error.localizedDescription)",
+                        totalDurationMs: 0
+                    )
+                }
+                camera.enqueue { controller in
+                    controller.current.batchExporting = false
+                    controller.current.lastBatchExport = result
+                    controller.publish()
+                    DispatchQueue.main.async { completion(result, previewImage) }
+                }
+            }
+        }
+    }
+
+    /// V0.9.1 controlled 3-way validation on a single DNG:
+    /// renders `G4 Legacy`, `G4 Corrected`, and `G5A Corrected` with identical texture mode & EV.
+    func renderThreeWayValidation(
+        dngURL: URL,
+        family: G4Look,
+        textureMode: TextureNoiseMode,
+        ev: Double = 0.0,
+        lensDeviceType: String? = nil,
+        captureISO: Double? = nil,
+        completion: @escaping (BatchG31Export, UIImage?) -> Void
+    ) {
+        enqueue { camera in
+            guard !camera.current.batchExporting else { return }
+            camera.current.batchExporting = true
+            camera.current.lastBatchExport = nil
+            camera.publish()
+
+            camera.processingQueue.async {
+                let accessed = dngURL.startAccessingSecurityScopedResource()
+                defer { if accessed { dngURL.stopAccessingSecurityScopedResource() } }
+                let start = ProcessInfo.processInfo.systemUptime
+                let sourceName = dngURL.lastPathComponent
+                let stem = dngURL.deletingPathExtension().lastPathComponent
+                let result: BatchG31Export
+                var previewImage: UIImage?
+                do {
+                    let data = try Data(contentsOf: dngURL)
+                    let renders = try camera.engine.renderThreeWayValidation(
+                        dngData: data,
+                        family: family,
+                        textureMode: textureMode,
+                        ev: ev,
+                        lensDeviceType: lensDeviceType,
+                        captureISO: captureISO
+                    )
+                    let payload = renders.map { ($0.label, $0.rendered.data, $0.rendered.diagnostics) }
+                    let saved = try camera.store.saveLabeledValidationExports(
+                        stem: stem,
+                        batchTag: "V091-3Way-\(family.rawValue)",
+                        renders: payload
+                    )
+                    previewImage = renders.last?.rendered.preview
+                    let totalMs = Int(((ProcessInfo.processInfo.systemUptime - start) * 1000).rounded())
+                    let lines = renders.map { item -> String in
+                        let d = item.rendered.diagnostics
+                        let yS1 = d.decodedPreTextureMeanLinearY.map { String(format: "S1=%.3f", $0) } ?? ""
+                        let cEV = d.radialExposure?.cornerMinusCenterEV.map { String(format: "c-ctr=%+.2fEV", $0) } ?? ""
+                        let noise = d.outputTelemetry.map { String(format: "cNoise=%.4f/%.4f", $0.cornerLumaNoiseSD, $0.cornerChromaNoiseSD) } ?? ""
+                        let clip = d.outputTelemetry.map { String(format: "any99=%.2f%%", $0.anyChannelClippedPercent) } ?? ""
+                        return "\(item.label): \(yS1) \(cEV) \(noise) \(clip)"
+                    }.joined(separator: "\n")
+                    result = BatchG31Export(
+                        sourceName: sourceName,
+                        shareURLs: saved.jpegURLs + [saved.diagnosticsURL],
+                        diagnosticsURL: saved.diagnosticsURL,
+                        summary: "3-Way V0.9.1 (\(family.rawValue), \(textureMode.rawValue)) in \(totalMs) ms:\n\(lines)",
+                        totalDurationMs: totalMs
+                    )
+                } catch {
+                    result = BatchG31Export(
+                        sourceName: sourceName,
+                        shareURLs: [],
+                        diagnosticsURL: nil,
+                        summary: "3-Way comparison failed: \(error.localizedDescription)",
                         totalDurationMs: 0
                     )
                 }

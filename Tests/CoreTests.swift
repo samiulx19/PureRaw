@@ -198,7 +198,7 @@ final class CoreTests: XCTestCase {
             let recipe = ProcessingRecipe.defaultRecipe(for: profile)
             let expectedSchema: Int
             switch profile {
-            case .documentary, .classic, .character, .g4Natural, .g4Authentic, .g4Cinema:
+            case .documentary, .classic, .character, .g4Natural, .g4Authentic, .g4Cinema, .g5Natural, .g5Authentic, .g5Cinema:
                 expectedSchema = 2
             case .neutral, .authentic, .monochrome:
                 expectedSchema = 1

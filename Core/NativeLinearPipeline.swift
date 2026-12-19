@@ -24,7 +24,9 @@ enum NativeLinearPipeline {
     }
 
     @discardableResult
-    static func configure(_ rawFilter: CIRAWFilter, for target: NativeProfile, texturePlan: TextureNoisePlan? = nil) -> String {
+    static func configure(_ rawFilter: CIRAWFilter, for target: NativeProfile,
+                          decodingPolicy: RawDecodingPolicy = .g4Legacy,
+                          texturePlan: TextureNoisePlan? = nil) -> String {
         let supported = rawFilter.supportedDecoderVersions
         let selectedDecoder: String
         if let chosenRaw = RawDecoderPolicy.selectPreVersion9(from: supported.map(\.rawValue)),
@@ -35,7 +37,8 @@ enum NativeLinearPipeline {
             selectedDecoder = rawFilter.decoderVersion.rawValue
         }
 
-        // Qualified linear Rec.2020/D65 configuration (zero double-processing, zero artificial sharpening):
+        // Qualified linear Rec.2020/D65 configuration (zero double-processing, zero artificial sharpening,
+        // zero ISO-dependent exposure boosts):
         // - boost=0, shadowBoost=0, localToneMap=0, sharpness=0, detail=0, contrast=0, gamutMapping=false
         // - extendedDynamicRangeAmount=1.0 preserves full linear highlight headroom above 1.0
         // - V0.8.5 ISO-adaptive chroma vs luminance NR applied cleanly when texturePlan != nil (0.0 in Pure Unfiltered / default).
@@ -57,10 +60,12 @@ enum NativeLinearPipeline {
         case .g31:
             // G3.1 qualification uses the lens-shading-matched Lab comparison.
             rawFilter.isLensCorrectionEnabled = true
-        case .g4:
-            // Frozen G4 uses the plain v2-r2 decode, without OpcodeList3 radial gain.
-            // Keep the DNG baseline once. Recipe EV is applied later by Metal.
-            rawFilter.isLensCorrectionEnabled = false
+        case .g4, .g5:
+            // Preserve original G4 legacy decoding (isLensCorrectionEnabled = false) as the default
+            // reproducible reference; allow opt-in corrected decoding (CIRAWFilter lens correction
+            // applied exactly once, including Ultra Wide WarpRectilinear2 + FixVignetteRadial).
+            // Keep the DNG baseline once; recipe EV is applied later by Metal. No ISO exposure boost.
+            rawFilter.isLensCorrectionEnabled = decodingPolicy.enablesCIRAWLensCorrection
             rawFilter.exposure = 0
         }
         return selectedDecoder

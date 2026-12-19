@@ -12,7 +12,7 @@ PureRAW **V0.9.0 (Build 19)** consolidates the entire iOS camera, raw acquisitio
 | Distribution Artifact | `build/PureRAW-V0.9.0-unsigned.ipa` (`PureRAW-V0.9.0-unsigned-arm64`) |
 | Default Branch | `main` (clean merge from `milestone/v0.8.5-leica-texture`) |
 | Release Tag | `v0.9.0` |
-| Default Photographic Profile | `G4 Authentic` (`pureraw.g4.authentic`) |
+| Default Photographic Profile | Fresh install restores `G3.1 Documentary` (`Core/RenderSelection.swift`); switching to G4 selects `G4 Authentic` (`pureraw.g4.authentic`) |
 | Default Texture & Noise Mode | `Leica Organic` |
 
 ---
@@ -27,7 +27,7 @@ PureRAW **V0.9.0 (Build 19)** consolidates the entire iOS camera, raw acquisitio
 
 ### 2.2 Frozen Signature Generation 4 (`Core/G4Metal.swift`, `Core/G4Assets/*.g4lut`, `research/signature-gen4/frozen.json`)
 - **Profiles:** `G4 Authentic` (`pureraw.g4.authentic`), `G4 Natural` (`pureraw.g4.natural`), and `G4 Cinema` (`pureraw.g4.cinema`).
-- **Decoder Boundary:** Pre-RAW-9 `CIRAWFilter` decoding into extended linear Rec.2020/D65 (`RGBAf`), `boostAmount = 0`, `boostShadowAmount = 0`, `shadowBias = 0.0`, `isGamutMappingEnabled = false`, `isLensCorrectionEnabled = true`, `sharpnessAmount = 0`, `detailAmount = 0`, `extendedDynamicRangeAmount = 1.0`.
+- **Decoder Boundary:** Pre-RAW-9 `CIRAWFilter` decoding into extended linear Rec.2020/D65 (`RGBAf`), `boostAmount = 0`, `boostShadowAmount = 0`, `shadowBias = 0.0`, `isGamutMappingEnabled = false`, `isLensCorrectionEnabled = false` (G4 legacy reference in `Core/NativeLinearPipeline.swift:63`; G3.1 sets `true`), `sharpnessAmount = 0`, `detailAmount = 0`, `extendedDynamicRangeAmount = 1.0`, `exposure = 0`.
 - **GPU Pipeline (`G4Metal.swift`):**
   1. Tile-striped linear Rec.2020/D65 ingestion using shared `G31MetalTilePool` (~90.8 MiB peak GPU memory on 12MP input).
   2. Dual-scale separable `BORDER_REFLECT_101` guided filter microcontrast (`near` radius 2, `eps = 0.045²`; `wide` scale-normalized radius `round(14 * longEdge / 4032)`, `eps = 0.22²`) with ISO-aware noise gating (`min(1, sqrt(160 / max(1, iso)))`).
@@ -45,7 +45,7 @@ PureRAW **V0.9.0 (Build 19)** consolidates the entire iOS camera, raw acquisitio
 - **Three Selectable Modes (`TextureNoiseMode`):**
   - **`Leica Organic` (Default):** ISO-adaptive `CIRAWFilter.colorNoiseReductionAmount` (`0.35` at ISO ≤ 64 → `0.85` at ISO ≥ 800), restrained `luminanceNoiseReductionAmount` (`0.0` at ISO ≤ 160 → `0.28` at ISO ≥ 800, `sharpnessAmount = 0`, `detailAmount = 0`), plus a `7×7` (radius 3) edge-aware shadow-adaptive Oklab `(a, b)` chroma-plane bilateral Metal kernel with exact linear luminance restoration (`Y_out = Y_in`), deterministic coordinate-seeded fine monochrome micro-grain (`0.007` tapering down at high ISO on creative profiles), and ultra-subtle `0.06 EV` corner falloff on `G4 Authentic` / `G4 Cinema` only.
   - **`Pure Unfiltered`:** `0.0` decoder NR, no Metal texture pass — exact V0.8.0 unfiltered sensor baseline.
-  - **`Low-Light Clean`:** Stronger chroma (`0.50 → 0.92`) and mid-high ISO (`≥ 500`) luminance cleanup (`0.0 → 0.42`) without artificial sharpening.
+  - **`Low-Light Clean`:** Stronger chroma (`0.45 → 0.90`) and mid-high ISO (`≥ 500`) luminance cleanup (`0.0 → 0.40`) without artificial sharpening.
 - **Verified Metal GPU Metrics (`LeicaTextureTests`):**
   - Shadow chroma blotch SD ratio: `R-G = 0.143` (85.7% reduction), `G-B = 0.154` (84.6% reduction).
   - Neutral exposure shift: `meanY_delta = 0.00194 EV` (strictly `< 0.01 EV`).

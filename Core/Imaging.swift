@@ -14,6 +14,9 @@ enum ColorProfile: String, CaseIterable, Identifiable, Codable {
     case g4Natural = "G4 Natural"
     case g4Authentic = "G4 Authentic"
     case g4Cinema = "G4 Cinema"
+    case g5Natural = "G5A Natural"
+    case g5Authentic = "G5A Authentic"
+    case g5Cinema = "G5A Cinema"
     case documentary = "Documentary"
     case classic = "Classic"
     case character = "Character"
@@ -33,8 +36,29 @@ enum ColorProfile: String, CaseIterable, Identifiable, Codable {
         }
     }
 
+    var g5Look: G5Look? {
+        switch self {
+        case .g5Natural: return .natural
+        case .g5Authentic: return .authentic
+        case .g5Cinema: return .cinema
+        default: return nil
+        }
+    }
+
+    /// Maps experimental G5A profiles to their corresponding G4 profile so `TextureNoisePlan.resolve`
+    /// produces exact 1:1 identical texture/NR coefficients without modifying `LeicaTextureMetal.swift`.
+    var textureMatchingProfile: ColorProfile {
+        switch self {
+        case .g5Natural: return .g4Natural
+        case .g5Authentic: return .g4Authentic
+        case .g5Cinema: return .g4Cinema
+        default: return self
+        }
+    }
+
     static let g4Family: [ColorProfile] = [.g4Natural, .g4Authentic, .g4Cinema]
-    var isNative: Bool { isG31Supported || g4Look != nil }
+    static let g5Family: [ColorProfile] = [.g5Natural, .g5Authentic, .g5Cinema]
+    var isNative: Bool { isG31Supported || g4Look != nil || g5Look != nil }
 
     var g31ProfileID: G31ProfileID? {
         switch self {
@@ -42,7 +66,7 @@ enum ColorProfile: String, CaseIterable, Identifiable, Codable {
         case .classic: return .classic
         case .character: return .character
         case .neutral: return .neutral
-        case .authentic, .monochrome, .g4Natural, .g4Authentic, .g4Cinema: return nil
+        case .authentic, .monochrome, .g4Natural, .g4Authentic, .g4Cinema, .g5Natural, .g5Authentic, .g5Cinema: return nil
         }
     }
 
@@ -69,7 +93,7 @@ struct ProcessingRecipe: Codable, Equatable {
 
     static func defaultRecipe(for profile: ColorProfile) -> ProcessingRecipe {
         switch profile {
-        case .documentary, .classic, .character, .g4Natural, .g4Authentic, .g4Cinema:
+        case .documentary, .classic, .character, .g4Natural, .g4Authentic, .g4Cinema, .g5Natural, .g5Authentic, .g5Cinema:
             // G3.1 frozen mathematical parameters live in G31ProfileParameters; recipe carries EV & profile selection.
             return ProcessingRecipe(
                 schemaVersion: 2,
@@ -234,6 +258,12 @@ struct RenderDiagnostics: Codable, Equatable {
     let encodeDurationSeconds: Double?
     var sampledPeakFootprintMB: Double? = nil
     var decodedSampleMeanLinearY: Double? = nil
+    var decodedPreTextureMeanLinearY: Double? = nil
+    var postTextureMeanLinearY: Double? = nil
+    var decodingPolicy: String? = nil
+    var decoderGeometry: DecoderGeometryTelemetry? = nil
+    var radialExposure: RadialExposureTelemetry? = nil
+    var outputTelemetry: OutputImageTelemetry? = nil
     var lensDeviceType: String? = nil
     var textureNoiseMode: String? = nil
     var appliedColorNoiseReduction: Double? = nil

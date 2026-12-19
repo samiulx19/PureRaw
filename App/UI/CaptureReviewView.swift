@@ -23,6 +23,8 @@ struct CaptureReviewView: View {
     @State private var showOfflineDevelop = false
     @State private var developProfileChoice: String = ColorProfile.g4Authentic.rawValue
     @State private var developTextureMode: TextureNoiseMode = .leicaOrganic
+    @State private var developDecodingPolicy: RawDecodingPolicy = .g4Legacy
+    @State private var developThreeWayFamily: G4Look = .authentic
     @State private var developEV: Double = 0.0
     @State private var developPreview: UIImage?
     @State private var developBusy = false
@@ -185,7 +187,7 @@ struct CaptureReviewView: View {
                             metaCell("SIZE", record.rawWidth > 0 ? "\(record.rawWidth)×\(record.rawHeight)" : "—")
                             if let profile = record.profile { metaCell("PROFILE", profile.rawValue) }
                             if let eng = record.renderingEngine {
-                                let label = eng.contains("G4") ? "G4 Metal" : (eng.contains("G3.1") ? "G3.1 Metal" : "Engine 1.0")
+                                let label = eng.contains("G5A") ? "G5A Exp" : (eng.contains("G4") ? "G4 Metal" : (eng.contains("G3.1") ? "G3.1 Metal" : "Engine 1.0"))
                                 metaCell("ENGINE", label)
                             }
                             if let dec = record.decoderVersion { metaCell("DECODER", "RAW \(dec)") }
@@ -231,10 +233,13 @@ struct CaptureReviewView: View {
                                 }
                                 Button {
                                     developTextureMode = camera.state.textureNoiseMode
-                                    if let p = record.profile, p.g4Look != nil {
+                                    developDecodingPolicy = camera.state.decodingPolicy
+                                    if let p = record.profile, p.g4Look != nil || p.g5Look != nil {
                                         developProfileChoice = p.rawValue
+                                        developThreeWayFamily = p.g4Look ?? p.g5Look?.matchingG4Look ?? .authentic
                                     } else {
                                         developProfileChoice = ColorProfile.g4Authentic.rawValue
+                                        developThreeWayFamily = .authentic
                                     }
                                     developEV = 0.0
                                     developResult = nil
@@ -366,11 +371,61 @@ struct CaptureReviewView: View {
         NavigationStack {
             List {
                 Section {
-                    Picker("G4 Profile", selection: $developProfileChoice) {
+                    Picker("Look Family", selection: $developThreeWayFamily) {
+                        Text("Authentic").tag(G4Look.authentic)
+                        Text("Natural").tag(G4Look.natural)
+                        Text("Cinema").tag(G4Look.cinema)
+                    }
+                    .pickerStyle(.segmented)
+
+                    Button {
+                        guard let dngURL else { return }
+                        developBusy = true
+                        developResult = nil
+                        developPreview = nil
+                        camera.renderThreeWayValidation(
+                            dngURL: dngURL,
+                            family: developThreeWayFamily,
+                            textureMode: developTextureMode,
+                            ev: developEV,
+                            lensDeviceType: inferredLensDeviceType,
+                            captureISO: record.iso
+                        ) { res, preview in
+                            developBusy = false
+                            developResult = res
+                            developPreview = preview
+                        }
+                    } label: {
+                        HStack {
+                            if developBusy {
+                                ProgressView().padding(.trailing, 6)
+                                Text("Running 3-Way Validation…")
+                            } else {
+                                Label("3-Way Compare: G4 Legacy · G4 Corrected · G5A Corrected", systemImage: "square.split.2x2")
+                            }
+                        }
+                    }
+                    .disabled(developBusy || dngURL == nil)
+                } header: {
+                    Text("V0.9.1 Controlled 3-Way Compare (Same DNG)")
+                } footer: {
+                    Text("Isolates decoding (G4 Legacy vs G4 Corrected) from colour science (G4 Corrected vs G5A Corrected) on identical DNG bytes with \(developTextureMode.rawValue) and \(String(format: "%+.2f", developEV)) EV.")
+                }
+
+                Section {
+                    Picker("Profile", selection: $developProfileChoice) {
                         Text("G4 Authentic").tag(ColorProfile.g4Authentic.rawValue)
                         Text("G4 Natural").tag(ColorProfile.g4Natural.rawValue)
                         Text("G4 Cinema").tag(ColorProfile.g4Cinema.rawValue)
+                        Text("G5A Authentic (Exp)").tag(ColorProfile.g5Authentic.rawValue)
+                        Text("G5A Natural (Exp)").tag(ColorProfile.g5Natural.rawValue)
+                        Text("G5A Cinema (Exp)").tag(ColorProfile.g5Cinema.rawValue)
                         Text("All 3 G4 Profiles").tag("ALL_G4")
+                    }
+                    Picker("Decoding Path", selection: $developDecodingPolicy) {
+                        ForEach(RawDecodingPolicy.allCases) { p in
+                            Text(p.label).tag(p)
+                        }
                     }
                     Picker("Texture & Noise", selection: $developTextureMode) {
                         ForEach(TextureNoiseMode.allCases) { mode in
@@ -386,9 +441,9 @@ struct CaptureReviewView: View {
                         Slider(value: $developEV, in: -2.0...2.0, step: 0.05)
                     }
                 } header: {
-                    Text("Offline G4 Re-Render")
+                    Text("Offline G4 / G5A Re-Render")
                 } footer: {
-                    Text("Uses the exact live-capture G4 Metal & \(developTextureMode.rawValue) pipeline on the original Bayer DNG without modifying the source capture.")
+                    Text("Uses the exact live-capture Metal pipeline (\(developDecodingPolicy.label), \(developTextureMode.rawValue)) on the original Bayer DNG without modifying the source capture.")
                 }
 
                 Section {
@@ -404,6 +459,7 @@ struct CaptureReviewView: View {
                             dngURL: dngURL,
                             profiles: profiles,
                             textureMode: developTextureMode,
+                            decodingPolicy: developDecodingPolicy,
                             ev: developEV,
                             lensDeviceType: inferredLensDeviceType,
                             captureISO: record.iso
@@ -416,7 +472,7 @@ struct CaptureReviewView: View {
                         HStack {
                             if developBusy {
                                 ProgressView().padding(.trailing, 6)
-                                Text("Developing G4 Metal…")
+                                Text("Developing Metal…")
                             } else {
                                 Label(developProfileChoice == "ALL_G4"
                                       ? "Render All 3 G4 Profiles"
@@ -436,7 +492,7 @@ struct CaptureReviewView: View {
                     }
 
                     if let res = developResult {
-                        Text(res.summary).font(.caption)
+                        Text(res.summary).font(.system(.caption, design: .monospaced))
                         if !res.shareURLs.isEmpty {
                             ShareLink(items: res.shareURLs) {
                                 Label("Share Rendered JPEG(s) + JSON", systemImage: "square.and.arrow.up")
@@ -445,7 +501,7 @@ struct CaptureReviewView: View {
                     }
                 }
             }
-            .navigationTitle("G4 Offline Develop")
+            .navigationTitle("G4 / G5A Validation Lab")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

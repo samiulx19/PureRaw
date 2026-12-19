@@ -69,6 +69,19 @@ final class RenderObservation {
         }
     }
 
+    func preTextureTile(_ input: MTLTexture, start: Int, rows: Int, halo: Int) {
+        measure {
+            linear?.append(input, start: start, count: rows, haloTop: halo)
+        }
+    }
+
+    func recordTimings(decode: MTLCommandBuffer, develop: MTLCommandBuffer) {
+        measure {
+            gpuDecodeMS += max(0, decode.gpuEndTime - decode.gpuStartTime) * 1000
+            gpuDevelopMS += max(0, develop.gpuEndTime - develop.gpuStartTime) * 1000
+        }
+    }
+
     func tile(_ input: MTLTexture, start: Int, rows: Int, halo: Int,
               decode: MTLCommandBuffer, develop: MTLCommandBuffer) {
         measure {

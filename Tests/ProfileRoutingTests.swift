@@ -13,7 +13,7 @@ final class ProfileRoutingTests: XCTestCase {
         let suite = UUID().uuidString
         let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { prefs.removePersistentDomain(forName: suite) }
-        XCTAssertEqual(Set(RenderSelection.choices.map(\.key)).count, 10)
+        XCTAssertEqual(Set(RenderSelection.choices.map(\.key)).count, 13)
         XCTAssertEqual(RenderSelection.restore(prefs).profile, .documentary)
         for selection in RenderSelection.choices {
             selection.persist(prefs)
@@ -27,6 +27,10 @@ final class ProfileRoutingTests: XCTestCase {
             if let look = options.recipe.profile.g4Look {
                 XCTAssertEqual(selection.engine, .g4NativeMetal)
                 XCTAssertEqual(result.native, .g4(look))
+                XCTAssertFalse(result.useNativeG31)
+            } else if let look = options.recipe.profile.g5Look {
+                XCTAssertEqual(selection.engine, .g5ExperimentalMetal)
+                XCTAssertEqual(result.native, .g5(look))
                 XCTAssertFalse(result.useNativeG31)
             } else if selection.engine == .v1Legacy {
                 XCTAssertNil(result.native)

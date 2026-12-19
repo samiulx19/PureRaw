@@ -1,0 +1,21 @@
+{
+  "engine": "PureRAW-Signature-G5A-Experimental",
+  "candidate": "Candidate A (33^3 tetrahedral)",
+  "tables": {
+    "G5A_Natural": {
+      "variant": "N7_Natural_G5A",
+      "bytes": 431244,
+      "sha256": "cda3e15ea5064587470bb384e4179b047c29ca2ecad0ba0bf4b4da96e9c32efe"
+    },
+    "G5A_Authentic": {
+      "variant": "A5_Authentic_G5A",
+      "bytes": 431244,
+      "sha256": "d6edf4f08a5c05eef14d059e2dfdf3731eb393dbce4d0be27f7837c306d56bd6"
+    },
+    "G5A_Cinema": {
+      "variant": "C2_Cinema_G5A",
+      "bytes": 431244,
+      "sha256": "46c34a1e4e4c9e98f3f823ef6b091a95f390416968a7d7fa36fdf81eb5d3d164"
+    }
+  }
+}

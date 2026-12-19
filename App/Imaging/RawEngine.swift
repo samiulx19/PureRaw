@@ -77,6 +77,7 @@ struct RenderContext {
     var allowUnqualifiedG31: Bool = false
     var restrictG4ToWideOnly: Bool = false
     var textureMode: TextureNoiseMode = .leicaOrganic
+    var decodingPolicy: RawDecodingPolicy = .g4Legacy
     var isCancelled: (() -> Bool)? = nil
     var observation: RenderObservation? = nil
 }
@@ -110,6 +111,7 @@ final class RawEngine {
     }()
 
     private var g4Renderer: G4Metal?
+    private var g5Renderer: G5Metal?
     private var leicaTexture: LeicaTextureMetal?
     private lazy var nativeDecodeContext: CIContext? = {
         guard let dev = metalRenderer?.device else { return nil }
@@ -145,7 +147,7 @@ final class RawEngine {
                 let texturePlan = TextureNoisePlan.resolve(
                     mode: renderCtx.textureMode,
                     iso: effectiveISO,
-                    profile: recipe.profile
+                    profile: recipe.profile.textureMatchingProfile
                 )
                 return try renderNative(
                     target: target,
@@ -153,6 +155,7 @@ final class RawEngine {
                     recipe: recipe,
                     iso: effectiveISO,
                     lensDeviceType: renderCtx.lensDeviceType,
+                    decodingPolicy: renderCtx.decodingPolicy,
                     texturePlan: texturePlan,
                     qualification: routing.qualification,
                     renderer: renderer,
@@ -178,43 +181,94 @@ final class RawEngine {
         )
     }
 
-    /// Offline Gallery DNG re-render across any subset of the three frozen G4 profiles
-    /// (`G4 Authentic`, `G4 Natural`, `G4 Cinema`) and any `TextureNoiseMode`
-    /// (`Leica Organic`, `Pure Unfiltered`, `Low-Light Clean`).
+    /// Offline Gallery DNG re-render across any subset of frozen G4 or experimental G5A profiles,
+    /// any `TextureNoiseMode`, and explicit `RawDecodingPolicy` (legacy vs corrected lens shading).
     /// Routes directly through `self.render(dngData:recipe:context:)` for exact parameter parity with live capture.
     func renderOfflineG4Profiles(
         dngData: Data,
         profiles: [ColorProfile],
         textureMode: TextureNoiseMode,
+        decodingPolicy: RawDecodingPolicy = .g4Legacy,
         ev: Double = 0.0,
         lensDeviceType: String? = G31QualificationPolicy.wideDeviceType,
         captureISO: Double? = nil,
         isCancelled: (() -> Bool)? = nil
     ) throws -> [(profile: ColorProfile, rendered: RenderedJPEG)] {
-        let g4Profiles = profiles.filter { $0.g4Look != nil }
-        guard !g4Profiles.isEmpty else {
-            throw CameraFailure("Select at least one G4 profile for offline G4 rendering.")
+        let supportedProfiles = profiles.filter { $0.g4Look != nil || $0.g5Look != nil }
+        guard !supportedProfiles.isEmpty else {
+            throw CameraFailure("Select at least one G4 or G5A profile for offline rendering.")
         }
         defer { purgeGPUPool() }
         var results: [(profile: ColorProfile, rendered: RenderedJPEG)] = []
-        results.reserveCapacity(g4Profiles.count)
-        for profile in g4Profiles {
+        results.reserveCapacity(supportedProfiles.count)
+        for profile in supportedProfiles {
             if isCancelled?() == true { throw G31MetalError.cancelled }
             var rec = ProcessingRecipe.defaultRecipe(for: profile)
             rec.exposure = ev
+            let mode: RenderingEngineMode = profile.g5Look != nil ? .g5ExperimentalMetal : .g4NativeMetal
             let ctx = RenderContext(
-                engineMode: .g4NativeMetal,
+                engineMode: mode,
                 lensDeviceType: lensDeviceType ?? G31QualificationPolicy.wideDeviceType,
                 captureISO: captureISO,
                 allowUnqualifiedG31: true,
                 restrictG4ToWideOnly: false,
                 textureMode: textureMode,
+                decodingPolicy: decodingPolicy,
                 isCancelled: isCancelled
             )
             let rendered = try render(dngData: dngData, recipe: rec.clamped(), context: ctx)
             results.append((profile, rendered))
         }
         return results
+    }
+
+    /// V0.9.1 controlled 3-way validation from one identical Bayer DNG:
+    /// 1) Frozen G4 Legacy (isLensCorrectionEnabled = false),
+    /// 2) Frozen G4 Corrected (CIRAWFilter isLensCorrectionEnabled = true once),
+    /// 3) Experimental G5A Corrected (Candidate A LUT + CIRAWFilter isLensCorrectionEnabled = true once).
+    /// Isolates decoding (1 vs 2) cleanly from colour science (2 vs 3) under identical texture mode & EV.
+    func renderThreeWayValidation(
+        dngData: Data,
+        family: G4Look,
+        textureMode: TextureNoiseMode,
+        ev: Double = 0.0,
+        lensDeviceType: String? = G31QualificationPolicy.wideDeviceType,
+        captureISO: Double? = nil,
+        isCancelled: (() -> Bool)? = nil
+    ) throws -> [(label: String, rendered: RenderedJPEG)] {
+        let g4Profile: ColorProfile
+        let g5Profile: ColorProfile
+        switch family {
+        case .authentic: g4Profile = .g4Authentic; g5Profile = .g5Authentic
+        case .natural: g4Profile = .g4Natural; g5Profile = .g5Natural
+        case .cinema: g4Profile = .g4Cinema; g5Profile = .g5Cinema
+        }
+        let specs: [(label: String, engine: RenderingEngineMode, profile: ColorProfile, policy: RawDecodingPolicy)] = [
+            ("1_G4_Legacy_\(family.rawValue)", .g4NativeMetal, g4Profile, .g4Legacy),
+            ("2_G4_Corrected_\(family.rawValue)", .g4NativeMetal, g4Profile, .correctedLensShading),
+            ("3_G5A_Corrected_\(family.rawValue)", .g5ExperimentalMetal, g5Profile, .correctedLensShading)
+        ]
+        defer { purgeGPUPool() }
+        var out: [(label: String, rendered: RenderedJPEG)] = []
+        out.reserveCapacity(3)
+        for spec in specs {
+            if isCancelled?() == true { throw G31MetalError.cancelled }
+            var rec = ProcessingRecipe.defaultRecipe(for: spec.profile)
+            rec.exposure = ev
+            let ctx = RenderContext(
+                engineMode: spec.engine,
+                lensDeviceType: lensDeviceType ?? G31QualificationPolicy.wideDeviceType,
+                captureISO: captureISO,
+                allowUnqualifiedG31: true,
+                restrictG4ToWideOnly: false,
+                textureMode: textureMode,
+                decodingPolicy: spec.policy,
+                isCancelled: isCancelled
+            )
+            let rendered = try render(dngData: dngData, recipe: rec.clamped(), context: ctx)
+            out.append((spec.label, rendered))
+        }
+        return out
     }
 
     // MARK: - Batch Render All 4 Frozen G3.1 Profiles from a Single DNG
@@ -268,6 +322,8 @@ final class RawEngine {
     private struct QualifiedDecodedRAW {
         let image: CIImage
         let extent: CGRect
+        let nativeSize: CGSize
+        let decodingPolicy: RawDecodingPolicy
         let selectedDecoder: String
         let appliedEDR: Double
         let appliedBaselineExp: Double
@@ -281,6 +337,7 @@ final class RawEngine {
     private func prepareQualifiedRAWFilter(
         dngData: Data,
         target: NativeProfile,
+        decodingPolicy: RawDecodingPolicy = .g4Legacy,
         texturePlan: TextureNoisePlan?,
         trace: RenderObservation? = nil
     ) throws -> QualifiedDecodedRAW {
@@ -291,7 +348,16 @@ final class RawEngine {
 
         // Explicitly avoid Apple's RAW 9 CoreML decoder on iOS 27; select highest supported pre-9 decoder.
         trace?.defaults = (rawFilter.exposure, rawFilter.baselineExposure, rawFilter.decoderVersion.rawValue)
-        let selectedDecoder = NativeLinearPipeline.configure(rawFilter, for: target, texturePlan: texturePlan)
+        let effectivePolicy: RawDecodingPolicy = {
+            if case .g31 = target { return .correctedLensShading }
+            return decodingPolicy
+        }()
+        let selectedDecoder = NativeLinearPipeline.configure(
+            rawFilter,
+            for: target,
+            decodingPolicy: effectivePolicy,
+            texturePlan: texturePlan
+        )
 
         guard let image = rawFilter.outputImage else {
             throw CameraFailure("RAW decoder produced no image.")
@@ -305,6 +371,8 @@ final class RawEngine {
         return QualifiedDecodedRAW(
             image: image,
             extent: extent,
+            nativeSize: rawFilter.nativeSize,
+            decodingPolicy: effectivePolicy,
             selectedDecoder: selectedDecoder,
             appliedEDR: Double(rawFilter.extendedDynamicRangeAmount),
             appliedBaselineExp: Double(rawFilter.baselineExposure),
@@ -322,6 +390,7 @@ final class RawEngine {
         recipe: ProcessingRecipe,
         iso: Double,
         lensDeviceType: String?,
+        decodingPolicy: RawDecodingPolicy,
         texturePlan: TextureNoisePlan,
         qualification: LensQualificationStatus,
         renderer: G31MetalRenderer,
@@ -330,7 +399,13 @@ final class RawEngine {
         trace: RenderObservation? = nil
     ) throws -> RenderedJPEG {
         return try autoreleasepool {
-            let decoded = try prepareQualifiedRAWFilter(dngData: dngData, target: target, texturePlan: texturePlan, trace: trace)
+            let decoded = try prepareQualifiedRAWFilter(
+                dngData: dngData,
+                target: target,
+                decodingPolicy: decodingPolicy,
+                texturePlan: texturePlan,
+                trace: trace
+            )
             defer {
                 if ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical {
                     renderer.tilePool.purge()
@@ -370,25 +445,41 @@ final class RawEngine {
         let totalStart = ProcessInfo.processInfo.systemUptime
         trace?.recipeGain = Double(Float(pow(2.0, recipe.exposure)))
         let profileID: G31ProfileID?
-        let look: G4Look?
+        let g4Look: G4Look?
+        let g5Look: G5Look?
         let name: String
         let identifier: String
         let digest: String
+        let engineLabel: String
         switch target {
         case .g4(let selected):
-            look = selected
+            g4Look = selected
+            g5Look = nil
             profileID = nil
             if g4Renderer == nil { g4Renderer = try G4Metal(device: renderer.device) }
             name = recipe.profile.rawValue
             identifier = selected.id
             digest = selected.hash
+            engineLabel = "PureRAW-Signature-G4 (Native Metal)"
+        case .g5(let selected):
+            g4Look = nil
+            g5Look = selected
+            profileID = nil
+            if g5Renderer == nil { g5Renderer = try G5Metal(device: renderer.device) }
+            name = recipe.profile.rawValue
+            identifier = selected.id
+            digest = selected.hash
+            engineLabel = "PureRAW-Signature-G5A-Exp (Native Metal)"
         case .g31(let selected):
             profileID = selected
-            look = nil
+            g4Look = nil
+            g5Look = nil
             name = selected.displayName
             identifier = selected.rawValue
             digest = selected.frozenParametersSHA256
+            engineLabel = "\(G31ColorMatrices.engineVersion) (Native Metal)"
         }
+        let isG4OrG5 = (g4Look != nil || g5Look != nil)
         var peak = Self.currentMemoryFootprintMB()
         func sampleFootprint() {
             if let value = Self.currentMemoryFootprintMB() { peak = max(peak ?? 0, value) }
@@ -401,13 +492,15 @@ final class RawEngine {
         let tileRows = 256
         let longEdge = max(width, height)
         let baseHalo = profile.map { G31CPUEngine.requiredHalo(for: $0, longEdge: longEdge) } ?? (2 * G4Metal.radius(longEdge))
-        let halo = max(baseHalo, texturePlan.needsMetalPass ? 3 : 0)
+        // Exact composed dependency halo: two box stages need baseHalo rows of post-texture input,
+        // and the 7x7 (radius 3) Oklab chroma bilateral adds 3 pre-texture rows (28 + 3 = 31 at 4032px).
+        let halo = baseHalo + (texturePlan.needsMetalPass ? 3 : 0)
         if texturePlan.needsMetalPass && leicaTexture == nil {
             leicaTexture = try LeicaTextureMetal(device: renderer.device)
         }
         let maxStripH = min(height, tileRows + 2 * halo)
         let maxOutH = min(height, tileRows)
-        let needMicro = look != nil || (profileID?.isV2Neutral == false && (profile?.microcontrast.amount ?? 0) > 0)
+        let needMicro = isG4OrG5 || (profileID?.isV2Neutral == false && (profile?.microcontrast.amount ?? 0) > 0)
 
         try renderer.tilePool.ensureAllocated(
             width: width,
@@ -429,8 +522,9 @@ final class RawEngine {
         clipPtr[0] = 0
         clipPtr[1] = 0
 
-        // Sample only completed strips. Reuse Phase 2A's sample when enabled.
-        var meter: LinearTileSampler? = trace == nil ? LinearTileSampler(width: width, height: height) : nil
+        // Separate S1 (true signed pre-texture CIRAWFilter output) from S2 (post-texture inTex).
+        var preTextureMeter: LinearTileSampler? = trace == nil ? LinearTileSampler(width: width, height: height) : nil
+        var postTextureMeter: LinearTileSampler? = texturePlan.needsMetalPass ? LinearTileSampler(width: width, height: height) : nil
         let bytesPerRow = width * 4
         var finalRGBA = Data(count: bytesPerRow * height)
         var decodeAccum = decoded.setupDurationSeconds
@@ -461,9 +555,6 @@ final class RawEngine {
                     throw G31MetalError.commandBufferFailed("Failed to allocate decode command buffer.")
                 }
                 let dest = NativeLinearPipeline.destination(inTex, decCmd)
-                // With isFlipped=true, Metal row 0 maps to top of inTex (destY = inTex.height - 1).
-                // Placing srcRect at y = inTex.height - stripH maps visual rows [lo..<hi] to Metal rows [0..<stripH]
-                // identically for full tiles (stripH == inTex.height) and the shorter final tile (stripH < inTex.height).
                 let destOrigin = CGPoint(x: 0, y: CGFloat(inTex.height - stripH))
                 let task = try decodeContext.startTask(toRender: decoded.image, from: srcRect, to: dest, at: destOrigin)
                 decCmd.commit()
@@ -474,7 +565,11 @@ final class RawEngine {
                 }
                 decodeAccum += max(0, ProcessInfo.processInfo.systemUptime - tDec0)
 
-                // 2. Run optional V0.8.5 Leica Organic chroma-bilateral & polish pass, then frozen native creative kernel on GPU.
+                // S1 Tap: sample true signed linear Rec.2020 CIRAWFilter output BEFORE in-place texture mutation.
+                preTextureMeter?.append(inTex, start: start, count: outH, haloTop: start - lo)
+                trace?.preTextureTile(inTex, start: start, rows: outH, halo: start - lo)
+
+                // 2. Run optional V0.8.5 Leica Organic chroma-bilateral & polish pass, then frozen G4 / experimental G5A / G3.1 kernel on GPU.
                 let tGpu0 = ProcessInfo.processInfo.systemUptime
                 guard let gpuCmd = renderer.commandQueue.makeCommandBuffer() else {
                     throw G31MetalError.commandBufferFailed("Failed to allocate GPU compute command buffer.")
@@ -490,8 +585,12 @@ final class RawEngine {
                         plan: texturePlan
                     )
                 }
-                if let look, let g4Renderer = self.g4Renderer {
-                    try g4Renderer.encode(gpuCmd, pool: renderer.tilePool, look: look,
+                if let g4Look, let g4Renderer = self.g4Renderer {
+                    try g4Renderer.encode(gpuCmd, pool: renderer.tilePool, look: g4Look,
+                        strip: stripH, rows: outH, top: start-lo, fullHeight: height,
+                        ev: recipe.exposure, iso: clampedISO, counters: clipBuf)
+                } else if let g5Look, let g5Renderer = self.g5Renderer {
+                    try g5Renderer.encode(gpuCmd, pool: renderer.tilePool, look: g5Look,
                         strip: stripH, rows: outH, top: start-lo, fullHeight: height,
                         ev: recipe.exposure, iso: clampedISO, counters: clipBuf)
                 } else if let profile {
@@ -528,9 +627,10 @@ final class RawEngine {
                     mipmapLevel: 0
                 )
                 gpuAccum += max(0, ProcessInfo.processInfo.systemUptime - tGpu0)
-                if look != nil { sampleFootprint() }
-                meter?.append(inTex, start: start, count: outH, haloTop: start - lo)
-                trace?.tile(inTex, start: start, rows: outH, halo: start - lo, decode: decCmd, develop: gpuCmd)
+                if isG4OrG5 { sampleFootprint() }
+                // S2 Tap: sample post-texture inTex separately so S1 and S2 are never conflated.
+                postTextureMeter?.append(inTex, start: start, count: outH, haloTop: start - lo)
+                trace?.recordTimings(decode: decCmd, develop: gpuCmd)
                 start = stop
             }
         }
@@ -554,7 +654,7 @@ final class RawEngine {
             throw CameraFailure("Could not construct final sRGB CGImage from native Metal output.")
         }
 
-        let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.9.0 (\(name))")
+        let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.9.1 (\(name))")
         let jpegData = try encodeJPEG(cgImage: cgImage, metadata: metadata, quality: 0.95)
         let encodeSeconds = max(0, ProcessInfo.processInfo.systemUptime - tEnc0)
         let totalElapsed = max(0, ProcessInfo.processInfo.systemUptime - totalStart) + decoded.setupDurationSeconds
@@ -563,6 +663,30 @@ final class RawEngine {
         let totalPixels = max(1, width * height)
         let hlPct = (Double(clipPtr[0]) / Double(totalPixels)) * 100.0
         let shPct = (Double(clipPtr[1]) / Double(totalPixels)) * 100.0
+
+        let nativeAspect = decoded.nativeSize.height > 0 ? Double(decoded.nativeSize.width / decoded.nativeSize.height) : 0.0
+        let decodedAspect = height > 0 ? Double(width) / Double(height) : 0.0
+        // Compare aspect ratios invariant to 90-degree orientation swap (portrait vs landscape)
+        let alignedNativeAspect = (nativeAspect > 1) == (decodedAspect > 1) ? nativeAspect : (nativeAspect > 0 ? 1.0 / nativeAspect : 0.0)
+        let geomTelemetry = DecoderGeometryTelemetry(
+            decodingPolicy: decoded.decodingPolicy.rawValue,
+            lensCorrectionEnabled: decoded.lensCorrectionEnabled,
+            lensShadingApplicationCount: decoded.lensCorrectionEnabled ? 1 : 0,
+            nativeSensorWidth: Double(decoded.nativeSize.width),
+            nativeSensorHeight: Double(decoded.nativeSize.height),
+            decodedExtentOriginX: Double(decoded.extent.origin.x),
+            decodedExtentOriginY: Double(decoded.extent.origin.y),
+            decodedWidth: width,
+            decodedHeight: height,
+            aspectRatioDelta: abs(decodedAspect - alignedNativeAspect)
+        )
+
+        let preRGB = preTextureMeter?.rgb ?? trace?.linear?.rgb
+        let preGrid = preTextureMeter?.grid ?? trace?.linear?.grid
+        let radialTelemetry = (preRGB != nil && preGrid != nil)
+            ? ValidationDiagnostics.measureRadialLinear(preTextureRGB: preRGB!, postTextureRGB: postTextureMeter?.rgb, grid: preGrid!)
+            : nil
+        let outputTelemetry = ValidationDiagnostics.measureOutputRGBA8(finalRGBA, width: width, height: height)
 
         sampleFootprint()
         var diagnostics = RenderDiagnostics(
@@ -574,13 +698,14 @@ final class RawEngine {
             jpegByteCount: jpegData.count,
             extendedDynamicRangeAmount: decoded.appliedEDR,
             baselineExposureEV: decoded.appliedBaselineExp,
-            renderingEngine: look == nil ? "\(G31ColorMatrices.engineVersion) (Native Metal)" : "PureRAW-Signature-G4 (Native Metal)",
+            renderingEngine: engineLabel,
             profileID: identifier,
             profileParametersSHA256: digest,
             lensQualificationStatus: qualification.rawValue,
             fallbackReason: nil,
-            lensShadingReconciliation: look == nil ? Self.lensShadingReconciliationNote :
-                "G4 Lab v2-r2 · CIRAWFilter isLensCorrectionEnabled=\(decoded.lensCorrectionEnabled), exposure=\(decoded.decoderEV) EV",
+            lensShadingReconciliation: isG4OrG5
+                ? "\(decoded.decodingPolicy.label) · CIRAWFilter isLensCorrectionEnabled=\(decoded.lensCorrectionEnabled) (applied \(decoded.lensCorrectionEnabled ? 1 : 0)x), exposure=\(decoded.decoderEV) EV"
+                : Self.lensShadingReconciliationNote,
             decodeDurationSeconds: decodeAccum,
             gpuRenderDurationSeconds: gpuAccum,
             encodeDurationSeconds: encodeSeconds,
@@ -590,14 +715,17 @@ final class RawEngine {
             shadowClippedPercent: shPct,
             recipe: recipe
         )
-        if let rgb = meter?.rgb ?? trace?.linear?.rgb, rgb.count >= 3 {
-            var sum = 0.0
-            for i in stride(from: 0, to: rgb.count-2, by: 3) {
-                sum += 0.2627 * Double(rgb[i]) + 0.6780 * Double(rgb[i+1]) + 0.0593 * Double(rgb[i+2])
-            }
-            if sum.isFinite { diagnostics.decodedSampleMeanLinearY = sum / Double(rgb.count / 3) }
+        if let radialTelemetry {
+            // Point decodedSampleMeanLinearY to true signed pre-texture S1 mean (not post-texture S2).
+            diagnostics.decodedSampleMeanLinearY = radialTelemetry.preTextureMeanLinearY
+            diagnostics.decodedPreTextureMeanLinearY = radialTelemetry.preTextureMeanLinearY
+            diagnostics.postTextureMeanLinearY = radialTelemetry.postTextureMeanLinearY
+            diagnostics.radialExposure = radialTelemetry
         }
-        if look != nil { diagnostics.sampledPeakFootprintMB = peak }
+        diagnostics.decodingPolicy = decoded.decodingPolicy.rawValue
+        diagnostics.decoderGeometry = geomTelemetry
+        diagnostics.outputTelemetry = outputTelemetry
+        if isG4OrG5 { diagnostics.sampledPeakFootprintMB = peak }
         diagnostics.lensDeviceType = lensDeviceType
         diagnostics.textureNoiseMode = texturePlan.mode.rawValue
         diagnostics.appliedColorNoiseReduction = decoded.appliedColorNR
@@ -795,7 +923,7 @@ final class RawEngine {
         switch recipe.profile {
         case .neutral:
             return image
-        case .authentic, .documentary, .classic, .character, .g4Natural, .g4Authentic, .g4Cinema:
+        case .authentic, .documentary, .classic, .character, .g4Natural, .g4Authentic, .g4Cinema, .g5Natural, .g5Authentic, .g5Cinema:
             let matrix = CIFilter.colorMatrix()
             matrix.inputImage = image
             matrix.rVector = CIVector(x: 0.96, y: 0.03, z: 0.01, w: 0)

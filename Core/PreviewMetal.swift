@@ -27,6 +27,8 @@ enum MonitorMode: Equatable {
         let ev = selection.recipe.exposure
         if let look = selection.profile.g4Look {
             self = .native(.g4(look), ev)
+        } else if let look = selection.profile.g5Look {
+            self = .native(.g5(look), ev)
         } else if selection.engine == .g31NativeMetal, let id = selection.profile.g31ProfileID {
             self = .native(.g31(id), ev)
         } else {
@@ -78,6 +80,7 @@ final class PreviewMetal {
     let renderer: G31MetalRenderer
     let context: CIContext
     private var g4: G4Metal?
+    private var g5: G5Metal?
     private let counters: MTLBuffer
     private var surface: MTLTexture?
     private let present: MTLRenderPipelineState
@@ -138,6 +141,9 @@ final class PreviewMetal {
         case .g4:
             if g4 == nil { g4 = try G4Metal(device: renderer.device) }
             halo = 2 * G4Metal.radius(max(w,h))
+        case .g5:
+            if g5 == nil { g5 = try G5Metal(device: renderer.device) }
+            halo = 2 * G5Metal.radius(max(w,h))
         case .g31(let id):
             halo = G31CPUEngine.requiredHalo(for: .frozen(id), longEdge: max(w,h))
         }
@@ -158,6 +164,10 @@ final class PreviewMetal {
             case .g4(let look):
                 guard let g4 else { throw G31MetalError.metalUnavailable }
                 try g4.encode(command, pool: pool, look: look, strip: strip, rows: count, top: start-low,
+                              fullHeight: h, ev: ev, iso: iso, counters: counters)
+            case .g5(let look):
+                guard let g5 else { throw G31MetalError.metalUnavailable }
+                try g5.encode(command, pool: pool, look: look, strip: strip, rows: count, top: start-low,
                               fullHeight: h, ev: ev, iso: iso, counters: counters)
             case .g31(let id):
                 try renderer.encodeTile(commandBuffer: command, profile: .frozen(id), width: w, stripH: strip,

@@ -33,6 +33,7 @@ enum CaptureWriter {
                                allowUnqualifiedG31: Bool = false,
                                restrictG4ToWideOnly: Bool = false,
                                textureMode: TextureNoiseMode = .leicaOrganic,
+                               decodingPolicy: RawDecodingPolicy = .g4Legacy,
                                observation: CaptureObservation? = nil,
                                delivered: Double, monitor: MonitorReading? = nil) -> (shot: SavedShot, thumbnail: UIImage?, record: CaptureRecord, failed: Bool) {
         let engineMode = options.selection.engine
@@ -56,6 +57,7 @@ enum CaptureWriter {
                     allowUnqualifiedG31: allowUnqualifiedG31,
                     restrictG4ToWideOnly: restrictG4ToWideOnly,
                     textureMode: textureMode,
+                    decodingPolicy: decodingPolicy,
                     observation: observation?.render
                 )
                 let rendered = try engine.render(dngData: raw.data, recipe: options.recipe, context: renderCtx)
@@ -215,6 +217,7 @@ enum CaptureWriter {
                         overrideEnabled: allowUnqualifiedG31,
                         restrictG4ToWideOnly: restrictG4ToWideOnly,
                         textureMode: textureMode,
+                        decodingPolicy: decodingPolicy,
                         dngHash: originalHash)
                 }
                 let totalMS = (ProcessInfo.processInfo.systemUptime - exportStart) * 1000

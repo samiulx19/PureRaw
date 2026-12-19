@@ -65,7 +65,7 @@ struct SettingsView: View {
                 }
             }
         } header: {
-            Text("Observation · 0.9.0")
+            Text("Observation · 0.9.1")
         } footer: {
             Text("Off at launch. While on, every capture also saves the original DNG, JSON, available JPEG and sampled preview in Files → PureRAW → Diagnostics → Phase2A, even for JPEG or Photos only. These private copies remain until you delete them in Files. Use RAW+JPEG for complete evidence. Replay is optional and can warm the phone.")
         }
@@ -172,8 +172,15 @@ struct SettingsView: View {
                             ForEach(TextureNoiseMode.allCases) { m in Text(m.rawValue).tag(m) }
                         }
 
-                        if selection.engine == .g4NativeMetal {
-                            Toggle("Restrict G4 to Wide (26mm) only", isOn: Binding(
+                        if selection.engine == .g4NativeMetal || selection.engine == .g5ExperimentalMetal {
+                            Picker("G4 / G5A decoding path", selection: Binding(
+                                get: { camera.state.decodingPolicy },
+                                set: { camera.setDecodingPolicy($0) }
+                            )) {
+                                ForEach(RawDecodingPolicy.allCases) { p in Text(p.label).tag(p) }
+                            }
+
+                            Toggle("Restrict G4 / G5A to Wide (26mm) only", isOn: Binding(
                                 get: { camera.state.restrictG4ToWideOnly },
                                 set: { camera.setRestrictG4ToWideOnly($0) }
                             ))

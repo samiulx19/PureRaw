@@ -14,6 +14,7 @@ import simd
 
 enum RenderingEngineMode: String, CaseIterable, Identifiable, Codable {
     case g4NativeMetal = "G4 Native Metal"
+    case g5ExperimentalMetal = "G5A Experimental (Metal)"
     case g31NativeMetal = "G3.1 Native Metal (Beta)"
     case v1Legacy = "Engine 1.0 (Legacy)"
 
@@ -22,6 +23,7 @@ enum RenderingEngineMode: String, CaseIterable, Identifiable, Codable {
     var shortLabel: String {
         switch self {
         case .g4NativeMetal: return "G4"
+        case .g5ExperimentalMetal: return "G5A"
         case .g31NativeMetal: return "G3.1"
         case .v1Legacy: return "V1"
         }
@@ -303,7 +305,7 @@ enum G31QualificationPolicy {
         allowUnqualifiedG31: Bool,
         restrictG4ToWideOnly: Bool = false
     ) -> EngineRoutingDecision {
-        let multiLens = (requestedMode == .g4NativeMetal && !restrictG4ToWideOnly)
+        let multiLens = ((requestedMode == .g4NativeMetal || requestedMode == .g5ExperimentalMetal) && !restrictG4ToWideOnly)
         let qual = evaluate(lensDeviceType: lensDeviceType, iso: iso, multiLensEnabled: multiLens)
         guard requestedMode.isNative else {
             return EngineRoutingDecision(native: nil, qualification: qual, fallbackReason: nil)
@@ -311,6 +313,8 @@ enum G31QualificationPolicy {
         let target: NativeProfile
         if let look = profile.g4Look {
             target = .g4(look)
+        } else if let look = profile.g5Look {
+            target = .g5(look)
         } else if let id = profile.g31ProfileID {
             target = .g31(id)
         } else {
