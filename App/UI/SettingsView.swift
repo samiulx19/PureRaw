@@ -8,7 +8,7 @@ struct SettingsView: View {
     @Environment(\.openURL) private var openURL
 
     @AppStorage("storageDestination") private var destination: StorageDestination = .files
-    @AppStorage("captureFormat") private var captureFormat: CaptureFormat = .raw
+    @AppStorage("captureFormat") private var captureFormat: CaptureFormat = .rawAndJPEG
     @AppStorage("logCaptureJSON") private var logJSON = true
     @AppStorage("compositionGuide") private var guide: CompositionGuide = .none
     @AppStorage("histogramMode") private var histogramMode: HistogramMode = .off
@@ -152,7 +152,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Display & Preview")
                 } footer: {
-                    Text("Metal uses a capped video feed with the native G4 or G3.1 render path. RAW monitors neutral sRGB. Video is ISP processed and cannot show clipped sensor headroom. Video HDR and global tone mapping are off where supported.")
+                    Text("Metal estimates the selected look from processed video. RAW alone shows neutral sRGB. After a shot, hold JPEG in the viewfinder to see the finished rendering. Video cannot show exact sensor headroom.")
                 }
 
                 // 3. PROCESSING
@@ -165,6 +165,10 @@ struct SettingsView: View {
                     }
 
                     if selection.engine.isNative {
+                        if selection.profile == .g5Street {
+                            Text("Street protects bright tones and deepens colour. Bright DNGs with positive baseline exposure can receive up to 1.1 EV of automatic reduction before your trim.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                         Picker("Texture & Noise", selection: Binding(
                             get: { camera.state.textureNoiseMode },
                             set: { camera.setTextureNoiseMode($0) }

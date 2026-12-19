@@ -61,12 +61,33 @@ final class ObservationTests: XCTestCase {
         XCTAssertLessThan(applied, readback)
     }
 
-    func testBetaRecoveryDeadbandLeavesResidual() {
-        var controller = assisted()
-        for _ in 0..<20 {
-            _ = controller.update(brightFraction: 0, medianLuma: 0.45, strategy: .balancedRAW)
+    func testAssistanceReturnsToZeroAfterBrightAndDarkScenes() {
+        for mode in [ExposureStrategy.balancedRAW, .highlightPriority] {
+            var controller = HighlightPriorityController()
+            for _ in 0..<20 {
+                _ = controller.update(brightFraction: 0.04, medianLuma: 0.44, strategy: mode)
+            }
+            XCTAssertLessThan(controller.autoOffsetEV, 0)
+            XCTAssertGreaterThanOrEqual(controller.autoOffsetEV, -0.2)
+            for _ in 0..<4 {
+                _ = controller.update(brightFraction: 0.25, medianLuma: 0.55, strategy: mode)
+            }
+            XCTAssertLessThan(controller.autoOffsetEV, -0.3)
+            for _ in 0..<20 {
+                _ = controller.update(brightFraction: 0, medianLuma: 0.45, strategy: mode)
+            }
+            XCTAssertEqual(controller.autoOffsetEV, 0)
+            XCTAssertNil(controller.update(brightFraction: 0, medianLuma: 0.45, strategy: mode))
         }
-        XCTAssertEqual(controller.autoOffsetEV, -0.3, accuracy: 1e-9)
+        var dark = HighlightPriorityController()
+        for _ in 0..<10 {
+            _ = dark.update(brightFraction: 0, medianLuma: 0.10, strategy: .balancedRAW)
+        }
+        XCTAssertGreaterThan(dark.autoOffsetEV, 0)
+        for _ in 0..<10 {
+            _ = dark.update(brightFraction: 0, medianLuma: 0.45, strategy: .balancedRAW)
+        }
+        XCTAssertEqual(dark.autoOffsetEV, 0)
     }
 
     func testBetaStrategyResetDoesNotReconcileDeviceCommand() throws {

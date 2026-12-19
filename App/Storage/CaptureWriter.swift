@@ -14,6 +14,7 @@ struct SavedShot {
     let record: CaptureMetadata
     var shareableDNG: URL?
     var shareableJPEG: URL?
+    var reviewJPEG: UIImage?
     var sidecar: URL?
     var packet: URL?
     var replay: ObservationReplay?
@@ -193,9 +194,8 @@ enum CaptureWriter {
 
         shot.message = issues.joined(separator: " ")
 
-        let savedFiles: SavedCapture? = (shot.shareableDNG != nil || shot.shareableJPEG != nil)
-            ? SavedCapture(dng: shot.shareableDNG, jpeg: shot.shareableJPEG, metadata: shot.sidecar)
-            : nil
+        // Photos-only shots can still have a diagnostics file in Reports.
+        let savedFiles = SavedCapture(dng: shot.shareableDNG, jpeg: shot.shareableJPEG, metadata: shot.sidecar)
         let indexed = CaptureRecord.from(
             metadata: metadata,
             documents: store.documents,
@@ -207,6 +207,8 @@ enum CaptureWriter {
         let thumbnail: UIImage?
         if let jpg = jpegPayload {
             thumbnail = autoreleasepool { ThumbnailCache.update(from: jpg) }
+            // Keep just the latest developed proof in memory, including Photos-only saves.
+            shot.reviewJPEG = autoreleasepool { ThumbnailCache.thumbnail(from: jpg, maxPixelSize: 1080) }
         } else {
             thumbnail = autoreleasepool { ThumbnailCache.update(from: raw.data) }
         }

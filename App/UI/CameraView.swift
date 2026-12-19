@@ -41,13 +41,14 @@ struct CameraView: View {
     @State private var showGallery = false
     @State private var showQuickTools = false
     @State private var shutterFlash = false
+    @GestureState private var holdingJPEG = false
     @State private var interfaceOrientation: UIInterfaceOrientation = .portrait
     @State private var evDragStartBias: Double?
     @State private var evDragHUD: Double?
     @State private var lastEVSend: TimeInterval = 0
 
     @AppStorage("storageDestination") private var destination: StorageDestination = .files
-    @AppStorage("captureFormat") private var captureFormat: CaptureFormat = .raw
+    @AppStorage("captureFormat") private var captureFormat: CaptureFormat = .rawAndJPEG
     private var colorProfile: ColorProfile { camera.rendering.profile }
     @AppStorage("logCaptureJSON") private var logJSON = true
     @AppStorage("compositionGuide") private var guide: CompositionGuide = .none
@@ -309,6 +310,34 @@ struct CameraView: View {
                         .background(.black.opacity(0.72), in: Capsule())
                         .padding(.bottom, 12)
                 }
+            }
+
+            if state.phase == .running, !state.intervalState.isRunning,
+               case .idle = state.timerState, let shot = state.lastCapture, let proof = shot.reviewJPEG {
+                if holdingJPEG {
+                    Color.black
+                    Image(uiImage: proof).resizable().scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .accessibilityLabel("Last developed JPEG")
+                }
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Text(holdingJPEG ? "LAST JPEG" : "HOLD · JPEG")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(holdingJPEG ? .white : CameraStyle.accent)
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(.black.opacity(0.68), in: Capsule())
+                            .frame(minWidth: 96, minHeight: 44)
+                            .contentShape(Rectangle())
+                            .gesture(DragGesture(minimumDistance: 0).updating($holdingJPEG) { _, held, _ in
+                                held = true
+                            })
+                            .accessibilityLabel("Hold to compare the last developed JPEG to the live preview")
+                    }
+                }
+                .padding(.trailing, 6)
             }
 
             if case .counting(let remaining) = state.timerState {

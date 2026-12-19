@@ -176,7 +176,7 @@ struct HighlightPriorityController: Equatable {
     }
 
     // Balanced RAW & midtone-guarded Highlight Priority update.
-    // Returns a new target EV offset only when the smoothed change exceeds hysteresis deadband.
+    // Apply hysteresis to the requested change before smoothing to device steps.
     mutating func update(brightFraction: Double, medianLuma: Double, strategy: ExposureStrategy) -> Double? {
         guard brightFraction.isFinite, medianLuma.isFinite else { return nil }
         let clampedBright = min(1.0, max(0.0, brightFraction))
@@ -210,8 +210,11 @@ struct HighlightPriorityController: Equatable {
             // Excess bright area above specular floor AND midtones have safe headroom -> pull down smoothly.
             let headroomScale = min(1.0, (p50 - midFloor) / 0.22)
             let excess = clampedBright - specularFloorFraction
-            let step = min(0.55, max(0.12, excess * 3.0)) * headroomScale
-            desired = max(effectiveMin, autoOffsetEV - step)
+            let step = min(0.55, max(0.18, excess * 3.0)) * headroomScale
+            // A small persistent patch (lamp, window) must not keep integrating
+            // toward the lens limit. Hold until the existing recovery condition.
+            let limit = max(effectiveMin, -max(0.20, excess * 6.0) * headroomScale)
+            desired = min(autoOffsetEV, max(limit, autoOffsetEV - step))
         } else if p50 < midFloor * 0.85 && autoOffsetEV < 0 {
             // Midtones dropped below floor while pulling down -> relax pull-down back toward 0.
             desired = min(0.0, autoOffsetEV + 0.40)
@@ -225,12 +228,15 @@ struct HighlightPriorityController: Equatable {
             return nil
         }
 
-        let smoothed = autoOffsetEV + (desired - autoOffsetEV) * smoothingFactor
-        let bounded = min(effectiveMax, max(effectiveMin, smoothed))
-        guard abs(bounded - autoOffsetEV) >= deadbandEV || (bounded == 0 && autoOffsetEV != 0) else {
-            return nil
-        }
-        autoOffsetEV = (bounded * 10).rounded() / 10.0
+        let delta = desired - autoOffsetEV
+        // Testing the smoothed delta against 0.12 EV blocked all requests
+        // smaller than 0.34 EV, including the last steps back to zero.
+        guard abs(delta) >= deadbandEV || (desired == 0 && autoOffsetEV != 0) else { return nil }
+        let step = min(abs(delta), max(0.10, abs(delta) * smoothingFactor))
+        let next = autoOffsetEV + (delta < 0 ? -step : step)
+        let bounded = min(effectiveMax, max(effectiveMin, (next * 10).rounded() / 10.0))
+        guard bounded != autoOffsetEV else { return nil }
+        autoOffsetEV = bounded
         return autoOffsetEV
     }
 
