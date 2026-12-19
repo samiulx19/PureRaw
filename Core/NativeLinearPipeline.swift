@@ -1,6 +1,16 @@
 import CoreImage
 import Metal
 
+/// Street v1. Work in stops before the user trim. Preserve low-key frames,
+/// and never remove more than the DNG's positive baseline above 0.20 EV.
+enum StreetExposure {
+    static func trimEV(baseline: Double, meanLinearY: Double?) -> Double {
+        guard baseline.isFinite, baseline > 0.20, let y = meanLinearY,
+              y.isFinite, y > 0.24 else { return 0 }
+        return -min(1.10, baseline - 0.20, 0.76 * log2(y / 0.24))
+    }
+}
+
 /// Shared by qualified DNG export and the host transfer-function regression.
 enum NativeLinearPipeline {
     static let rec2020LinearSpace = CGColorSpace(name: CGColorSpace.extendedLinearITUR_2020)!

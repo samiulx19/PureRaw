@@ -28,6 +28,9 @@ for look in Natural Authentic Cinema; do
     cmp "Core/G4Assets/$look.g4lut" "$verified/$look.g4lut"
     cmp "Core/G4Assets/$look.g4ref" "$verified/$look.g4ref"
 done
+for asset in Core/G5Assets/*.g5lut; do
+    cmp "$asset" "$verified/$(basename "$asset")"
+done
 info="$verified/Info.plist"
 binary="$verified/PureRAW"
 plutil -lint "$info"

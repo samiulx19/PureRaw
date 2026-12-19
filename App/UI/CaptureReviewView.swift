@@ -187,7 +187,7 @@ struct CaptureReviewView: View {
                             metaCell("SIZE", record.rawWidth > 0 ? "\(record.rawWidth)×\(record.rawHeight)" : "—")
                             if let profile = record.profile { metaCell("PROFILE", profile.rawValue) }
                             if let eng = record.renderingEngine {
-                                let label = eng.contains("G5A") ? "G5A Exp" : (eng.contains("G4") ? "G4 Metal" : (eng.contains("G3.1") ? "G3.1 Metal" : "Engine 1.0"))
+                                let label = eng.contains("G5") ? "G5 Metal" : (eng.contains("G4") ? "G4 Metal" : (eng.contains("G3.1") ? "G3.1 Metal" : "Engine 1.0"))
                                 metaCell("ENGINE", label)
                             }
                             if let dec = record.decoderVersion { metaCell("DECODER", "RAW \(dec)") }
@@ -417,6 +417,7 @@ struct CaptureReviewView: View {
                         Text("G4 Authentic").tag(ColorProfile.g4Authentic.rawValue)
                         Text("G4 Natural").tag(ColorProfile.g4Natural.rawValue)
                         Text("G4 Cinema").tag(ColorProfile.g4Cinema.rawValue)
+                        Text("G5 Street").tag(ColorProfile.g5Street.rawValue)
                         Text("G5A Authentic (Exp)").tag(ColorProfile.g5Authentic.rawValue)
                         Text("G5A Natural (Exp)").tag(ColorProfile.g5Natural.rawValue)
                         Text("G5A Cinema (Exp)").tag(ColorProfile.g5Cinema.rawValue)
@@ -441,7 +442,7 @@ struct CaptureReviewView: View {
                         Slider(value: $developEV, in: -2.0...2.0, step: 0.05)
                     }
                 } header: {
-                    Text("Offline G4 / G5A Re-Render")
+                    Text("Offline G4 / G5 Re-Render")
                 } footer: {
                     Text("Uses the exact live-capture Metal pipeline (\(developDecodingPolicy.label), \(developTextureMode.rawValue)) on the original Bayer DNG without modifying the source capture.")
                 }
@@ -501,7 +502,7 @@ struct CaptureReviewView: View {
                     }
                 }
             }
-            .navigationTitle("G4 / G5A Validation Lab")
+            .navigationTitle("G4 / G5 Validation Lab")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

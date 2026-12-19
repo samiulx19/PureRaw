@@ -1,6 +1,6 @@
 {
-  "engine": "PureRAW-Signature-G5A-Experimental",
-  "candidate": "Candidate A (33^3 tetrahedral)",
+  "engine": "PureRAW-Signature-G5-Experimental",
+  "candidate": "Candidate A and Street (33^3 tetrahedral)",
   "tables": {
     "G5A_Natural": {
       "variant": "N7_Natural_G5A",
@@ -16,6 +16,11 @@
       "variant": "C2_Cinema_G5A",
       "bytes": 431244,
       "sha256": "46c34a1e4e4c9e98f3f823ef6b091a95f390416968a7d7fa36fdf81eb5d3d164"
+    },
+    "G5_Street": {
+      "variant": "Street_v1",
+      "bytes": 431244,
+      "sha256": "59a5046f596691517031fee76d7af52d5e5457e22c023e1445b23aee1e6be346"
     }
   }
 }

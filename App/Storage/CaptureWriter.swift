@@ -35,12 +35,15 @@ enum CaptureWriter {
                                textureMode: TextureNoiseMode = .leicaOrganic,
                                decodingPolicy: RawDecodingPolicy = .g4Legacy,
                                observation: CaptureObservation? = nil,
-                               delivered: Double, monitor: MonitorReading? = nil) -> (shot: SavedShot, thumbnail: UIImage?, record: CaptureRecord, failed: Bool) {
+                               delivered: Double, monitor pair: MonitorPair? = nil) -> (shot: SavedShot, thumbnail: UIImage?, record: CaptureRecord, failed: Bool) {
         let engineMode = options.selection.engine
         let started = ProcessInfo.processInfo.systemUptime
         var metadata = raw.metadata
         metadata.captureFormat = options.format
+        let monitor = pair?.reading
         metadata.metalPreview = monitor
+        metadata.metalFrameAgeMS = pair?.ageMS
+        metadata.metalFrameRejection = pair == nil ? "standardISP" : pair?.rejection
         if let monitor, let iso = metadata.isoSpeedRatings?.first, let seconds = metadata.exposureSeconds {
             metadata.deliveredMinusPreviewExposureEV = MonitorLuma.delta(
                 saved: iso * seconds, preview: monitor.iso * monitor.seconds)
@@ -66,10 +69,12 @@ enum CaptureWriter {
                 if let monitor, let decoded = rendered.diagnostics.decodedSampleMeanLinearY {
                     metadata.decodedMinusVideoSampleEV = MonitorLuma.delta(saved: decoded, preview: monitor.inputLinearY)
                 }
-                if let monitor, let jpeg = CIImage(data: rendered.data),
+                if (options.logJSON || monitor != nil), let jpeg = CIImage(data: rendered.data),
                    let mean = MonitorLuma.mean(jpeg, context: FlatRAW.context) {
                     metadata.jpegMeanLinearY = mean
-                    metadata.jpegMinusPreviewEV = MonitorLuma.delta(saved: mean, preview: monitor.meanLinearY)
+                    if let monitor {
+                        metadata.jpegMinusPreviewEV = MonitorLuma.delta(saved: mean, preview: monitor.meanLinearY)
+                    }
                 }
             } catch {
                 renderError = error

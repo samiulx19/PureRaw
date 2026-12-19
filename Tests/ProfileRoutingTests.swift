@@ -13,8 +13,8 @@ final class ProfileRoutingTests: XCTestCase {
         let suite = UUID().uuidString
         let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { prefs.removePersistentDomain(forName: suite) }
-        XCTAssertEqual(Set(RenderSelection.choices.map(\.key)).count, 13)
-        XCTAssertEqual(RenderSelection.restore(prefs).profile, .documentary)
+        XCTAssertEqual(Set(RenderSelection.choices.map(\.key)).count, 14)
+        XCTAssertEqual(RenderSelection.restore(prefs).profile, .g5Street)
         for selection in RenderSelection.choices {
             selection.persist(prefs)
             XCTAssertEqual(RenderSelection.restore(prefs), selection)

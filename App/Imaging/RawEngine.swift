@@ -196,7 +196,7 @@ final class RawEngine {
     ) throws -> [(profile: ColorProfile, rendered: RenderedJPEG)] {
         let supportedProfiles = profiles.filter { $0.g4Look != nil || $0.g5Look != nil }
         guard !supportedProfiles.isEmpty else {
-            throw CameraFailure("Select at least one G4 or G5A profile for offline rendering.")
+            throw CameraFailure("Select at least one G4 or G5 profile for offline rendering.")
         }
         defer { purgeGPUPool() }
         var results: [(profile: ColorProfile, rendered: RenderedJPEG)] = []
@@ -443,7 +443,14 @@ final class RawEngine {
         trace: RenderObservation? = nil
     ) throws -> RenderedJPEG {
         let totalStart = ProcessInfo.processInfo.systemUptime
-        trace?.recipeGain = Double(Float(pow(2.0, recipe.exposure)))
+        // Only a bright, positively boosted Street DNG needs the extra reduction.
+        // Never derive a still's exposure from ISP video, ISO or a previous shot.
+        let street = target == .g5(.street)
+        let meter = street && decoded.appliedBaselineExp > 0.20
+            ? MonitorLuma.mean(decoded.image, context: decodeContext) : nil
+        let trim = StreetExposure.trimEV(baseline: decoded.appliedBaselineExp, meanLinearY: meter)
+        let effectiveEV = recipe.exposure + trim
+        trace?.recipeGain = Double(Float(exp2(effectiveEV)))
         let profileID: G31ProfileID?
         let g4Look: G4Look?
         let g5Look: G5Look?
@@ -469,7 +476,7 @@ final class RawEngine {
             name = recipe.profile.rawValue
             identifier = selected.id
             digest = selected.hash
-            engineLabel = "PureRAW-Signature-G5A-Exp (Native Metal)"
+            engineLabel = selected == .street ? "PureRAW-Signature-G5-Street (Native Metal)" : "PureRAW-Signature-G5A-Exp (Native Metal)"
         case .g31(let selected):
             profileID = selected
             g4Look = nil
@@ -592,7 +599,7 @@ final class RawEngine {
                 } else if let g5Look, let g5Renderer = self.g5Renderer {
                     try g5Renderer.encode(gpuCmd, pool: renderer.tilePool, look: g5Look,
                         strip: stripH, rows: outH, top: start-lo, fullHeight: height,
-                        ev: recipe.exposure, iso: clampedISO, counters: clipBuf)
+                        ev: effectiveEV, iso: clampedISO, counters: clipBuf)
                 } else if let profile {
                     try renderer.encodeTile(
                         commandBuffer: gpuCmd,
@@ -654,7 +661,7 @@ final class RawEngine {
             throw CameraFailure("Could not construct final sRGB CGImage from native Metal output.")
         }
 
-        let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.9.1 (\(name))")
+        let metadata = buildExportMetadata(from: dngData, software: "PureRAW 0.9.2 (\(name))")
         let jpegData = try encodeJPEG(cgImage: cgImage, metadata: metadata, quality: 0.95)
         let encodeSeconds = max(0, ProcessInfo.processInfo.systemUptime - tEnc0)
         let totalElapsed = max(0, ProcessInfo.processInfo.systemUptime - totalStart) + decoded.setupDurationSeconds
@@ -723,6 +730,10 @@ final class RawEngine {
             diagnostics.radialExposure = radialTelemetry
         }
         diagnostics.decodingPolicy = decoded.decodingPolicy.rawValue
+        if street {
+            diagnostics.streetTrimEV = trim
+            diagnostics.streetMeterLinearY = meter
+        }
         diagnostics.decoderGeometry = geomTelemetry
         diagnostics.outputTelemetry = outputTelemetry
         if isG4OrG5 { diagnostics.sampledPeakFootprintMB = peak }
@@ -923,7 +934,7 @@ final class RawEngine {
         switch recipe.profile {
         case .neutral:
             return image
-        case .authentic, .documentary, .classic, .character, .g4Natural, .g4Authentic, .g4Cinema, .g5Natural, .g5Authentic, .g5Cinema:
+        case .authentic, .documentary, .classic, .character, .g4Natural, .g4Authentic, .g4Cinema, .g5Natural, .g5Authentic, .g5Cinema, .g5Street:
             let matrix = CIFilter.colorMatrix()
             matrix.inputImage = image
             matrix.rVector = CIVector(x: 0.96, y: 0.03, z: 0.01, w: 0)

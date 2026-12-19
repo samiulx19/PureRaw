@@ -23,7 +23,7 @@ enum RenderingEngineMode: String, CaseIterable, Identifiable, Codable {
     var shortLabel: String {
         switch self {
         case .g4NativeMetal: return "G4"
-        case .g5ExperimentalMetal: return "G5A"
+        case .g5ExperimentalMetal: return "G5"
         case .g31NativeMetal: return "G3.1"
         case .v1Legacy: return "V1"
         }

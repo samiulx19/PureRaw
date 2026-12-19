@@ -65,7 +65,7 @@ struct SettingsView: View {
                 }
             }
         } header: {
-            Text("Observation · 0.9.1")
+            Text("Observation · 0.9.2")
         } footer: {
             Text("Off at launch. While on, every capture also saves the original DNG, JSON, available JPEG and sampled preview in Files → PureRAW → Diagnostics → Phase2A, even for JPEG or Photos only. These private copies remain until you delete them in Files. Use RAW+JPEG for complete evidence. Replay is optional and can warm the phone.")
         }
@@ -161,7 +161,7 @@ struct SettingsView: View {
                         get: { selection.engine },
                         set: { camera.selectRendering(selection.switching(to: $0)) }
                     )) {
-                        ForEach(RenderingEngineMode.allCases) { eng in Text(eng.rawValue).tag(eng) }
+                        ForEach(RenderingEngineMode.allCases) { eng in Text(eng == .g5ExperimentalMetal ? "G5 Experimental (Metal)" : eng.rawValue).tag(eng) }
                     }
 
                     if selection.engine.isNative {
@@ -173,14 +173,14 @@ struct SettingsView: View {
                         }
 
                         if selection.engine == .g4NativeMetal || selection.engine == .g5ExperimentalMetal {
-                            Picker("G4 / G5A decoding path", selection: Binding(
+                            Picker("G4 / G5 decoding path", selection: Binding(
                                 get: { camera.state.decodingPolicy },
                                 set: { camera.setDecodingPolicy($0) }
                             )) {
                                 ForEach(RawDecodingPolicy.allCases) { p in Text(p.label).tag(p) }
                             }
 
-                            Toggle("Restrict G4 / G5A to Wide (26mm) only", isOn: Binding(
+                            Toggle("Restrict G4 / G5 to Wide (26mm) only", isOn: Binding(
                                 get: { camera.state.restrictG4ToWideOnly },
                                 set: { camera.setRestrictG4ToWideOnly($0) }
                             ))
@@ -300,6 +300,17 @@ struct SettingsView: View {
                             LabeledContent("Metal frame", value: "\(reading.width) × \(reading.height)")
                             if let difference = last.jpegMinusPreviewEV {
                                 LabeledContent("JPEG minus monitor", value: String(format: "%+.3f EV", difference))
+                            }
+                        }
+                        if let last = camera.state.lastCapture?.record {
+                            if let reason = last.metalFrameRejection {
+                                LabeledContent("Monitor comparison unavailable", value: reason)
+                            }
+                            if let age = last.metalFrameAgeMS {
+                                LabeledContent("Monitor frame age", value: String(format: "%.0f ms", age))
+                            }
+                            if let trim = last.renderDiagnostics?.streetTrimEV {
+                                LabeledContent("Street exposure trim", value: String(format: "%+.2f EV", trim))
                             }
                         }
                         if let r = camera.readout.values {

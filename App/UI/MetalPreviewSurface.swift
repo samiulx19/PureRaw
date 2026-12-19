@@ -14,7 +14,7 @@ private final class MonitorWorker {
     private var pipeline: PreviewMetal?
 
     func render(_ buffer: CVPixelBuffer, stamp: PreviewStamp, readings: CameraReadings,
-                selection: RenderSelection, format: CaptureFormat, drawable: CAMetalDrawable,
+                selection: RenderSelection, format: CaptureFormat, policy: MonitorPolicy, drawable: CAMetalDrawable,
                 pass: MTLRenderPassDescriptor, analyzer: PreviewAnalyzer, failure: @escaping () -> Void) {
         queue.async {
             defer { self.gate.signal() }
@@ -24,21 +24,28 @@ private final class MonitorWorker {
                     guard let pipeline = self.pipeline, let cmd = pipeline.renderer.commandQueue.makeCommandBuffer() else {
                         throw G31MetalError.metalUnavailable
                     }
-                    let mode = MonitorMode(format: format, selection: selection)
+                    let mode = policy.mode(format: format, selection: selection, iso: readings.iso)
+                    let effective: RenderingEngineMode?
+                    switch mode {
+                    case .native(let target, _): effective = target.engine
+                    case .legacy: effective = .v1Legacy
+                    case .flat: effective = nil
+                    }
                     let image = CIImage(cvPixelBuffer: buffer)
                     let out = try pipeline.encode(image, mode: mode, iso: readings.iso, command: cmd)
                     try pipeline.display(out, pass: pass, command: cmd)
+                    let metered = try? pipeline.meter?.encode(input: image, output: out,
+                                                              context: pipeline.context, command: cmd)
                     cmd.present(drawable)
                     cmd.commit()
                     cmd.waitUntilCompleted()
                     if let error = cmd.error { throw error }
-                    guard let inputY = MonitorLuma.mean(image, context: pipeline.context),
-                          let displayed = CIImage(mtlTexture: out, options: [.colorSpace: MonitorLuma.srgb]),
-                          let y = MonitorLuma.mean(displayed, context: pipeline.context) else { return }
+                    guard metered == true, let inputY = pipeline.meter?.value(0),
+                          let y = pipeline.meter?.value(1) else { return }
                     analyzer.displayed(MonitorReading(stamp: stamp, format: format, recipe: selection.recipe,
                         engine: selection.engine, width: out.width, height: out.height, iso: readings.iso,
                         seconds: readings.seconds, targetOffsetEV: readings.exposureTargetOffset,
-                        zoom: readings.videoZoomFactor ?? 1, inputLinearY: inputY, meanLinearY: y))
+                        zoom: readings.videoZoomFactor ?? 1, inputLinearY: inputY, meanLinearY: y, effectiveEngine: effective))
                 } catch {
                     DispatchQueue.main.async { failure() }
                 }
@@ -65,6 +72,7 @@ final class MetalPreviewContainer: UIView {
     var hapticsEnabled = true
     var selection = RenderSelection.profile(.neutral)
     var format = CaptureFormat.raw
+    var policy = MonitorPolicy(lensDeviceType: nil, allowUnqualified: false, wideOnly: false)
     var failure: () -> Void = {}
     var interfaceOrientation: UIInterfaceOrientation = .portrait
     var guide: CompositionGuide = .none {
@@ -169,7 +177,7 @@ final class MetalPreviewContainer: UIView {
                 pass.colorAttachments[0].loadAction = .dontCare
                 pass.colorAttachments[0].storeAction = .store
                 self.worker.render(buffer, stamp: stamp, readings: readings, selection: self.selection,
-                    format: self.format, drawable: drawable, pass: pass, analyzer: analyzer, failure: self.failure)
+                    format: self.format, policy: self.policy, drawable: drawable, pass: pass, analyzer: analyzer, failure: self.failure)
             }
         }
     }
@@ -286,6 +294,7 @@ struct MetalCameraPreview: UIViewRepresentable {
     let analyzer: PreviewAnalyzer
     let selection: RenderSelection
     let format: CaptureFormat
+    let policy: MonitorPolicy
     let failure: () -> Void
     let guide: CompositionGuide
     let overlayImage: CGImage?
@@ -305,6 +314,7 @@ struct MetalCameraPreview: UIViewRepresentable {
     func updateUIView(_ uiView: MetalPreviewContainer, context: Context) {
         uiView.selection = selection
         uiView.format = format
+        uiView.policy = policy
         uiView.failure = failure
         uiView.guide = guide
         uiView.overlayImage = overlayImage

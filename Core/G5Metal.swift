@@ -2,15 +2,17 @@ import Foundation
 import CryptoKit
 import Metal
 
-/// Isolated Signature Generation 5 (Candidate A) experimental looks.
+/// Isolated Signature Generation 5 experimental looks.
 /// Strictly separate from frozen `G4Look` and `Core/G4Assets/`.
 enum G5Look: String, CaseIterable, Codable {
+    case street = "G5_Street"
     case natural = "G5A_Natural"
     case authentic = "G5A_Authentic"
     case cinema = "G5A_Cinema"
 
     var id: String {
         switch self {
+        case .street: return "pureraw.g5.street.v1"
         case .natural: return "pureraw.g5a.exp.natural"
         case .authentic: return "pureraw.g5a.exp.authentic"
         case .cinema: return "pureraw.g5a.exp.cinema"
@@ -19,6 +21,7 @@ enum G5Look: String, CaseIterable, Codable {
 
     var displayName: String {
         switch self {
+        case .street: return "G5 Street"
         case .natural: return "G5A Natural"
         case .authentic: return "G5A Authentic"
         case .cinema: return "G5A Cinema"
@@ -28,13 +31,14 @@ enum G5Look: String, CaseIterable, Codable {
     var matchingG4Look: G4Look {
         switch self {
         case .natural: return .natural
-        case .authentic: return .authentic
+        case .street, .authentic: return .authentic
         case .cinema: return .cinema
         }
     }
 
     var hash: String {
         switch self {
+        case .street: return "59a5046f596691517031fee76d7af52d5e5457e22c023e1445b23aee1e6be346"
         case .natural: return "cda3e15ea5064587470bb384e4179b047c29ca2ecad0ba0bf4b4da96e9c32efe"
         case .authentic: return "d6edf4f08a5c05eef14d059e2dfdf3731eb393dbce4d0be27f7837c306d56bd6"
         case .cinema: return "46c34a1e4e4c9e98f3f823ef6b091a95f390416968a7d7fa36fdf81eb5d3d164"
@@ -44,6 +48,7 @@ enum G5Look: String, CaseIterable, Codable {
     /// Frozen G4 spatial microcontrast weights preserved unchanged in G5A Candidate A.
     var strengths: SIMD2<Float> {
         switch self {
+        case .street: return SIMD2(0.25, 0.030)
         case .natural: return SIMD2(0.12, 0.022)
         case .authentic: return SIMD2(0.29, 0.042)
         case .cinema: return SIMD2(0.16, 0.014)
@@ -62,13 +67,13 @@ enum G5Look: String, CaseIterable, Codable {
         let data = try Data(contentsOf: url)
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         guard data.count == 33 * 33 * 33 * 12, digest == hash else {
-            throw G31MetalError.commandBufferFailed("G5A experimental LUT integrity check failed for \(rawValue)")
+            throw G31MetalError.commandBufferFailed("G5 experimental LUT integrity check failed for \(rawValue)")
         }
         return data
     }
 }
 
-/// Experimental Candidate A G5A Metal renderer sharing `G31MetalTilePool` and the reflect-101
+/// Experimental G5 Metal renderer sharing `G31MetalTilePool` and the reflect-101
 /// guided-filter kernels while keeping frozen `G4Metal.swift` and `Core/G4Assets/` untouched.
 final class G5Metal {
     private let extract, horizontal, vertical, coefficients, guided, finish: MTLComputePipelineState
@@ -123,7 +128,7 @@ final class G5Metal {
         var p = Params(width: Int32(w), height: Int32(strip), rows: Int32(rows), top: Int32(top),
                        evScale: Float(exp2(ev)), noiseGate: Float(min(1, sqrt(160 / max(1, iso)))),
                        medium: look.strengths.x, fine: look.strengths.y,
-                       authentic: look == .authentic ? 1 : 0, encode: floatOutput ? 0 : 1)
+                       authentic: (look == .authentic || look == .street) ? 1 : 0, encode: floatOutput ? 0 : 1)
 
         func dispatch(_ ps: MTLComputePipelineState, _ textures: [MTLTexture], _ h: Int) {
             enc.setComputePipelineState(ps)

@@ -27,7 +27,7 @@ struct RenderSelection: Equatable {
         guard mode != engine else { return self }
         switch mode {
         case .g4NativeMetal: return .profile(.g4Authentic)
-        case .g5ExperimentalMetal: return .profile(.g5Authentic)
+        case .g5ExperimentalMetal: return .profile(.g5Street)
         case .g31NativeMetal: return .profile(.documentary)
         case .v1Legacy: return .profile(.authentic)
         }
@@ -48,7 +48,8 @@ struct RenderSelection: Equatable {
         case .v1Legacy: fallback = .authentic
         case .g4NativeMetal: fallback = .g4Authentic
         case .g5ExperimentalMetal: fallback = .g5Authentic
-        case .g31NativeMetal, .none: fallback = .documentary
+        case .g31NativeMetal: fallback = .documentary
+        case .none: fallback = .g5Street
         }
         let profile = defaults.string(forKey: "colorProfile").flatMap(ColorProfile.init(rawValue:)) ?? fallback
         let raw = defaults.string(forKey: "customRecipeJSON") ?? ""

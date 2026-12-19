@@ -84,9 +84,17 @@ final class V091ValidationTests: XCTestCase {
         let g4Nat = try runG4(.natural)
         let g5Nat = try runG5(.natural)
         let g5Cin = try runG5(.cinema)
+        let street = try runG5(.street)
+        let highlights = (0..<w).map { street[(10 * w + $0) * 4] }
+        XCTAssertEqual(highlights, highlights.sorted())
+        XCTAssertGreaterThanOrEqual(Set(highlights).count, 12)
+        let grey = (55 * w + 32) * 4
+        XCTAssertEqual(Double(street[grey]), 125, accuracy: 2)
+        XCTAssertEqual(street[grey], street[grey+1])
+        XCTAssertEqual(street[grey], street[grey+2])
 
         // Black preservation on all G5A looks
-        for out in [g5Auth, g5Nat, g5Cin] {
+        for out in [g5Auth, g5Nat, g5Cin, street] {
             XCTAssertEqual(out[0], 0); XCTAssertEqual(out[1], 0); XCTAssertEqual(out[2], 0)
         }
 

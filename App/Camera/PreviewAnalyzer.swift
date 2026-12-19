@@ -60,13 +60,11 @@ final class PreviewAnalyzer: NSObject, ObservableObject, AVCaptureVideoDataOutpu
         }
     }
 
-    func monitorReading(lens: String, sessionSeconds: Double?, uptime: Double, options: SaveOptions) -> MonitorReading? {
+    func monitorReading(lens: String, sessionSeconds: Double?, uptime: Double, options: SaveOptions) -> MonitorPair {
         stateLock.lock()
         defer { stateLock.unlock() }
-        guard let reading = lastMonitor, reading.matches(options.format, options.selection),
-              reading.stamp.rejection(lens: lens, generation: generation, sessionNow: sessionSeconds,
-                                      uptime: uptime, validFrom: validFrom) == nil else { return nil }
-        return reading
+        return MonitorPair.select(lastMonitor, options: options, lens: lens, generation: generation,
+                                  sessionNow: sessionSeconds, uptime: uptime, validFrom: validFrom)
     }
 
     func beginEpoch(lens: String, enabled: Bool, sessionSeconds: Double?) {

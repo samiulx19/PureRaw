@@ -15,6 +15,21 @@ enum CameraStyle {
     }
 }
 
+private struct MonitorBadge: View {
+    @ObservedObject var readout: Readout
+    let policy: MonitorPolicy
+    let format: CaptureFormat
+    let selection: RenderSelection
+
+    var body: some View {
+        switch policy.mode(format: format, selection: selection, iso: readout.values?.iso) {
+        case .flat: Text("METAL · FLAT")
+        case .native: Text("METAL · EST.")
+        case .legacy: Text(selection.engine.isNative ? "V1 FALLBACK · EST." : "V1 · EST.")
+        }
+    }
+}
+
 struct CameraView: View {
     @ObservedObject var camera: CameraController
     @ObservedObject private var analyzer: PreviewAnalyzer
@@ -164,6 +179,11 @@ struct CameraView: View {
 
     // MARK: - Viewfinder
 
+    private var monitorPolicy: MonitorPolicy {
+        MonitorPolicy(lensDeviceType: state.selected?.lens.deviceType,
+                      allowUnqualified: state.allowUnqualifiedG31, wideOnly: state.restrictG4ToWideOnly)
+    }
+
     private var viewfinderStack: some View {
         ZStack {
             if state.previewMode == .exposureAwareMetal && state.phase == .running {
@@ -171,6 +191,7 @@ struct CameraView: View {
                     analyzer: analyzer,
                     selection: camera.rendering,
                     format: captureFormat,
+                    policy: monitorPolicy,
                     failure: { [weak camera] in camera?.setPreviewMode(.standardISP) },
                     guide: guide,
                     overlayImage: analyzer.overlayImage,
@@ -224,7 +245,8 @@ struct CameraView: View {
                         }
 
                         if state.previewMode == .exposureAwareMetal && state.phase == .running {
-                            Text(captureFormat == .raw ? "METAL · FLAT" : "METAL · EST.")
+                            MonitorBadge(readout: camera.readout, policy: monitorPolicy,
+                                         format: captureFormat, selection: camera.rendering)
                                 .font(.system(size: 9, weight: .bold, design: .monospaced))
                                 .foregroundStyle(CameraStyle.accent)
                                 .padding(.horizontal, 8).padding(.vertical, 4)
@@ -530,6 +552,9 @@ struct CameraView: View {
     private var profileMenu: some View {
         let activeBadge = camera.rendering.engine.shortLabel
         return Menu {
+            Section("Signature G5 (Metal)") {
+                ForEach(ColorProfile.g5Family) { profile in profileMenuItem(.profile(profile)) }
+            }
             Section("Signature G4 (Native Metal)") {
                 ForEach(ColorProfile.g4Family) { profile in profileMenuItem(.profile(profile)) }
             }
