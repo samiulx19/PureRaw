@@ -1,0 +1,71 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// Packed uint16 Bayer codes (2 uint16s per uint32)
+layout(std430, binding = 0) readonly buffer RawPackedBuf { uint rawPacked[]; };
+layout(std430, binding = 1) writeonly buffer AltLinearBuf { float altLinear[]; };
+
+struct GainMapInfo {
+    int top, left, bottom, right;
+    int dy, dx, rows, cols;
+    float sy, sx, oy, ox;
+    int dataOffset, pad0, pad1, pad2;
+};
+
+layout(std430, binding = 2) readonly buffer GainMapMetaBuf { GainMapInfo gmaps[]; };
+layout(std430, binding = 3) readonly buffer GainMapDataBuf { float gdata[]; };
+
+layout(push_constant) uniform PC {
+    int fullW;
+    int ax0;
+    int ay0;
+    int aw;
+    int ah;
+    int strideU16;
+    int numGainMaps;
+    int pad0;
+    vec4 black;
+    vec4 invDenom;
+} pc;
+
+float evalGainMap(GainMapInfo gm, int y, int x) {
+    if (y < gm.top || x < gm.left || y >= gm.bottom || x >= gm.right) return 1.0;
+    if (((y - gm.top) % gm.dy) != 0 || ((x - gm.left) % gm.dx) != 0) return 1.0;
+    float ah = float(gm.bottom - gm.top);
+    float aw = float(gm.right - gm.left);
+    float a = clamp(((float(y - gm.top) + 0.5) / ah - gm.oy) / gm.sy, 0.0, float(gm.rows - 1));
+    float b = clamp(((float(x - gm.left) + 0.5) / aw - gm.ox) / gm.sx, 0.0, float(gm.cols - 1));
+    int i = int(a);
+    int j = int(b);
+    int i1 = min(i + 1, gm.rows - 1);
+    int j1 = min(j + 1, gm.cols - 1);
+    float fa = a - float(i);
+    float fb = b - float(j);
+    int base0 = gm.dataOffset + i * gm.cols;
+    int base1 = gm.dataOffset + i1 * gm.cols;
+    float topRow = mix(gdata[base0 + j], gdata[base0 + j1], fb);
+    float botRow = mix(gdata[base1 + j], gdata[base1 + j1], fb);
+    return mix(topRow, botRow, fa);
+}
+
+void main() {
+    int lx = int(gl_GlobalInvocationID.x);
+    int ly = int(gl_GlobalInvocationID.y);
+    if (lx >= pc.aw || ly >= pc.ah) return;
+
+    int subX0 = pc.pad0 & 0xFFFF;
+    int subY0 = (pc.pad0 >> 16) & 0xFFFF;
+    int x = subX0 + lx;
+    int y = subY0 + ly;
+
+    int rawIdx = (pc.ay0 + y) * pc.strideU16 + (pc.ax0 + x);
+    uint word = rawPacked[rawIdx >> 1];
+    uint code = ((rawIdx & 1) == 0) ? (word & 0xFFFFu) : (word >> 16);
+
+    int site = (y & 1) * 2 + (x & 1);
+    float s = (float(code) - pc.black[site]) * pc.invDenom[site];
+    for (int m = 0; m < pc.numGainMaps; m++) {
+        s *= evalGainMap(gmaps[m], y, x);
+    }
+    altLinear[(pc.ay0 + y) * pc.fullW + (pc.ax0 + x)] = s;
+}

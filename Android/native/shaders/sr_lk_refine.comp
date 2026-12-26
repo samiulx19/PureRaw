@@ -1,0 +1,241 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+struct ShiftGPU {
+    int dx;
+    int dy;
+    float subDx;
+    float subDy;
+};
+
+layout(std430, binding = 0) readonly buffer RoiGreenBuf { float roiGreen[]; };
+layout(std430, binding = 1) readonly buffer AltLinBuf   { float altLinear[]; };
+layout(std430, binding = 2) readonly buffer MedianBuf   { int medianXY[]; };
+layout(std430, binding = 3) buffer ShiftBuf             { ShiftGPU shifts[]; };
+layout(std430, binding = 4) writeonly buffer TileFlagBuf { uint tileFlags[]; };
+
+layout(push_constant) uniform PC {
+    int fullW;
+    int ax0;
+    int ay0;
+    int ax1;
+    int ay1;
+    int roiX0;
+    int roiY0;
+    int roiW;
+    int roiH;
+    int w0;
+    int h0;
+    int cols;
+    int rows;
+    int roiTxMin;
+    int roiTyMin;
+    int roiTxCnt;
+    int roiTyCnt;
+    int cfaPacked;
+    float altScale;
+    float noiseS;
+    float noiseO;
+} pc;
+
+int cfaChannel(int y, int x) {
+    int site = ((y & 1) << 1) | (x & 1);
+    return (pc.cfaPacked >> (site * 2)) & 3;
+}
+
+float evalGreenMse(float dxPx, float dyPx, int baseAx, int baseAy, int stepY, bool clampHi,
+                   out float outMeanRef, out float outGradSq) {
+    float sse = 0.0;
+    float meanR = 0.0;
+    float gradSq = 0.0;
+    int cnt = 0;
+    for (int j = 0; j < 32; j += stepY) {
+        int ay = baseAy + j;
+        if (ay < pc.ay0 || ay > pc.ay1) continue;
+        float ly = float(ay) - dyPx - float(pc.roiY0);
+        if (ly < 1.0 || ly >= float(pc.roiH - 2)) continue;
+        int iy = int(floor(ly));
+        float fy = ly - float(iy);
+        int gR0 = iy * pc.roiW;
+        int gR1 = (iy + 1) * pc.roiW;
+        int aRow = ay * pc.fullW;
+        // Start directly on first Green column in this row, then step by 2 (zero wasted R/B reads!)
+        int startI = (cfaChannel(ay, baseAx) == 1) ? 0 : 1;
+        int colStep = (stepY >= 4) ? 4 : 2;
+        for (int i = startI; i < 32; i += colStep) {
+            int ax = baseAx + i;
+            if (ax < pc.ax0 || ax > pc.ax1) continue;
+            float lx = float(ax) - dxPx - float(pc.roiX0);
+            if (lx < 1.0 || lx >= float(pc.roiW - 2)) continue;
+            int ix = int(floor(lx));
+            float fx = lx - float(ix);
+            float v00 = roiGreen[gR0 + ix];
+            float v10 = roiGreen[gR0 + ix + 1];
+            float v01 = roiGreen[gR1 + ix];
+            float v11 = roiGreen[gR1 + ix + 1];
+            float rVal = mix(mix(v00, v10, fx), mix(v01, v11, fx), fy);
+            float aVal = altLinear[aRow + ax] * pc.altScale;
+            if (clampHi) { rVal = min(rVal, 1.0); aVal = min(aVal, 1.0); }
+            float d = rVal - aVal;
+            sse += d * d;
+            meanR += rVal;
+            float gx = v10 - v00;
+            float gy = v01 - v00;
+            gradSq += gx * gx + gy * gy;
+            cnt++;
+        }
+    }
+    int minCnt = (stepY >= 4) ? 20 : 48;
+    if (cnt < minCnt) {
+        outMeanRef = 0.0;
+        outGradSq = 0.0;
+        return 1e30;
+    }
+    float invC = 1.0 / float(cnt);
+    outMeanRef = meanR * invC;
+    outGradSq = 0.5 * gradSq * invC;
+    return sse * invC;
+}
+
+void main() {
+    int lx = int(gl_GlobalInvocationID.x);
+    int ly = int(gl_GlobalInvocationID.y);
+    if (lx >= pc.roiTxCnt || ly >= pc.roiTyCnt) return;
+
+    int tx = pc.roiTxMin + lx;
+    int ty = pc.roiTyMin + ly;
+    if (tx >= pc.cols || ty >= pc.rows) return;
+    int idx = ty * pc.cols + tx;
+    tileFlags[idx] = 0u;
+
+    int rx = min(tx * 8, max(0, pc.w0 - 16));
+    int ry = min(ty * 8, max(0, pc.h0 - 16));
+    int tileX = pc.ax0 + rx * 2;
+    int tileY = pc.ay0 + ry * 2;
+    if (tileX + 32 <= pc.roiX0 + 2 || tileX >= pc.roiX0 + pc.roiW - 2 ||
+        tileY + 32 <= pc.roiY0 + 2 || tileY >= pc.roiY0 + pc.roiH - 2) {
+        return;
+    }
+
+    ShiftGPU sh = shifts[idx];
+    bool clampHi = (pc.altScale > 1.01);
+
+    float medDxPx = float(medianXY[0]) * 2.0;
+    float medDyPx = float(medianXY[1]) * 2.0;
+
+    float dummyM, dummyG;
+    float startDx = sh.subDx * 2.0;
+    float startDy = sh.subDy * 2.0;
+    float bestCoarse = evalGreenMse(startDx, startDy,
+                                    tileX + int(round(startDx)),
+                                    tileY + int(round(startDy)), 4, clampHi, dummyM, dummyG);
+    for (int oy = -1; oy <= 1; oy++) {
+        for (int ox = -1; ox <= 1; ox++) {
+            float cdx = medDxPx + float(ox);
+            float cdy = medDyPx + float(oy);
+            float m = evalGreenMse(cdx, cdy,
+                                   tileX + int(round(cdx)),
+                                   tileY + int(round(cdy)), 4, clampHi, dummyM, dummyG);
+            if (m < bestCoarse) {
+                bestCoarse = m;
+                startDx = cdx;
+                startDy = cdy;
+            }
+        }
+    }
+    if (bestCoarse >= 1e29) return;
+
+    int baseAx = tileX + int(round(startDx));
+    int baseAy = tileY + int(round(startDy));
+    float dx = startDx;
+    float dy = startDy;
+    float bestMeanRef = 0.0, bestGradSq = 0.0;
+    float bestMse = evalGreenMse(dx, dy, baseAx, baseAy, 2, clampHi, bestMeanRef, bestGradSq);
+    if (bestMse >= 1e29) return;
+
+    bool tileLocked = false;
+    for (int iter = 0; iter < 3; iter++) {
+        float h00 = 0.0, h01 = 0.0, h11 = 0.0;
+        float b0 = 0.0, b1 = 0.0;
+        int cnt = 0;
+        for (int j = 0; j < 32; j += 2) {
+            int ay = baseAy + j;
+            if (ay < pc.ay0 || ay > pc.ay1) continue;
+            float lyr = float(ay) - dy - float(pc.roiY0);
+            if (lyr < 1.0 || lyr >= float(pc.roiH - 2)) continue;
+            int iy = int(floor(lyr));
+            float fy = lyr - float(iy);
+            int gR0 = iy * pc.roiW;
+            int gR1 = (iy + 1) * pc.roiW;
+            int aRow = ay * pc.fullW;
+            int startI = (cfaChannel(ay, baseAx) == 1) ? 0 : 1;
+            for (int i = startI; i < 32; i += 2) {
+                int ax = baseAx + i;
+                if (ax < pc.ax0 || ax > pc.ax1) continue;
+                float lxr = float(ax) - dx - float(pc.roiX0);
+                if (lxr < 1.0 || lxr >= float(pc.roiW - 2)) continue;
+                int ix = int(floor(lxr));
+                float fx = lxr - float(ix);
+                float v00 = roiGreen[gR0 + ix];
+                float v10 = roiGreen[gR0 + ix + 1];
+                float v01 = roiGreen[gR1 + ix];
+                float v11 = roiGreen[gR1 + ix + 1];
+                float rVal = mix(mix(v00, v10, fx), mix(v01, v11, fx), fy);
+                float aVal = altLinear[aRow + ax] * pc.altScale;
+                if (clampHi) { rVal = min(rVal, 1.0); aVal = min(aVal, 1.0); }
+                float gX = (1.0 - fy) * (v10 - v00) + fy * (v11 - v01);
+                float gY = (1.0 - fx) * (v01 - v00) + fx * (v11 - v10);
+                float err = rVal - aVal;
+                h00 += gX * gX;
+                h01 += gX * gY;
+                h11 += gY * gY;
+                b0 += err * gX;
+                b1 += err * gY;
+                cnt++;
+            }
+        }
+        float trace = h00 + h11;
+        if (cnt < 48 || (trace / float(cnt)) < 2.5e-4) break;
+        float reg = max(1e-5, trace * 0.04);
+        float a00 = h00 + reg;
+        float a11 = h11 + reg;
+        float det = a00 * a11 - h01 * h01;
+        if (det <= 1e-12) break;
+        float rawDet = max(0.0, h00 * h11 - h01 * h01);
+        if (rawDet > 0.08 * trace * trace && (trace / float(cnt)) > 8e-4) tileLocked = true;
+
+        float sxStep = clamp((a11 * b0 - h01 * b1) / det, -0.55, 0.55);
+        float syStep = clamp((-h01 * b0 + a00 * b1) / det, -0.55, 0.55);
+        float candDx = clamp(dx + sxStep, startDx - 1.5, startDx + 1.5);
+        float candDy = clamp(dy + syStep, startDy - 1.5, startDy + 1.5);
+        float cMean, cGrad;
+        float candMse = evalGreenMse(candDx, candDy, baseAx, baseAy, 2, clampHi, cMean, cGrad);
+        if (candMse < bestMse) {
+            dx = candDx; dy = candDy; bestMse = candMse;
+            bestMeanRef = cMean; bestGradSq = cGrad;
+            if (abs(sxStep) < 0.008 && abs(syStep) < 0.008) break;
+        } else {
+            candDx = clamp(dx + 0.5 * sxStep, startDx - 1.5, startDx + 1.5);
+            candDy = clamp(dy + 0.5 * syStep, startDy - 1.5, startDy + 1.5);
+            candMse = evalGreenMse(candDx, candDy, baseAx, baseAy, 2, clampHi, cMean, cGrad);
+            if (candMse < bestMse) {
+                dx = candDx; dy = candDy; bestMse = candMse;
+                bestMeanRef = cMean; bestGradSq = cGrad;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // Evaluate tile alignment quality directly on GPU (eliminates 12.5 MiB pyramid readback + single-threaded CPU eval!)
+    float varPx = max(1e-7, pc.noiseS * max(0.0, bestMeanRef) + pc.noiseO);
+    float expMse = varPx * (1.0 + pc.altScale * pc.altScale) + 0.085 * bestGradSq;
+    bool tileGood = (bestMse <= 12.0 * expMse);
+
+    sh.subDx = dx * 0.5;
+    sh.subDy = dy * 0.5;
+    sh.dx = int(round(sh.subDx));
+    sh.dy = int(round(sh.subDy));
+    shifts[idx] = sh;
+    tileFlags[idx] = (tileLocked ? 1u : 0u) | (tileGood ? 2u : 0u) | 4u; // bit 2 = evaluated in ROI
+}

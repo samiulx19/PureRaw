@@ -1,0 +1,37 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer RefBuf { float refLinear[]; };
+layout(std430, binding = 1) readonly buffer MergedAccBuf { float mergedAcc[]; };
+layout(std430, binding = 2) readonly buffer WeightAccBuf { float weightAcc[]; };
+layout(std430, binding = 3) readonly buffer HlAccBuf { float hlAcc[]; };
+layout(std430, binding = 4) readonly buffer HlWeightBuf { float hlWeight[]; };
+layout(std430, binding = 5) readonly buffer HlAlphaBuf { float hlAlpha[]; };
+
+layout(push_constant) uniform PC {
+    int fullW;
+    int ax0;
+    int ay0;
+    int aw;
+    int ah;
+    int applyHl;
+} pc;
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (x >= pc.aw || y >= pc.ah) return;
+
+    int idx = (pc.ay0 + y) * pc.fullW + (pc.ax0 + x);
+    float baseVal = refLinear[idx];
+    float w = weightAcc[idx];
+    if (w > 1e-5) baseVal = mergedAcc[idx] / w;
+
+    if (pc.applyHl != 0 && hlWeight[idx] > 1e-5) {
+        float rescuedVal = hlAcc[idx] / hlWeight[idx];
+        float aHl = clamp(hlAlpha[idx], 0.0, 1.0);
+        refLinear[idx] = baseVal + aHl * (rescuedVal - baseVal);
+    } else {
+        refLinear[idx] = baseVal;
+    }
+}

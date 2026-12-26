@@ -1,0 +1,294 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+struct ShiftGPU {
+    int dx;
+    int dy;
+    float subDx;
+    float subDy;
+};
+
+layout(std430, binding = 0) readonly buffer RawPlaneBuf  { float rawPlane[]; };
+layout(std430, binding = 1) readonly buffer InvCovBuf    { vec4 invCov[]; };
+layout(std430, binding = 2) readonly buffer ShiftBuf     { ShiftGPU shifts[]; };
+layout(std430, binding = 3) readonly buffer RobBuf       { float robMap[]; };
+layout(std430, binding = 4) readonly buffer RoiGreenBuf  { float roiGreen[]; };
+layout(std430, binding = 5) buffer Acc0Buf               { float acc0[]; }; // Pass 0/1: gNum | Pass 3/4: numR | Pass 2: hlNumR
+layout(std430, binding = 6) buffer Acc1Buf               { float acc1[]; }; // Pass 0/1: gDen | Pass 3/4: denR | Pass 2: hlNumG
+layout(std430, binding = 7) buffer Acc2Buf               { float acc2[]; }; // Pass 0: refGDen | Pass 3/4: numB | Pass 2: hlNumB
+layout(std430, binding = 8) buffer Acc3Buf               { float acc3[]; }; // Pass 3/4: denB | Pass 2: hlDenR
+layout(std430, binding = 9) buffer Acc4Buf               { float acc4[]; }; // Pass 3/4: G_sr (readonly) | Pass 2: hlDenG
+layout(std430, binding = 10) buffer Acc5Buf              { float acc5[]; }; // Pass 2: hlDenB
+layout(std430, binding = 11) buffer StatsBuf             { uint stats[]; };
+
+layout(push_constant) uniform PC {
+    int fullW;
+    int ax0;
+    int ay0;
+    int ax1;
+    int ay1;
+    int roiX0;
+    int roiY0;
+    int roiW;
+    int roiH;
+    int outW;
+    int outH;
+    int cols;
+    int rows;
+    int cfaPacked; // c00 | (c01<<2) | (c10<<4) | (c11<<6) where (y&1)*2 + (x&1) -> channel 0/1/2
+    int passMode;  // 0 = ref G, 1 = alt base G, 2 = alt short HDR RGB, 3 = ref dR/dB, 4 = alt base dR/dB
+    int robStride; // offset in floats into robMap for cached base frame robustness (0 for uncached single-frame)
+    float relGain;
+} pc;
+
+int cfaChannel(int ry, int rx) {
+    int site = ((ry & 1) << 1) | (rx & 1);
+    return (pc.cfaPacked >> (site * 2)) & 3;
+}
+
+float smoothstepF(float x, float a, float b) {
+    float t = clamp((x - a) / (b - a), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+float sampleGSr(float sxScene, float syScene) {
+    float scaleX = float(pc.outW) / float(pc.roiW);
+    float scaleY = float(pc.outH) / float(pc.roiH);
+    float oxF = (sxScene - float(pc.roiX0) + 0.5) * scaleX - 0.5;
+    float oyF = (syScene - float(pc.roiY0) + 0.5) * scaleY - 0.5;
+    float cx = clamp(oxF, 0.0, float(pc.outW - 1));
+    float cy = clamp(oyF, 0.0, float(pc.outH - 1));
+    int x0 = int(floor(cx)), y0 = int(floor(cy));
+    int x1 = min(pc.outW - 1, x0 + 1), y1 = min(pc.outH - 1, y0 + 1);
+    float fx = cx - float(x0), fy = cy - float(y0);
+    int r0 = y0 * pc.outW;
+    int r1 = y1 * pc.outW;
+    return mix(mix(acc4[r0 + x0], acc4[r0 + x1], fx),
+               mix(acc4[r1 + x0], acc4[r1 + x1], fx), fy);
+}
+
+void main() {
+    int ox = int(gl_GlobalInvocationID.x);
+    int oy = int(gl_GlobalInvocationID.y);
+    if (ox >= pc.outW || oy >= pc.outH) return;
+
+    float invScaleX = float(pc.roiW) / float(pc.outW);
+    float invScaleY = float(pc.roiH) / float(pc.outH);
+    float sxLocal = (float(ox) + 0.5) * invScaleX - 0.5;
+    float syLocal = (float(oy) + 0.5) * invScaleY - 0.5;
+    float sx = float(pc.roiX0) + sxLocal;
+    float sy = float(pc.roiY0) + syLocal;
+
+    int ixK = clamp(int(floor(sxLocal + 0.5)), 0, pc.roiW - 1);
+    int iyK = clamp(int(floor(syLocal + 0.5)), 0, pc.roiH - 1);
+    vec4 kc = invCov[iyK * pc.roiW + ixK];
+    float kA = kc.x, kB = kc.y, kC = kc.z;
+    int oIdx = oy * pc.outW + ox;
+
+    // Pass 0: Reference Frame Green (Stage 5A) — stride-2 CFA loop cuts iterations in half!
+    if (pc.passMode == 0) {
+        int rx0 = int(floor(sx)) - 1;
+        int ry0 = int(floor(sy)) - 1;
+        float numG = 0.0, denG = 0.0;
+        for (int dy = 0; dy < 4; dy++) {
+            int ry = clamp(ry0 + dy, pc.ay0, pc.ay1);
+            float ddy = float(ry) - sy;
+            int rowOff = ry * pc.fullW;
+            int rxStart = clamp(rx0, pc.ax0, pc.ax1);
+            // If clamped at border, check all 4; interior uses fast stride-2 directly on Green sites
+            if (rx0 >= pc.ax0 && rx0 + 3 <= pc.ax1) {
+                int startDx = (cfaChannel(ry, rx0) == 1) ? 0 : 1;
+                for (int dx = startDx; dx < 4; dx += 2) {
+                    int rx = rx0 + dx;
+                    float ddx = float(rx) - sx;
+                    float q = kA * ddx * ddx + 2.0 * kB * ddx * ddy + kC * ddy * ddy;
+                    float w = exp(-0.5 * min(q, 24.0));
+                    numG += w * rawPlane[rowOff + rx];
+                    denG += w;
+                }
+            } else {
+                for (int dx = 0; dx < 4; dx++) {
+                    int rx = clamp(rx0 + dx, pc.ax0, pc.ax1);
+                    if (cfaChannel(ry, rx) != 1) continue;
+                    float ddx = float(rx) - sx;
+                    float q = kA * ddx * ddx + 2.0 * kB * ddx * ddy + kC * ddy * ddy;
+                    float w = exp(-0.5 * min(q, 24.0));
+                    numG += w * rawPlane[rowOff + rx];
+                    denG += w;
+                }
+            }
+        }
+        acc0[oIdx] = numG;
+        acc1[oIdx] = denG;
+        acc2[oIdx] = denG; // refGDen
+        return;
+    }
+
+    // Pass 3: Reference Frame Chroma Differences dR = R - G_sr, dB = B - G_sr (Stage 5B)
+    if (pc.passMode == 3) {
+        int rx0 = int(floor(sx)) - 1;
+        int ry0 = int(floor(sy)) - 1;
+        float numR = 0.0, denR = 0.0, numB = 0.0, denB = 0.0;
+        bool interior = (rx0 >= pc.ax0 && rx0 + 3 <= pc.ax1);
+        for (int dy = 0; dy < 4; dy++) {
+            int ry = clamp(ry0 + dy, pc.ay0, pc.ay1);
+            float ddy = float(ry) - sy;
+            int rowOff = ry * pc.fullW;
+            if (interior) {
+                int startDx = (cfaChannel(ry, rx0) != 1) ? 0 : 1;
+                int ch = cfaChannel(ry, rx0 + startDx);
+                for (int dx = startDx; dx < 4; dx += 2) {
+                    int rx = rx0 + dx;
+                    float ddx = float(rx) - sx;
+                    float q = 0.22 * (kA * ddx * ddx + 2.0 * kB * ddx * ddy + kC * ddy * ddy);
+                    float w = exp(-0.5 * min(q, 24.0));
+                    float diff = rawPlane[rowOff + rx] - sampleGSr(float(rx), float(ry));
+                    if (ch == 0) { numR += w * diff; denR += w; }
+                    else         { numB += w * diff; denB += w; }
+                }
+            } else {
+                for (int dx = 0; dx < 4; dx++) {
+                    int rx = clamp(rx0 + dx, pc.ax0, pc.ax1);
+                    int ch = cfaChannel(ry, rx);
+                    if (ch == 1) continue;
+                    float ddx = float(rx) - sx;
+                    float q = 0.22 * (kA * ddx * ddx + 2.0 * kB * ddx * ddy + kC * ddy * ddy);
+                    float w = exp(-0.5 * min(q, 24.0));
+                    float diff = rawPlane[rowOff + rx] - sampleGSr(float(rx), float(ry));
+                    if (ch == 0) { numR += w * diff; denR += w; }
+                    else         { numB += w * diff; denB += w; }
+                }
+            }
+        }
+        acc0[oIdx] = numR;
+        acc1[oIdx] = denR;
+        acc2[oIdx] = numB;
+        acc3[oIdx] = denB;
+        return;
+    }
+
+    // Pass 2 early-out BEFORE reading shift/robMap: 99%+ of pixels are below 0.85!
+    float refYEst = roiGreen[iyK * pc.roiW + ixK];
+    if (pc.passMode == 2 && refYEst < 0.85) return;
+
+    // Bilinear sample robustness map (1/2 res ROI quad grid)
+    int rqW = pc.roiW / 2;
+    int rqH = pc.roiH / 2;
+    float rqfX = clamp(sxLocal * 0.5 - 0.25, 0.0, float(max(0, rqW - 1)));
+    float rqfY = clamp(syLocal * 0.5 - 0.25, 0.0, float(max(0, rqH - 1)));
+    int rqx0 = int(floor(rqfX)), rqx1 = min(rqW - 1, rqx0 + 1);
+    int rqy0 = int(floor(rqfY)), rqy1 = min(rqH - 1, rqy0 + 1);
+    float rwx = rqfX - float(rqx0), rwy = rqfY - float(rqy0);
+    int robBase = pc.robStride;
+    float rob = mix(
+        mix(robMap[robBase + rqy0 * rqW + rqx0], robMap[robBase + rqy0 * rqW + rqx1], rwx),
+        mix(robMap[robBase + rqy1 * rqW + rqx0], robMap[robBase + rqy1 * rqW + rqx1], rwx),
+        rwy
+    );
+    if (rob < 0.02) return;
+
+    // Bilinear shift interpolation from alignment grid
+    float qx = (sx - float(pc.ax0)) * 0.5;
+    float qy = (sy - float(pc.ay0)) * 0.5;
+    float gtx = clamp((qx - 7.5) / 8.0, 0.0, float(max(0, pc.cols - 1)));
+    float gty = clamp((qy - 7.5) / 8.0, 0.0, float(max(0, pc.rows - 1)));
+    int tx0 = int(floor(gtx)), ty0 = int(floor(gty));
+    int tx1 = min(pc.cols - 1, tx0 + 1), ty1 = min(pc.rows - 1, ty0 + 1);
+    float wx = gtx - float(tx0), wy = gty - float(ty0);
+    ShiftGPU s00 = shifts[ty0 * pc.cols + tx0];
+    ShiftGPU s10 = shifts[ty0 * pc.cols + tx1];
+    ShiftGPU s01 = shifts[ty1 * pc.cols + tx0];
+    ShiftGPU s11 = shifts[ty1 * pc.cols + tx1];
+    float dxPx = 2.0 * mix(mix(s00.subDx, s10.subDx, wx), mix(s01.subDx, s11.subDx, wx), wy);
+    float dyPx = 2.0 * mix(mix(s00.subDy, s10.subDy, wx), mix(s01.subDy, s11.subDy, wx), wy);
+
+    float ax = sx + dxPx;
+    float ay = sy + dyPx;
+    int rx0 = int(floor(ax)) - 1;
+    int ry0 = int(floor(ay)) - 1;
+    if (rx0 < pc.ax0 || ry0 < pc.ay0 || rx0 + 3 > pc.ax1 || ry0 + 3 > pc.ay1) return;
+
+    // Pass 2: Short HDR Bracket Highlight Rescue (uses the 6 reused scalar planes: acc0..acc5)
+    if (pc.passMode == 2) {
+        float aHl = smoothstepF(refYEst, 0.85, 0.96);
+        vec3 hNum = vec3(0.0), hDen = vec3(0.0);
+        bool any = false;
+        for (int dy = 0; dy < 4; dy++) {
+            int ry = ry0 + dy;
+            float ddy = float(ry) - ay;
+            int rowOff = ry * pc.fullW;
+            for (int dx = 0; dx < 4; dx++) {
+                int rx = rx0 + dx;
+                float rawVal = rawPlane[rowOff + rx];
+                if (rawVal >= 0.96) continue;
+                float ddx = float(rx) - ax;
+                int ch = cfaChannel(ry, rx);
+                float chScale = (ch == 1) ? 1.0 : 0.65;
+                float q = chScale * (kA * ddx * ddx + 2.0 * kB * ddx * ddy + kC * ddy * ddy);
+                float w = rob * aHl * exp(-0.5 * min(q, 24.0));
+                hNum[ch] += w * (rawVal * pc.relGain);
+                hDen[ch] += w;
+                any = true;
+            }
+        }
+        if (any) {
+            acc0[oIdx] += hNum.x;
+            acc1[oIdx] += hNum.y;
+            acc2[oIdx] += hNum.z;
+            acc3[oIdx] += hDen.x;
+            acc4[oIdx] += hDen.y;
+            acc5[oIdx] += hDen.z;
+            atomicAdd(stats[0], 1u);
+        }
+        return;
+    }
+
+    // Pass 4: Alt Base Frame Chroma Differences dR, dB (Stage 5B) — stride-2 CFA loop
+    if (pc.passMode == 4) {
+        float numR = 0.0, denR = 0.0, numB = 0.0, denB = 0.0;
+        for (int dy = 0; dy < 4; dy++) {
+            int ry = ry0 + dy;
+            float ddy = float(ry) - ay;
+            int rowOff = ry * pc.fullW;
+            int startDx = (cfaChannel(ry, rx0) != 1) ? 0 : 1;
+            int ch = cfaChannel(ry, rx0 + startDx);
+            for (int dx = startDx; dx < 4; dx += 2) {
+                int rx = rx0 + dx;
+                float rawVal = rawPlane[rowOff + rx];
+                if (rawVal >= 0.985 && refYEst < 0.95) continue;
+                float ddx = float(rx) - ax;
+                float q = 0.22 * (kA * ddx * ddx + 2.0 * kB * ddx * ddy + kC * ddy * ddy);
+                float w = rob * exp(-0.5 * min(q, 24.0));
+                float diff = (rawVal * pc.relGain) - sampleGSr(float(rx) - dxPx, float(ry) - dyPx);
+                if (ch == 0) { numR += w * diff; denR += w; }
+                else         { numB += w * diff; denB += w; }
+            }
+        }
+        acc0[oIdx] += numR;
+        acc1[oIdx] += denR;
+        acc2[oIdx] += numB;
+        acc3[oIdx] += denB;
+        return;
+    }
+
+    // Pass 1: Alt Base Frame Green (Stage 5A) — stride-2 CFA loop
+    float numG = 0.0, denG = 0.0;
+    for (int dy = 0; dy < 4; dy++) {
+        int ry = ry0 + dy;
+        float ddy = float(ry) - ay;
+        int rowOff = ry * pc.fullW;
+        int startDx = (cfaChannel(ry, rx0) == 1) ? 0 : 1;
+        for (int dx = startDx; dx < 4; dx += 2) {
+            int rx = rx0 + dx;
+            float rawVal = rawPlane[rowOff + rx];
+            if (rawVal >= 0.985 && refYEst < 0.95) continue;
+            float ddx = float(rx) - ax;
+            float q = kA * ddx * ddx + 2.0 * kB * ddx * ddy + kC * ddy * ddy;
+            float w = rob * exp(-0.5 * min(q, 24.0));
+            numG += w * (rawVal * pc.relGain);
+            denG += w;
+        }
+    }
+    acc0[oIdx] += numG;
+    acc1[oIdx] += denG;
+}

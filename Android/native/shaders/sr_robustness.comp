@@ -1,0 +1,181 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+struct ShiftGPU {
+    int dx;
+    int dy;
+    float subDx;
+    float subDy;
+};
+
+layout(std430, binding = 0) readonly buffer RefBuf { float refLinear[]; };
+layout(std430, binding = 1) readonly buffer AltBuf { float altLinear[]; };
+layout(std430, binding = 2) readonly buffer ShiftBuf { ShiftGPU shifts[]; };
+layout(std430, binding = 3) buffer RobRawBuf { float robRaw[]; };
+layout(std430, binding = 4) buffer RobOutBuf { float robOut[]; };
+
+layout(push_constant) uniform PC {
+    int fullW;
+    int ax0;
+    int ay0;
+    int w0;
+    int h0;
+    int cols;
+    int rows;
+    int rqX0;
+    int rqY0;
+    int rqW;
+    int rqH;
+    int siteChPacked; // c0 | (c1<<2) | (c2<<4) | (c3<<6)
+    int passMode;     // 0 = compute robRaw, 1 = 3x3 min erosion robRaw -> robOut[robOutOffset..]
+    int robOutOffset; // offset in floats into robOut (allows caching eroded robMaps across Stage 5A -> 5B!)
+    float relGain;
+    float noiseS;
+    float noiseO;
+} pc;
+
+int siteCh(int k) {
+    return (pc.siteChPacked >> (k * 2)) & 3;
+}
+
+vec3 readRefQuad(int qx, int qy, out float gVar) {
+    qx = clamp(qx, 0, pc.w0 - 1);
+    qy = clamp(qy, 0, pc.h0 - 1);
+    int py = pc.ay0 + qy * 2;
+    int px = pc.ax0 + qx * 2;
+    float s[4];
+    s[0] = refLinear[py * pc.fullW + px];
+    s[1] = refLinear[py * pc.fullW + px + 1];
+    s[2] = refLinear[(py + 1) * pc.fullW + px];
+    s[3] = refLinear[(py + 1) * pc.fullW + px + 1];
+    vec3 acc = vec3(0.0);
+    vec3 cnt = vec3(0.0);
+    float g0 = 0.0, g1 = 0.0;
+    int gSeen = 0;
+    for (int k = 0; k < 4; k++) {
+        int c = siteCh(k);
+        acc[c] += s[k];
+        cnt[c] += 1.0;
+        if (c == 1) { if (gSeen == 0) g0 = s[k]; else g1 = s[k]; gSeen++; }
+    }
+    float dg = g0 - g1;
+    gVar = dg * dg;
+    return acc / max(cnt, vec3(1.0));
+}
+
+vec3 readAltQuad(int qx, int qy) {
+    qx = clamp(qx, 0, pc.w0 - 1);
+    qy = clamp(qy, 0, pc.h0 - 1);
+    int py = pc.ay0 + qy * 2;
+    int px = pc.ax0 + qx * 2;
+    float s0 = altLinear[py * pc.fullW + px];
+    float s1 = altLinear[py * pc.fullW + px + 1];
+    float s2 = altLinear[(py + 1) * pc.fullW + px];
+    float s3 = altLinear[(py + 1) * pc.fullW + px + 1];
+    vec3 acc = vec3(0.0);
+    vec3 cnt = vec3(0.0);
+    int c0 = siteCh(0), c1 = siteCh(1), c2 = siteCh(2), c3 = siteCh(3);
+    acc[c0] += s0; cnt[c0] += 1.0;
+    acc[c1] += s1; cnt[c1] += 1.0;
+    acc[c2] += s2; cnt[c2] += 1.0;
+    acc[c3] += s3; cnt[c3] += 1.0;
+    return acc / max(cnt, vec3(1.0));
+}
+
+bool sampleAltQuad(float fqX, float fqY, out vec3 outRgb) {
+    if (fqX < 0.0 || fqY < 0.0 || fqX >= float(pc.w0 - 1) || fqY >= float(pc.h0 - 1)) {
+        outRgb = vec3(0.0);
+        return false;
+    }
+    int ix = int(floor(fqX));
+    int iy = int(floor(fqY));
+    float fx = fqX - float(ix);
+    float fy = fqY - float(iy);
+    vec3 c00 = readAltQuad(ix, iy);
+    vec3 c10 = readAltQuad(ix + 1, iy);
+    vec3 c01 = readAltQuad(ix, iy + 1);
+    vec3 c11 = readAltQuad(ix + 1, iy + 1);
+    vec3 top = mix(c00, c10, fx);
+    vec3 bot = mix(c01, c11, fx);
+    outRgb = mix(top, bot, fy) * pc.relGain;
+    return true;
+}
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    int j = int(gl_GlobalInvocationID.y);
+    if (i >= pc.rqW || j >= pc.rqH) return;
+
+    if (pc.passMode == 1) {
+        int jm = max(0, j - 1), jp = min(pc.rqH - 1, j + 1);
+        int im = max(0, i - 1), ip = min(pc.rqW - 1, i + 1);
+        float mn = 1.0;
+        mn = min(mn, robRaw[jm * pc.rqW + im]);
+        mn = min(mn, robRaw[jm * pc.rqW + i]);
+        mn = min(mn, robRaw[jm * pc.rqW + ip]);
+        mn = min(mn, robRaw[j  * pc.rqW + im]);
+        mn = min(mn, robRaw[j  * pc.rqW + i]);
+        mn = min(mn, robRaw[j  * pc.rqW + ip]);
+        mn = min(mn, robRaw[jp * pc.rqW + im]);
+        mn = min(mn, robRaw[jp * pc.rqW + i]);
+        mn = min(mn, robRaw[jp * pc.rqW + ip]);
+        robOut[pc.robOutOffset + j * pc.rqW + i] = mn;
+        return;
+    }
+
+    int qx = pc.rqX0 + i;
+    int qy = pc.rqY0 + j;
+    float gtx = clamp((float(qx) - 7.5) / 8.0, 0.0, float(max(0, pc.cols - 1)));
+    float gty = clamp((float(qy) - 7.5) / 8.0, 0.0, float(max(0, pc.rows - 1)));
+    int tx0 = int(floor(gtx)), ty0 = int(floor(gty));
+    int tx1 = min(pc.cols - 1, tx0 + 1), ty1 = min(pc.rows - 1, ty0 + 1);
+    float wx = gtx - float(tx0), wy = gty - float(ty0);
+    ShiftGPU s00 = shifts[ty0 * pc.cols + tx0];
+    ShiftGPU s10 = shifts[ty0 * pc.cols + tx1];
+    ShiftGPU s01 = shifts[ty1 * pc.cols + tx0];
+    ShiftGPU s11 = shifts[ty1 * pc.cols + tx1];
+    float sdx = mix(mix(s00.subDx, s10.subDx, wx), mix(s01.subDx, s11.subDx, wx), wy);
+    float sdy = mix(mix(s00.subDy, s10.subDy, wx), mix(s01.subDy, s11.subDy, wx), wy);
+
+    bool clampHi = (pc.relGain > 1.01);
+    vec3 refMean = vec3(0.0), refSq = vec3(0.0), altMean = vec3(0.0);
+    float intraGVarSum = 0.0;
+    int valid = 0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            float gVar = 0.0;
+            vec3 rRgb = readRefQuad(qx + dx, qy + dy, gVar);
+            vec3 aRgb;
+            if (!sampleAltQuad(float(qx + dx) + sdx, float(qy + dy) + sdy, aRgb)) continue;
+            if (clampHi) {
+                rRgb = min(rRgb, vec3(1.0));
+                aRgb = min(aRgb, vec3(1.0));
+            }
+            refMean += rRgb;
+            refSq += rRgb * rRgb;
+            altMean += aRgb;
+            intraGVarSum += gVar;
+            valid++;
+        }
+    }
+    if (valid < 5) {
+        robRaw[j * pc.rqW + i] = 0.0;
+        return;
+    }
+    float invV = 1.0 / float(valid);
+    vec3 rm = refMean * invV;
+    vec3 am = altMean * invV;
+    vec3 d = rm - am;
+    vec3 dCh = d * d;
+    vec3 vLocal = max(vec3(0.0), refSq * invV - rm * rm);
+    float localVar = (vLocal.x + vLocal.y + vLocal.z) * (1.0 / 3.0);
+    float meanY = (rm.x + rm.y + rm.z) * (1.0 / 3.0);
+    float intraGVar = intraGVarSum * invV;
+
+    float varPx = max(1e-7, pc.noiseS * max(0.0, meanY) + pc.noiseO);
+    float expVarG  = 0.35 * varPx * (1.0 + pc.relGain * pc.relGain) + 0.075 * localVar + 2e-6;
+    float expVarRB = expVarG + 0.35 * intraGVar;
+    float normErr  = (dCh.x / expVarRB + dCh.y / expVarG + dCh.z / expVarRB) * (1.0 / 3.0);
+    float rScore = 1.18 * exp(-normErr / 4.2) - 0.18;
+    robRaw[j * pc.rqW + i] = clamp(rScore, 0.0, 1.0);
+}

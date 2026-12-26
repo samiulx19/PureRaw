@@ -1,0 +1,157 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// PureRAW V0.11 GPU-Resident G6 Scene Analysis Shader
+// Exact mirror of photo_render.h sections 2, 2b, and 3 (zSub downsample), operating directly
+// on GPU-resident planar Linear Rec.2020 (workR, workG, workB):
+//   - passMode 0: Workgroup-privatized 512-bin log2(Y) global & center-weighted histograms + counters
+//   - passMode 1: 1/4-resolution box-averaged log2(meanY + 0.002) zSub map for Fast Guided Filter
+//   - passMode 2: Strided near-neutral Oklab (a, b) sampling for achromatic green-tint stabilization
+layout(std430, binding = 0) readonly buffer WorkRBuf  { float workR[]; };
+layout(std430, binding = 1) readonly buffer WorkGBuf  { float workG[]; };
+layout(std430, binding = 2) readonly buffer WorkBBuf  { float workB[]; };
+layout(std430, binding = 3) buffer StatsBuf           { uint stats[]; };  // [0..511]=hist, [512..1023]=centerHist*512, [1024..1029]=counters
+layout(std430, binding = 4) writeonly buffer ZSubBuf  { float zSub[]; };
+layout(std430, binding = 5) writeonly buffer NeutBuf  { vec2 neutAB[]; };
+
+layout(push_constant) uniform PC {
+    int w;
+    int h;
+    int sw;
+    int sh;
+    int stride;
+    int wbStride;
+    int maxNeut;
+    int passMode;
+    float scale;
+} pc;
+
+const vec3 kRecY = vec3(0.26270021, 0.67799807, 0.05930172);
+
+vec3 softRolloffNegative(vec3 c) {
+    float minC = min(c.r, min(c.g, c.b));
+    if (minC >= 0.0) return c;
+    float y = dot(kRecY, c);
+    if (y <= 0.0) return vec3(0.0);
+    float deficit = -minC;
+    float targetMin = y * (deficit / (deficit + y)) * 0.18;
+    float s = (y - targetMin) / (y + deficit);
+    return max(vec3(0.0), vec3(y) + s * (c - vec3(y)));
+}
+
+vec3 rec2020ToOklab(vec3 rgbIn) {
+    vec3 c = softRolloffNegative(rgbIn);
+    float l = 0.616755787 * c.r + 0.360198399 * c.g + 0.023045813 * c.b;
+    float m = 0.265133064 * c.r + 0.635839364 * c.g + 0.099027572 * c.b;
+    float s = 0.100102634 * c.r + 0.203906519 * c.g + 0.695990846 * c.b;
+    float l_ = pow(max(0.0, l), 1.0 / 3.0);
+    float m_ = pow(max(0.0, m), 1.0 / 3.0);
+    float s_ = pow(max(0.0, s), 1.0 / 3.0);
+    return vec3(
+        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    );
+}
+
+shared uint sHist[512];
+shared uint sCenterHist[512];
+shared uint sCnt[5];
+
+void main() {
+    uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+
+    if (pc.passMode == 0) {
+        sHist[tid] = 0u;
+        sHist[tid + 256u] = 0u;
+        sCenterHist[tid] = 0u;
+        sCenterHist[tid + 256u] = 0u;
+        if (tid < 4u) sCnt[tid] = 0u;
+        barrier();
+
+        int x = int(gl_GlobalInvocationID.x) * pc.stride;
+        int y = int(gl_GlobalInvocationID.y) * pc.stride;
+        if (x < pc.w && y < pc.h) {
+            int idx = y * pc.w + x;
+            vec3 rgb = vec3(workR[idx], workG[idx], workB[idx]);
+            float yLin = dot(kRecY, rgb) * pc.scale;
+            if (yLin > 1.0) atomicAdd(sCnt[1], 1u);
+            if (yLin > 0.52) atomicAdd(sCnt[2], 1u);
+            float z = log2(max(yLin, 1.5258789e-5));
+            int b = clamp(int((z - (-16.0)) * (511.0 / 20.0) + 0.5), 0, 511);
+            atomicAdd(sHist[b], 1u);
+            atomicAdd(sCnt[0], 1u);
+
+            float ny = ((float(y) + 0.5) / float(pc.h) - 0.5) * 2.0;
+            float wy = max(0.0, 1.0 - ny * ny);
+            float nx = ((float(x) + 0.5) / float(pc.w) - 0.5) * 2.0;
+            float wC = wy * max(0.0, 1.0 - nx * nx);
+            if (wC > 0.05) {
+                uint wFix = uint(wC * 512.0 + 0.5);
+                atomicAdd(sCenterHist[b], wFix);
+                atomicAdd(sCnt[3], wFix);
+            }
+        }
+        barrier();
+
+        uint h0 = sHist[tid];
+        if (h0 > 0u) atomicAdd(stats[tid], h0);
+        uint h1 = sHist[tid + 256u];
+        if (h1 > 0u) atomicAdd(stats[tid + 256u], h1);
+        uint ch0 = sCenterHist[tid];
+        if (ch0 > 0u) atomicAdd(stats[512u + tid], ch0);
+        uint ch1 = sCenterHist[tid + 256u];
+        if (ch1 > 0u) atomicAdd(stats[512u + tid + 256u], ch1);
+        if (tid < 4u && sCnt[tid] > 0u) atomicAdd(stats[1024u + tid], sCnt[tid]);
+        return;
+    }
+
+    if (pc.passMode == 1) {
+        int sx = int(gl_GlobalInvocationID.x);
+        int sy = int(gl_GlobalInvocationID.y);
+        if (sx >= pc.sw || sy >= pc.sh) return;
+
+        int yBase = min(pc.h - 1, sy * 4);
+        int yEnd = min(pc.h, yBase + 4);
+        int xBase = min(pc.w - 1, sx * 4);
+        int xEnd = min(pc.w, xBase + 4);
+        float sumY = 0.0;
+        int cnt = 0;
+        for (int yy = yBase; yy < yEnd; yy++) {
+            int rowOff = yy * pc.w;
+            for (int xx = xBase; xx < xEnd; xx++) {
+                int idx = rowOff + xx;
+                vec3 rgb = vec3(workR[idx], workG[idx], workB[idx]);
+                sumY += max(0.0, dot(kRecY, rgb)) * pc.scale;
+                cnt++;
+            }
+        }
+        float meanY = (cnt > 0) ? (sumY / float(cnt)) : 0.0;
+        zSub[sy * pc.sw + sx] = log2(meanY + 0.002);
+        return;
+    }
+
+    // passMode == 2: Strided near-neutral Oklab (a, b) collection
+    if (tid == 0u) sCnt[4] = 0u;
+    barrier();
+
+    int x = int(gl_GlobalInvocationID.x) * pc.wbStride;
+    int y = int(gl_GlobalInvocationID.y) * pc.wbStride;
+    if (x < pc.w && y < pc.h) {
+        int idx = y * pc.w + x;
+        vec3 rgb = vec3(workR[idx], workG[idx], workB[idx]) * pc.scale;
+        float yLin = dot(kRecY, rgb);
+        if (yLin >= 0.08 && yLin <= 0.95) {
+            atomicAdd(sCnt[4], 1u);
+            vec3 lab = rec2020ToOklab(rgb);
+            if (lab.y * lab.y + lab.z * lab.z < 0.048 * 0.048) {
+                uint slot = atomicAdd(stats[1029], 1u);
+                if (slot < uint(pc.maxNeut)) {
+                    neutAB[slot] = vec2(lab.y, lab.z);
+                }
+            }
+        }
+    }
+    barrier();
+    if (tid == 0u && sCnt[4] > 0u) atomicAdd(stats[1028], sCnt[4]);
+}

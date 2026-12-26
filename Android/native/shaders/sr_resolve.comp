@@ -1,0 +1,190 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// GPU-side SR Green resolve (passMode=0) and Tiled Camera-RGB Finalize (passMode=1) + HDR Blend (passMode=2).
+// Eliminates 380+ MiB of CPU-GPU staging roundtrips between Stage 5A, Stage 5B, and finalization!
+layout(std430, binding = 0) readonly buffer RefRgbBuf    { float refRgb[]; };
+layout(std430, binding = 1) readonly buffer RoiGreenBuf  { float roiGreen[]; };
+layout(std430, binding = 2) readonly buffer Acc0Buf      { float acc0[]; }; // Pass0: gNum | Pass1: numR | Pass2: hlNumR
+layout(std430, binding = 3) readonly buffer Acc1Buf      { float acc1[]; }; // Pass0: gDen | Pass1: denR | Pass2: hlNumG
+layout(std430, binding = 4) readonly buffer Acc2Buf      { float acc2[]; }; // Pass0: refGDen | Pass1: numB | Pass2: hlNumB
+layout(std430, binding = 5) readonly buffer Acc3Buf      { float acc3[]; }; // Pass1: denB | Pass2: hlDenR
+layout(std430, binding = 6) buffer Out0Buf               { float out0[]; }; // Pass0: gSrOut | Pass1: gSr (ro) | Pass2: hlDenG (ro)
+layout(std430, binding = 7) buffer Out1Buf               { float out1[]; }; // Pass0: srWOut | Pass1: srW (ro) | Pass2: hlDenB (ro)
+layout(std430, binding = 8) buffer TileRgbBuf            { float tileRgb[]; }; // Pass1/2: strip [yStart..yStart+tileH) RGB
+layout(std430, binding = 9) buffer StatsBuf              { uint stats[]; };    // stats[1] = localFbCount
+
+layout(push_constant) uniform PC {
+    int roiW;
+    int roiH;
+    int outW;
+    int outH;
+    int yStart;
+    int tileH;
+    int passMode; // 0 = resolve G_sr & srW, 1 = finalize base RGB into tileRgb, 2 = blend HDR + highlight recon on tileRgb
+    float neut0;
+    float neut1;
+    float neut2;
+    float invNeut0;
+    float invNeut1;
+    float invNeut2;
+    int doHighlightRecon;
+} pc;
+
+float smoothstepF(float x, float a, float b) {
+    float t = clamp((x - a) / (b - a), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+vec3 sampleRefRgbBicubic(float sxLocal, float syLocal) {
+    float cx = clamp(sxLocal, 0.0, float(pc.roiW - 1));
+    float cy = clamp(syLocal, 0.0, float(pc.roiH - 1));
+    int ix = int(floor(cx)), iy = int(floor(cy));
+    float fx = cx - float(ix), fy = cy - float(iy);
+    float fx2 = fx * fx, fx3 = fx2 * fx;
+    float fy2 = fy * fy, fy3 = fy2 * fy;
+    float wx[4];
+    wx[0] = -0.5 * fx3 + fx2 - 0.5 * fx;
+    wx[1] =  1.5 * fx3 - 2.5 * fx2 + 1.0;
+    wx[2] = -1.5 * fx3 + 2.0 * fx2 + 0.5 * fx;
+    wx[3] =  0.5 * fx3 - 0.5 * fx2;
+    float wy[4];
+    wy[0] = -0.5 * fy3 + fy2 - 0.5 * fy;
+    wy[1] =  1.5 * fy3 - 2.5 * fy2 + 1.0;
+    wy[2] = -1.5 * fy3 + 2.0 * fy2 + 0.5 * fy;
+    wy[3] =  0.5 * fy3 - 0.5 * fy2;
+    int xs[4];
+    xs[0] = clamp(ix - 1, 0, pc.roiW - 1);
+    xs[1] = clamp(ix,     0, pc.roiW - 1);
+    xs[2] = clamp(ix + 1, 0, pc.roiW - 1);
+    xs[3] = clamp(ix + 2, 0, pc.roiW - 1);
+    int ys[4];
+    ys[0] = clamp(iy - 1, 0, pc.roiH - 1);
+    ys[1] = clamp(iy,     0, pc.roiH - 1);
+    ys[2] = clamp(iy + 1, 0, pc.roiH - 1);
+    ys[3] = clamp(iy + 2, 0, pc.roiH - 1);
+
+    vec3 outC;
+    for (int c = 0; c < 3; c++) {
+        float s00 = refRgb[(ys[1] * pc.roiW + xs[1]) * 3 + c];
+        float s10 = refRgb[(ys[1] * pc.roiW + xs[2]) * 3 + c];
+        float s01 = refRgb[(ys[2] * pc.roiW + xs[1]) * 3 + c];
+        float s11 = refRgb[(ys[2] * pc.roiW + xs[2]) * 3 + c];
+        float lo = min(min(s00, s10), min(s01, s11));
+        float hi = max(max(s00, s10), max(s01, s11));
+        float pad = 0.04 * (hi - lo);
+        float acc = 0.0;
+        for (int r = 0; r < 4; r++) {
+            int rowOff = ys[r] * pc.roiW * 3;
+            float rv = wx[0] * refRgb[rowOff + xs[0] * 3 + c]
+                     + wx[1] * refRgb[rowOff + xs[1] * 3 + c]
+                     + wx[2] * refRgb[rowOff + xs[2] * 3 + c]
+                     + wx[3] * refRgb[rowOff + xs[3] * 3 + c];
+            acc += wy[r] * rv;
+        }
+        outC[c] = clamp(acc, lo - pad, hi + pad);
+    }
+    return outC;
+}
+
+vec3 applyHighlightRecon(vec3 rgb) {
+    if (rgb.r <= 0.94 && rgb.g <= 0.94 && rgb.b <= 0.94) return rgb;
+    vec3 clipAmt = vec3(
+        smoothstepF(rgb.r, 0.94, 0.97),
+        smoothstepF(rgb.g, 0.94, 0.97),
+        smoothstepF(rgb.b, 0.94, 0.97)
+    );
+    vec3 wb = vec3(rgb.r * pc.invNeut0, rgb.g * pc.invNeut1, rgb.b * pc.invNeut2);
+    float cMax = max(clipAmt.r, max(clipAmt.g, clipAmt.b));
+    if (cMax <= 1e-4) return rgb;
+    float cMin = min(clipAmt.r, min(clipAmt.g, clipAmt.b));
+    if (cMin >= 0.999) return rgb;
+
+    // Exact match to color.h::reconstructHighlights (unclipped channel luminance-ratio recovery)
+    float wR = 1.0 - clipAmt.r, wG = 1.0 - clipAmt.g, wB = 1.0 - clipAmt.b;
+    float wSum = wR + wG + wB;
+    if (wSum <= 1e-4) return rgb;
+    float unclipped = (wR * wb.r + wG * wb.g + wB * wb.b) / wSum;
+    float peak = max(wb.r, max(wb.g, wb.b));
+    float target = max(peak, unclipped);
+    wb.r = mix(wb.r, max(wb.r, target), clipAmt.r);
+    wb.g = mix(wb.g, max(wb.g, target), clipAmt.g);
+    wb.b = mix(wb.b, max(wb.b, target), clipAmt.b);
+    return vec3(wb.r * pc.neut0, wb.g * pc.neut1, wb.b * pc.neut2);
+}
+
+void main() {
+    int ox = int(gl_GlobalInvocationID.x);
+    int ly = int(gl_GlobalInvocationID.y);
+    int oy = pc.yStart + ly;
+    if (ox >= pc.outW || ly >= pc.tileH || oy >= pc.outH) return;
+
+    float invScaleX = float(pc.roiW) / float(pc.outW);
+    float invScaleY = float(pc.roiH) / float(pc.outH);
+    float sxLocal = (float(ox) + 0.5) * invScaleX - 0.5;
+    float syLocal = (float(oy) + 0.5) * invScaleY - 0.5;
+    int oIdx = oy * pc.outW + ox;
+
+    if (pc.passMode == 0) {
+        float dG = acc1[oIdx];
+        float refD = max(1e-5, acc2[oIdx]);
+        float altRatio = max(0.0, (dG / refD) - 1.0);
+        float srW = smoothstepF(altRatio, 0.18, 1.15);
+        float srG = (dG > 1e-6) ? (acc0[oIdx] / dG) : 0.0;
+        float gVal = srG;
+        if (srW < 0.999 || dG <= 1e-6) {
+            vec3 fb = sampleRefRgbBicubic(sxLocal, syLocal);
+            gVal = fb.g + srW * (srG - fb.g);
+        }
+        out0[oIdx] = gVal;
+        out1[oIdx] = srW;
+        return;
+    }
+
+    int tIdx = (ly * pc.outW + ox) * 3;
+    if (pc.passMode == 1) {
+        float dR = acc1[oIdx];
+        float dB = acc3[oIdx];
+        float gVal = out0[oIdx];
+        float srW = out1[oIdx];
+        if (srW < 0.5) atomicAdd(stats[1], 1u);
+        vec3 srRgb = vec3(
+            gVal + ((dR > 1e-6) ? (acc0[oIdx] / dR) : 0.0),
+            gVal,
+            gVal + ((dB > 1e-6) ? (acc2[oIdx] / dB) : 0.0)
+        );
+        vec3 res = srRgb;
+        if (srW < 0.999 || dR <= 1e-6 || dB <= 1e-6) {
+            vec3 fb = sampleRefRgbBicubic(sxLocal, syLocal);
+            res = mix(fb, srRgb, srW);
+        }
+        if (pc.doHighlightRecon != 0) {
+            res = applyHighlightRecon(res);
+        }
+        tileRgb[tIdx]     = res.r;
+        tileRgb[tIdx + 1] = res.g;
+        tileRgb[tIdx + 2] = res.b;
+        return;
+    }
+
+    // Pass 2: Blend short-bracket HDR highlights (only where refYEst >= 0.85) + highlight recon
+    vec3 res = vec3(tileRgb[tIdx], tileRgb[tIdx + 1], tileRgb[tIdx + 2]);
+    int ixK = clamp(int(floor(sxLocal + 0.5)), 0, pc.roiW - 1);
+    int iyK = clamp(int(floor(syLocal + 0.5)), 0, pc.roiH - 1);
+    float refYEst = roiGreen[iyK * pc.roiW + ixK];
+    if (refYEst >= 0.85) {
+        float aHl = smoothstepF(refYEst, 0.85, 0.96);
+        if (aHl > 1e-4) {
+            float hdR = acc3[oIdx], hdG = out0[oIdx], hdB = out1[oIdx];
+            if (hdR > 1e-6) res.r = mix(res.r, acc0[oIdx] / hdR, aHl);
+            if (hdG > 1e-6) res.g = mix(res.g, acc1[oIdx] / hdG, aHl);
+            if (hdB > 1e-6) res.b = mix(res.b, acc2[oIdx] / hdB, aHl);
+        }
+    }
+    if (pc.doHighlightRecon != 0) {
+        res = applyHighlightRecon(res);
+    }
+    tileRgb[tIdx]     = res.r;
+    tileRgb[tIdx + 1] = res.g;
+    tileRgb[tIdx + 2] = res.b;
+}

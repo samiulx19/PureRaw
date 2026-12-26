@@ -1,0 +1,383 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// PureRAW V0.11 Vulkan GPU G6 Unified Scene-Referred Photographic Renderer
+// Exact numerical mirror of photo_render.h::renderPhotographicG6 section 4:
+//   - Bilinear guided illumination field (baseZ, detailZ, grounded black-toe shadow lift, HL compress,
+//     halo-free medium optical local contrast)
+//   - Shared-memory 18x18 3x3 isotropic Gaussian fine optical acutance (coring + soft saturation + skin gate)
+//   - Optional Classic optical corner falloff & deterministic organic luminance grain
+//   - Perceptual Oklab color-appearance sculpting (subtractive Beer-Lambert density, hue/chroma balance)
+//   - AgX-inspired Inset -> Per-channel Filmic Sigmoid LUT -> Highlight-Gated Outset
+//   - Rec.2020 -> Linear sRGB -> Constant-hue luminance-preserving gamut compression -> sRGB OETF
+//   - Packs uint8 RGBX directly into pooled host-visible output buffer (zero separate 35.6 MiB rgbOut copy)
+layout(std430, binding = 0) readonly buffer WorkRBuf     { float workR[]; };
+layout(std430, binding = 1) readonly buffer WorkGBuf     { float workG[]; };
+layout(std430, binding = 2) readonly buffer WorkBBuf     { float workB[]; };
+layout(std430, binding = 3) readonly buffer AbSubBuf     { vec2 abSub[]; };
+layout(std430, binding = 4) readonly buffer CurveLutBuf  { float curveLut[]; };
+layout(std430, binding = 5) writeonly buffer RgbxOutBuf  { uint rgbxOut[]; };
+layout(std430, binding = 6) buffer OutStatsBuf           { uint outStats[]; }; // [0]=comp,[1]=neg,[2..4]=black,[5..7]=white
+
+layout(push_constant) uniform PC {
+    int w;
+    int h;
+    int sw;
+    int sh;
+    int doGuided;
+    float combinedGlobalScale;
+    float wbTint0;
+    float wbTint1;
+    float wbTint2;
+    float maxShadowLiftEv;
+    float maxHlCompressEv;
+    float zBlack;
+    float medStrength;
+    float fineStrength;
+    float grainAmp;
+    float cornerFalloffStops;
+    float colorDensity;
+    float midChromaBoost;
+    float warmBias;
+    float outsetBlend;
+    float curveC;
+    float curveToe;
+    float curveK;
+    float curveNormScale;
+    float curveInvLogMax;
+} pc;
+
+const vec3 kRecY = vec3(0.26270021, 0.67799807, 0.05930172);
+const vec3 kSrgbY = vec3(0.2126, 0.7152, 0.0722);
+
+const float kZMid = -2.058893689;     // log2(0.24)
+const float kZHlStart = -0.862496476; // log2(0.55)
+const float kZHlFull = 1.678071905;   // log2(3.20)
+
+float smoothstepF(float x, float a, float b) {
+    float t = clamp((x - a) / (b - a), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+vec3 softRolloffNegative(vec3 c) {
+    float minC = min(c.r, min(c.g, c.b));
+    if (minC >= 0.0) return c;
+    float y = dot(kRecY, c);
+    if (y <= 0.0) return vec3(0.0);
+    float deficit = -minC;
+    float targetMin = y * (deficit / (deficit + y)) * 0.18;
+    float s = (y - targetMin) / (y + deficit);
+    return max(vec3(0.0), vec3(y) + s * (c - vec3(y)));
+}
+
+vec3 rec2020ToOklab(vec3 rgbIn) {
+    vec3 c = softRolloffNegative(rgbIn);
+    float l = 0.616755787 * c.r + 0.360198399 * c.g + 0.023045813 * c.b;
+    float m = 0.265133064 * c.r + 0.635839364 * c.g + 0.099027572 * c.b;
+    float s = 0.100102634 * c.r + 0.203906519 * c.g + 0.695990846 * c.b;
+    float l_ = pow(max(0.0, l), 1.0 / 3.0);
+    float m_ = pow(max(0.0, m), 1.0 / 3.0);
+    float s_ = pow(max(0.0, s), 1.0 / 3.0);
+    return vec3(
+        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    );
+}
+
+vec3 oklabToRec2020(vec3 lab) {
+    float l_ = 0.999999998 * lab.x + 0.396337792 * lab.y + 0.215803758 * lab.z;
+    float m_ = 1.000000009 * lab.x - 0.105561342 * lab.y - 0.063854175 * lab.z;
+    float s_ = 1.000000055 * lab.x - 0.089484182 * lab.y - 1.291485538 * lab.z;
+    float l = l_ * l_ * l_;
+    float m = m_ * m_ * m_;
+    float s = s_ * s_ * s_;
+    return vec3(
+         2.139906736 * l - 1.246389509 * m + 0.106482773 * s,
+        -0.884735862 * l + 2.163230982 * m - 0.278495119 * s,
+        -0.048573758 * l - 0.454503143 * m + 1.503076901 * s
+    );
+}
+
+float hash21(uint x, uint y, uint salt) {
+    uint h = x * 374761393u + y * 668265263u + salt * 2246822519u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h = h ^ (h >> 16u);
+    return float(h & 0x00FFFFFFu) / 16777216.0;
+}
+
+float fastHueWeight(float ua, float ub, float ca, float cb, float cosThresh) {
+    float dotVal = ua * ca + ub * cb;
+    if (dotVal <= cosThresh) return 0.0;
+    float t = (dotVal - cosThresh) / (1.0 - cosThresh);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+float evalCurveExact(float x) {
+    if (x <= 0.0) return 0.0;
+    float xt = (x * x) / (x + pc.curveToe);
+    float xc = pow(xt, pc.curveC);
+    float y = (xc / (xc + pc.curveK)) * pc.curveNormScale;
+    if (y > 0.96) {
+        float ex = y - 0.96;
+        y = 0.96 + 0.04 * (ex / (ex + 0.04));
+    }
+    return clamp(y, 0.0, 1.0);
+}
+
+float evalCurve(float x) {
+    if (x <= 0.0) return 0.0;
+    if (x >= 16.0) return evalCurveExact(x);
+    float idxF = log2(1.0 + 64.0 * x) * pc.curveInvLogMax;
+    int i0 = int(idxF);
+    if (i0 >= 1023) return curveLut[1023];
+    float f = idxF - float(i0);
+    return curveLut[i0] + f * (curveLut[i0 + 1] - curveLut[i0]);
+}
+
+vec3 sculptPhotographicColor(vec3 rgb, out float outSkinMask) {
+    float yLin = dot(kRecY, rgb);
+    outSkinMask = 0.0;
+    if (yLin <= 1e-6) return rgb;
+
+    vec3 lab = rec2020ToOklab(rgb);
+    float L = lab.x, a = lab.y, b = lab.z;
+    float c2 = a * a + b * b;
+    if (c2 < 1e-10) return rgb;
+    float C = sqrt(c2);
+    float invC = 1.0 / C;
+    float ua = a * invC, ub = b * invC;
+
+    float wSkin = fastHueWeight(ua, ub, 0.6372, 0.7707, 0.71)
+                * smoothstepF(C, 0.018, 0.052)
+                * (1.0 - smoothstepF(C, 0.135, 0.225))
+                * smoothstepF(yLin, 0.025, 0.095) * (1.0 - smoothstepF(yLin, 0.65, 1.45));
+    outSkinMask = wSkin;
+
+    float wYellowGreen = fastHueWeight(ua, ub, -0.6816,  0.7317, 0.88);
+    float wFoliage     = fastHueWeight(ua, ub, -0.7888,  0.6146, 0.68);
+    float wSkyBlue     = fastHueWeight(ua, ub, -0.3547, -0.9350, 0.58);
+    float wWarmWood    = fastHueWeight(ua, ub,  0.7109,  0.7033, 0.68);
+
+    float hueRot = 0.060 * wYellowGreen * smoothstepF(C, 0.055, 0.13);
+    if (hueRot > 1e-4) {
+        float cs = 1.0 - 0.5 * hueRot * hueRot;
+        float sn = hueRot;
+        float na = a * cs - b * sn;
+        float nb = a * sn + b * cs;
+        a = na; b = nb;
+    }
+
+    float midGate = smoothstepF(yLin, 0.015, 0.09) * (1.0 - smoothstepF(yLin, 0.75, 2.20));
+    float shadowDesat = 1.0 - 0.14 * (1.0 - smoothstepF(yLin, 0.004, 0.032));
+    float hiDesat = 1.0 - 0.18 * smoothstepF(yLin, 0.95, 3.20);
+    float chromaMul = (1.0 + (pc.midChromaBoost - 1.0) * midGate * (1.0 - 0.65 * wSkin))
+                    * shadowDesat * hiDesat;
+    chromaMul *= (1.0 - 0.07 * wYellowGreen * smoothstepF(C, 0.11, 0.22));
+    chromaMul *= (1.0 + 0.05 * wWarmWood * midGate * (1.0 - wSkin));
+    chromaMul *= (1.0 + 0.04 * wSkyBlue * midGate);
+
+    a *= chromaMul;
+    b *= chromaMul;
+
+    if (pc.warmBias > 1e-4) {
+        float warmGate = smoothstepF(yLin, 0.025, 0.14) * (1.0 - smoothstepF(yLin, 0.55, 1.35));
+        a += pc.warmBias * 0.22 * warmGate;
+        b += pc.warmBias * 0.55 * warmGate;
+    }
+
+    float cNew = length(vec2(a, b));
+    float densityZone = smoothstepF(yLin, 0.02, 0.12) * (1.0 - smoothstepF(yLin, 0.85, 2.40));
+    float hueDensityMul = 1.0 + 0.35 * wSkyBlue + 0.30 * wFoliage - 0.85 * wSkin;
+    float densityDrop = pc.colorDensity * hueDensityMul * densityZone * min(cNew * cNew * 12.0, 0.22);
+    L *= clamp(1.0 - densityDrop, 0.84, 1.0);
+
+    return softRolloffNegative(oklabToRec2020(vec3(L, a, b)));
+}
+
+bool compressSrgbGamut(inout vec3 rgb) {
+    float y = dot(kSrgbY, rgb);
+    if (y <= 0.0) { rgb = vec3(0.0); return false; }
+    if (y >= 1.0) { rgb = vec3(1.0); return false; }
+    vec3 d = rgb - vec3(y);
+    float invHi = 1.0 / max(1e-5, 1.0 - y);
+    float invLo = 1.0 / max(1e-5, y);
+    vec3 pPos = max(d, vec3(0.0)) * invHi;
+    vec3 pNeg = max(-d, vec3(0.0)) * invLo;
+    float pressure = max(max(max(pPos.r, pPos.g), pPos.b), max(max(pNeg.r, pNeg.g), pNeg.b));
+    bool compressed = (pressure > 0.82);
+    if (compressed) {
+        float excess = pressure - 0.82;
+        float mapped = 0.82 + 0.18 * (excess / (excess + 0.18));
+        float scale = mapped / pressure;
+        rgb = vec3(y) + scale * d;
+    }
+    rgb = clamp(rgb, vec3(0.0), vec3(1.0));
+    return compressed;
+}
+
+uint encodeSrgb8(float v) {
+    float c = clamp(v, 0.0, 1.0);
+    float s = (c <= 0.0031308) ? (12.92 * c) : (1.055 * pow(c, 1.0 / 2.4) - 0.055);
+    return uint(clamp(floor(255.0 * s + 0.5), 0.0, 255.0));
+}
+
+// 18x18 shared tile of scaled pre-tint luminance for exact 3x3 isotropic fine optical acutance (1.3 KiB)
+shared float sY[18][18];
+shared uint sStat[8];
+
+void main() {
+    uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+    if (tid < 8u) sStat[tid] = 0u;
+
+    if (pc.fineStrength > 1e-4) {
+        int baseX = int(gl_WorkGroupID.x) * 16 - 1;
+        int baseY = int(gl_WorkGroupID.y) * 16 - 1;
+        for (int k = int(tid); k < 18 * 18; k += 256) {
+            int sy = k / 18;
+            int sx = k - sy * 18;
+            int gx = clamp(baseX + sx, 0, pc.w - 1);
+            int gy = clamp(baseY + sy, 0, pc.h - 1);
+            int gIdx = gy * pc.w + gx;
+            vec3 raw = vec3(workR[gIdx], workG[gIdx], workB[gIdx]);
+            sY[sy][sx] = max(0.0, dot(kRecY, raw) * pc.combinedGlobalScale);
+        }
+    }
+    barrier();
+
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (x < pc.w && y < pc.h) {
+        int idx = y * pc.w + x;
+        vec3 rgb = vec3(workR[idx], workG[idx], workB[idx])
+                 * (pc.combinedGlobalScale * vec3(pc.wbTint0, pc.wbTint1, pc.wbTint2));
+        rgb = softRolloffNegative(rgb);
+        float yLin = dot(kRecY, rgb);
+
+        if (yLin <= 1e-7) {
+            atomicAdd(sStat[1], 1u);
+            atomicAdd(sStat[2], 1u);
+            atomicAdd(sStat[3], 1u);
+            atomicAdd(sStat[4], 1u);
+            rgbxOut[idx] = 0xFF000000u;
+        } else {
+            // A. Guided local illumination & halo-free medium optical local contrast
+            float deltaZ = 0.0;
+            if (pc.doGuided != 0) {
+                float fx = (float(x) + 0.5) * (float(pc.sw) / float(pc.w)) - 0.5;
+                float fy = (float(y) + 0.5) * (float(pc.sh) / float(pc.h)) - 0.5;
+                int ix0 = clamp(int(floor(fx)), 0, pc.sw - 1);
+                int ix1 = min(pc.sw - 1, ix0 + 1);
+                int iy0 = clamp(int(floor(fy)), 0, pc.sh - 1);
+                int iy1 = min(pc.sh - 1, iy0 + 1);
+                float wx = clamp(fx - float(ix0), 0.0, 1.0);
+                float wy = clamp(fy - float(iy0), 0.0, 1.0);
+                vec2 ab00 = abSub[iy0 * pc.sw + ix0];
+                vec2 ab10 = abSub[iy0 * pc.sw + ix1];
+                vec2 ab01 = abSub[iy1 * pc.sw + ix0];
+                vec2 ab11 = abSub[iy1 * pc.sw + ix1];
+                vec2 ab = mix(mix(ab00, ab10, wx), mix(ab01, ab11, wx), wy);
+
+                float zFull = log2(yLin + 0.002);
+                float baseZ = ab.x * zFull + ab.y;
+                float detailZ = zFull - baseZ;
+
+                if (pc.maxShadowLiftEv > 1e-4 && baseZ < kZMid) {
+                    float sW = smoothstepF(kZMid - baseZ, 0.0, 2.5)
+                             * (0.04 + 0.96 * smoothstepF(baseZ, pc.zBlack + 0.25, pc.zBlack + 2.35));
+                    deltaZ += pc.maxShadowLiftEv * sW;
+                }
+                if (pc.maxHlCompressEv > 1e-4 && baseZ > kZHlStart) {
+                    float hW = smoothstepF(baseZ, kZHlStart, kZHlFull);
+                    deltaZ -= pc.maxHlCompressEv * hW;
+                }
+                if (pc.medStrength > 1e-4) {
+                    float mGate = smoothstepF(yLin, 0.008, 0.045) * (1.0 - smoothstepF(yLin, 0.90, 2.40));
+                    deltaZ += pc.medStrength * mGate * clamp(detailZ, -0.55, 0.55);
+                }
+            }
+
+            // B. Isotropic 3x3 Gaussian fine optical acutance
+            float fineDetailZ = 0.0;
+            if (pc.fineStrength > 1e-4 && yLin > 0.010 && yLin < 1.35) {
+                int lx = int(gl_LocalInvocationID.x) + 1;
+                int ly = int(gl_LocalInvocationID.y) + 1;
+                float yAvg = (sY[ly - 1][lx - 1] + sY[ly - 1][lx + 1] + sY[ly + 1][lx - 1] + sY[ly + 1][lx + 1]
+                            + 2.0 * (sY[ly - 1][lx] + sY[ly + 1][lx] + sY[ly][lx - 1] + sY[ly][lx + 1])
+                            + 4.0 * yLin) * 0.0625;
+                float dFine = log2(yLin + 0.004) - log2(yAvg + 0.004);
+                float ad = abs(dFine);
+                if (ad > 0.014) {
+                    float excess = ad - 0.014;
+                    float mag = 0.24 * (excess / (excess + 0.24));
+                    fineDetailZ = (dFine >= 0.0 ? mag : -mag) * pc.fineStrength;
+                }
+            }
+
+            // C. Optional Classic gentle optical corner falloff
+            if (pc.cornerFalloffStops > 1e-4) {
+                float xn = ((float(x) + 0.5) / float(pc.w) - 0.5) * 2.0;
+                float yn = ((float(y) + 0.5) / float(pc.h) - 0.5) * 2.0;
+                float r2 = clamp((xn * xn + yn * yn) * 0.5, 0.0, 1.0);
+                deltaZ -= pc.cornerFalloffStops * smoothstepF(r2, 0.42, 1.0);
+            }
+
+            // D. Perceptual Oklab color-appearance sculpting
+            rgb *= exp2(deltaZ);
+            float skinMask = 0.0;
+            rgb = sculptPhotographicColor(rgb, skinMask);
+
+            if (abs(fineDetailZ) > 1e-4) {
+                rgb *= exp2(fineDetailZ * (1.0 - 0.84 * skinMask));
+            }
+
+            // E. Optional Classic ultra-fine organic luminance micro-grain
+            if (pc.grainAmp > 1e-4) {
+                float yCur = dot(kRecY, rgb);
+                if (yCur > 0.005 && yCur < 0.90) {
+                    float u1 = hash21(uint(x), uint(y), 11u);
+                    float u2 = hash21(uint(x), uint(y), 29u);
+                    float gNoise = (u1 + u2) - 1.0;
+                    float gGate = smoothstepF(yCur, 0.006, 0.045) * (1.0 - smoothstepF(yCur, 0.55, 0.90));
+                    rgb *= max(0.0, 1.0 + gNoise * pc.grainAmp * gGate);
+                }
+            }
+
+            // F. AgX-inspired Inset -> Per-channel Filmic Sigmoid -> Highlight-Gated Outset
+            vec3 inset = vec3(
+                0.855 * rgb.r + 0.115 * rgb.g + 0.030 * rgb.b,
+                0.065 * rgb.r + 0.875 * rgb.g + 0.060 * rgb.b,
+                0.025 * rgb.r + 0.105 * rgb.g + 0.870 * rgb.b
+            );
+            vec3 curved = vec3(evalCurve(inset.r), evalCurve(inset.g), evalCurve(inset.b));
+            vec3 outset = vec3(
+                 1.182010333 * curved.r - 0.151714420 * curved.g - 0.030295914 * curved.b,
+                -0.086190700 * curved.r + 1.163457022 * curved.g - 0.077266322 * curved.b,
+                -0.023563488 * curved.r - 0.136057617 * curved.g + 1.159621105 * curved.b
+            );
+            float peakCurved = max(curved.r, max(curved.g, curved.b));
+            float outMix = pc.outsetBlend * (1.0 - smoothstepF(peakCurved, 0.76, 0.99));
+            vec3 recOut = mix(curved, outset, outMix);
+
+            // G. Rec.2020 -> Linear sRGB -> Gamut Compression -> sRGB OETF
+            vec3 srgbLin = vec3(
+                 1.6604910 * recOut.r - 0.5876411 * recOut.g - 0.0728499 * recOut.b,
+                -0.1245505 * recOut.r + 1.1328999 * recOut.g - 0.0083494 * recOut.b,
+                -0.0181508 * recOut.r - 0.1005789 * recOut.g + 1.1187297 * recOut.b
+            );
+            if (compressSrgbGamut(srgbLin)) atomicAdd(sStat[0], 1u);
+
+            uint r8 = encodeSrgb8(srgbLin.r);
+            uint g8 = encodeSrgb8(srgbLin.g);
+            uint b8 = encodeSrgb8(srgbLin.b);
+            if (r8 == 0u) atomicAdd(sStat[2], 1u); else if (r8 == 255u) atomicAdd(sStat[5], 1u);
+            if (g8 == 0u) atomicAdd(sStat[3], 1u); else if (g8 == 255u) atomicAdd(sStat[6], 1u);
+            if (b8 == 0u) atomicAdd(sStat[4], 1u); else if (b8 == 255u) atomicAdd(sStat[7], 1u);
+
+            rgbxOut[idx] = r8 | (g8 << 8u) | (b8 << 16u) | 0xFF000000u;
+        }
+    }
+
+    barrier();
+    if (tid < 8u && sStat[tid] > 0u) atomicAdd(outStats[tid], sStat[tid]);
+}

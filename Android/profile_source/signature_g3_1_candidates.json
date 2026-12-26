@@ -1,0 +1,98 @@
+{
+  "version": "PureRAW-Signature-G3.1",
+  "baseline_version": "PureRAW-Signature-G3.0",
+  "source": "PureRAW-decoder-v2-r2",
+  "residual": "identity",
+  "ev": 0.0,
+  "output": "sRGB D65 SDR",
+  "provenance": "Evidence-guided G3.1 refinement of G3.0 based on owner pilot feedback and 15-scene development audit. Preserves G3.0 baseline separately. Zero reserved captures accessed. Uncalibrated experimental hypotheses.",
+  "candidates": {
+    "Documentary": {
+      "name": "PureRAW Documentary (G3.1)",
+      "tone": {
+        "grey": 0.194,
+        "slope": 1.30,
+        "toe": 1.24,
+        "shoulder": 1.62,
+        "black_anchor": 0.0005
+      },
+      "hue_degrees": [0.0, -1.0, 0.5, -1.5, 2.5, 4.0, 2.0, 0.0, -1.5, -1.0, 0.5, 0.0],
+      "chroma_delta": [0.10, 0.14, 0.06, 0.04, 0.05, 0.10, 0.08, 0.04, 0.08, 0.08, 0.08, 0.08],
+      "density_stops": [0.14, 0.12, -0.02, 0.05, 0.14, 0.20, 0.15, 0.10, 0.16, 0.15, 0.12, 0.12],
+      "shadow_fade": 0.08,
+      "highlight_fade": 0.16,
+      "knee": 0.89,
+      "vignette_stops": 0.0,
+      "microcontrast": {
+        "amount": 0.14,
+        "sigma_lo": 2.0,
+        "sigma_hi": 18.0
+      },
+      "split_tone": {
+        "shadow_a": 0.0,
+        "shadow_b": 0.0,
+        "highlight_a": 0.0,
+        "highlight_b": 0.0
+      },
+      "refinement_summary": "Preserves G3.0 preferred greens and natural skin hue/chroma verbatim; lifts midtone presence (grey 0.186->0.194, slope 1.24->1.30) and eases deep shadow sink (toe 1.32->1.24, black_anchor 0.0012->0.0005) to improve portrait presence (#08) and dark-interior legibility (#04)."
+    },
+    "Classic": {
+      "name": "PureRAW Classic (G3.1)",
+      "tone": {
+        "grey": 0.191,
+        "slope": 1.44,
+        "toe": 1.35,
+        "shoulder": 1.54,
+        "black_anchor": 0.0009
+      },
+      "hue_degrees": [-2.0, -2.0, 1.0, -2.5, 3.5, 5.5, 2.5, 0.5, 2.5, 2.5, -1.5, -2.0],
+      "chroma_delta": [0.24, 0.24, 0.10, 0.10, 0.14, 0.22, 0.18, 0.14, 0.22, 0.20, 0.22, 0.22],
+      "density_stops": [0.32, 0.24, -0.04, 0.12, 0.28, 0.38, 0.32, 0.26, 0.38, 0.34, 0.30, 0.28],
+      "shadow_fade": 0.14,
+      "highlight_fade": 0.20,
+      "knee": 0.86,
+      "vignette_stops": 0.16,
+      "microcontrast": {
+        "amount": 0.22,
+        "sigma_lo": 2.0,
+        "sigma_hi": 18.0
+      },
+      "split_tone": {
+        "shadow_a": 0.0,
+        "shadow_b": 0.0,
+        "highlight_a": 0.0,
+        "highlight_b": 0.0
+      },
+      "refinement_summary": "Resolves G3.0 Classic excessive darkness & #04 shadow blocking (grey 0.181->0.191, toe 1.46->1.35, black_anchor 0.0020->0.0009, vignette 0.22->0.16), removes ruddy red-to-skin bleed (sector 1 hue -4.5->-2.0, skin density +0.05->-0.04), and brings greens closer to natural botanical richness without cool blue-dark shift."
+    },
+    "Character": {
+      "name": "PureRAW Character (G3.1)",
+      "tone": {
+        "grey": 0.194,
+        "slope": 1.22,
+        "toe": 1.18,
+        "shoulder": 0.96,
+        "black_anchor": 0.0004
+      },
+      "hue_degrees": [4.0, 5.0, 2.0, -5.0, -9.5, -10.5, -6.0, -2.5, -5.5, -4.5, 2.5, 4.0],
+      "chroma_delta": [0.14, 0.22, 0.18, 0.12, -0.10, -0.15, -0.14, -0.18, -0.18, -0.12, 0.04, 0.06],
+      "density_stops": [0.18, 0.06, -0.09, -0.05, 0.20, 0.28, 0.22, 0.18, 0.22, 0.18, 0.12, 0.14],
+      "shadow_fade": 0.18,
+      "highlight_fade": 0.14,
+      "knee": 0.90,
+      "vignette_stops": 0.28,
+      "microcontrast": {
+        "amount": 0.18,
+        "sigma_lo": 2.0,
+        "sigma_hi": 18.0
+      },
+      "split_tone": {
+        "shadow_a": -0.0007,
+        "shadow_b": -0.0024,
+        "highlight_a": 0.0005,
+        "highlight_b": 0.0018
+      },
+      "refinement_summary": "Preserves preferred warm luminous skin (sector 2 hue +2.0, chroma +0.18, density -0.09) and open creamy roll-off while halving split-tone wall tint, easing vignette (0.42->0.28) and softening extreme olive shift (-14.5->-10.5 deg) so neutral architecture never reads like a colour filter."
+    }
+  }
+}

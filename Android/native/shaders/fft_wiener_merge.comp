@@ -1,0 +1,461 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+struct ShiftGPU {
+    int dx;
+    int dy;
+    float subDx;
+    float subDy;
+};
+
+struct GainMapInfo {
+    int top, left, bottom, right;
+    int dy, dx, rows, cols;
+    float sy, sx, oy, ox;
+    int dataOffset, pad0, pad1, pad2;
+};
+
+layout(std430, binding = 0) readonly buffer RefBuf { float refLinear[]; };
+layout(std430, binding = 1) readonly buffer AltBuf { float altLinear[]; };
+layout(std430, binding = 2) readonly buffer ShiftBuf { ShiftGPU shifts[]; };
+layout(std430, binding = 3) buffer MergedAccBuf { float mergedAcc[]; };
+layout(std430, binding = 4) buffer WeightAccBuf { float weightAcc[]; };
+layout(std430, binding = 5) buffer HlAccBuf { float hlAcc[]; };
+layout(std430, binding = 6) buffer HlWeightBuf { float hlWeight[]; };
+layout(std430, binding = 7) buffer HlAlphaBuf { float hlAlpha[]; };
+// stats[0]=alignedTiles, [1]=rejectedTiles, [2]=hlRescued, [3]=shiftSum_x16,
+//      [4]=maxShift_x1000, [5]=keepSum_x512, [6]=keepCount, [7]=shiftCount
+layout(std430, binding = 8) buffer StatsBuf { uint stats[]; };
+layout(std430, binding = 9) readonly buffer GainMapMetaBuf { GainMapInfo gmaps[]; };
+layout(std430, binding = 10) readonly buffer GainMapDataBuf { float gdata[]; };
+// Per-tile accumulated Wiener keep (fixed-point x256 summed across 4 CFA planes)
+layout(std430, binding = 11) buffer TileKeepBuf { uint tileKeep[]; };
+
+layout(push_constant) uniform PC {
+    int fullW;
+    int ax0;
+    int ay0;
+    int w0;
+    int h0;
+    int cols;
+    int rows;
+    int passX;
+    int passY;
+    int isShortBracket;
+    float relGain;
+    float noiseS;
+    float noiseO;
+    int aw;
+    int ah;
+    int numGainMaps;
+} pc;
+
+const float kPi = 3.14159265358979323846;
+const int kBr[16] = int[16](0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15);
+const float kCos16[8] = float[8](
+    1.0, 0.92387953, 0.70710678, 0.38268343,
+    0.0, -0.38268343, -0.70710678, -0.92387953
+);
+const float kSin16[8] = float[8](
+    0.0, 0.38268343, 0.70710678, 0.92387953,
+    1.0, 0.92387953, 0.70710678, 0.38268343
+);
+
+shared float sRef[16][16];
+shared float sAlt[16][16];
+shared float sRedA[256];
+shared float sRedB[256];
+shared float sRedC[256];
+shared uint sRedU[256];
+shared vec2 sFRef[16][16];
+shared vec2 sFAlt[16][16];
+shared float sGTile;
+
+float evalGainMap(GainMapInfo gm, int y, int x) {
+    if (y < gm.top || x < gm.left || y >= gm.bottom || x >= gm.right) return 1.0;
+    if (((y - gm.top) % gm.dy) != 0 || ((x - gm.left) % gm.dx) != 0) return 1.0;
+    float ahF = float(gm.bottom - gm.top);
+    float awF = float(gm.right - gm.left);
+    float a = clamp(((float(y - gm.top) + 0.5) / ahF - gm.oy) / gm.sy, 0.0, float(gm.rows - 1));
+    float b = clamp(((float(x - gm.left) + 0.5) / awF - gm.ox) / gm.sx, 0.0, float(gm.cols - 1));
+    int i = int(a);
+    int j = int(b);
+    int i1 = min(i + 1, gm.rows - 1);
+    int j1 = min(j + 1, gm.cols - 1);
+    float fa = a - float(i);
+    float fb = b - float(j);
+    int base0 = gm.dataOffset + i * gm.cols;
+    int base1 = gm.dataOffset + i1 * gm.cols;
+    float topRow = mix(gdata[base0 + j], gdata[base0 + j1], fb);
+    float botRow = mix(gdata[base1 + j], gdata[base1 + j1], fb);
+    return mix(topRow, botRow, fa);
+}
+
+float win1D(int i) {
+    return 0.5 - 0.5 * cos(2.0 * kPi * (float(i) + 0.5) / 16.0);
+}
+
+float smoothstepF(float x, float a, float b) {
+    float t = clamp((x - a) / (b - a), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+vec2 cmul(vec2 a, vec2 b) {
+    return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+// Parallel 256-thread 16x16 2D Radix-2 FFT on sFRef & sFAlt simultaneously (forward)
+void fft2d16PairForward(int i, int j) {
+    // Row bit-reversal
+    vec2 rVal = sFRef[j][kBr[i]];
+    vec2 aVal = sFAlt[j][kBr[i]];
+    barrier();
+    sFRef[j][i] = rVal;
+    sFAlt[j][i] = aVal;
+    barrier();
+
+    // Row 4 radix-2 stages (sgn = -1)
+    for (int s = 0; s < 4; s++) {
+        int halfLen = 1 << s;
+        int len = halfLen << 1;
+        int block = i & ~(len - 1);
+        int k = i & (halfLen - 1);
+        bool isUpper = (i & halfLen) == 0;
+        int twIdx = k << (3 - s);
+        vec2 w = vec2(kCos16[twIdx], -kSin16[twIdx]);
+        int p0 = block + k;
+        int p1 = p0 + halfLen;
+
+        vec2 ur = sFRef[j][p0];
+        vec2 vr = cmul(sFRef[j][p1], w);
+        vec2 ua = sFAlt[j][p0];
+        vec2 va = cmul(sFAlt[j][p1], w);
+        barrier();
+        sFRef[j][i] = isUpper ? (ur + vr) : (ur - vr);
+        sFAlt[j][i] = isUpper ? (ua + va) : (ua - va);
+        barrier();
+    }
+
+    // Col bit-reversal
+    rVal = sFRef[kBr[j]][i];
+    aVal = sFAlt[kBr[j]][i];
+    barrier();
+    sFRef[j][i] = rVal;
+    sFAlt[j][i] = aVal;
+    barrier();
+
+    // Col 4 radix-2 stages (sgn = -1)
+    for (int s = 0; s < 4; s++) {
+        int halfLen = 1 << s;
+        int len = halfLen << 1;
+        int block = j & ~(len - 1);
+        int k = j & (halfLen - 1);
+        bool isUpper = (j & halfLen) == 0;
+        int twIdx = k << (3 - s);
+        vec2 w = vec2(kCos16[twIdx], -kSin16[twIdx]);
+        int p0 = block + k;
+        int p1 = p0 + halfLen;
+
+        vec2 ur = sFRef[p0][i];
+        vec2 vr = cmul(sFRef[p1][i], w);
+        vec2 ua = sFAlt[p0][i];
+        vec2 va = cmul(sFAlt[p1][i], w);
+        barrier();
+        sFRef[j][i] = isUpper ? (ur + vr) : (ur - vr);
+        sFAlt[j][i] = isUpper ? (ua + va) : (ua - va);
+        barrier();
+    }
+}
+
+// Parallel 256-thread 16x16 2D Radix-2 Inverse FFT on sFRef (normalized by 1/256)
+void fft2d16Inverse(int i, int j) {
+    // Row bit-reversal
+    vec2 v = sFRef[j][kBr[i]];
+    barrier();
+    sFRef[j][i] = v;
+    barrier();
+
+    // Row 4 radix-2 stages (sgn = +1)
+    for (int s = 0; s < 4; s++) {
+        int halfLen = 1 << s;
+        int len = halfLen << 1;
+        int block = i & ~(len - 1);
+        int k = i & (halfLen - 1);
+        bool isUpper = (i & halfLen) == 0;
+        int twIdx = k << (3 - s);
+        vec2 w = vec2(kCos16[twIdx], kSin16[twIdx]);
+        int p0 = block + k;
+        int p1 = p0 + halfLen;
+
+        vec2 u = sFRef[j][p0];
+        vec2 t = cmul(sFRef[j][p1], w);
+        barrier();
+        sFRef[j][i] = isUpper ? (u + t) : (u - t);
+        barrier();
+    }
+
+    // Col bit-reversal
+    v = sFRef[kBr[j]][i];
+    barrier();
+    sFRef[j][i] = v;
+    barrier();
+
+    // Col 4 radix-2 stages (sgn = +1)
+    for (int s = 0; s < 4; s++) {
+        int halfLen = 1 << s;
+        int len = halfLen << 1;
+        int block = j & ~(len - 1);
+        int k = j & (halfLen - 1);
+        bool isUpper = (j & halfLen) == 0;
+        int twIdx = k << (3 - s);
+        vec2 w = vec2(kCos16[twIdx], kSin16[twIdx]);
+        int p0 = block + k;
+        int p1 = p0 + halfLen;
+
+        vec2 u = sFRef[p0][i];
+        vec2 t = cmul(sFRef[p1][i], w);
+        barrier();
+        sFRef[j][i] = isUpper ? (u + t) : (u - t);
+        barrier();
+    }
+    sFRef[j][i] *= (1.0 / 256.0);
+    barrier();
+}
+
+void main() {
+    int tx = int(gl_WorkGroupID.x) * 2 + pc.passX;
+    int ty = int(gl_WorkGroupID.y) * 2 + pc.passY;
+    int ch = int(gl_WorkGroupID.z);
+    if (tx >= pc.cols || ty >= pc.rows || ch >= 4) return;
+
+    int i = int(gl_LocalInvocationID.x);
+    int j = int(gl_LocalInvocationID.y);
+    int lid = j * 16 + i;
+
+    int bx0 = min(tx * 8, max(0, pc.w0 - 16));
+    int by0 = min(ty * 8, max(0, pc.h0 - 16));
+    int cy = ch >> 1;
+    int cx = ch & 1;
+
+    ShiftGPU sh = shifts[ty * pc.cols + tx];
+    float fAx0 = float(bx0) + sh.subDx;
+    float fAy0 = float(by0) + sh.subDy;
+    int ix0 = int(floor(fAx0));
+    int iy0 = int(floor(fAy0));
+    float fx = fAx0 - float(ix0);
+    float fy = fAy0 - float(iy0);
+    float fx2 = fx * fx;
+    float fx3 = fx2 * fx;
+    float fy2 = fy * fy;
+    float fy3 = fy2 * fy;
+    vec4 wx = vec4(
+        -0.5 * fx3 + fx2 - 0.5 * fx,
+         1.5 * fx3 - 2.5 * fx2 + 1.0,
+        -1.5 * fx3 + 2.0 * fx2 + 0.5 * fx,
+         0.5 * fx3 - 0.5 * fx2
+    );
+    vec4 wy = vec4(
+        -0.5 * fy3 + fy2 - 0.5 * fy,
+         1.5 * fy3 - 2.5 * fy2 + 1.0,
+        -1.5 * fy3 + 2.0 * fy2 + 0.5 * fy,
+         0.5 * fy3 - 0.5 * fy2
+    );
+
+    if (lid == 0 && ch == 0) {
+        float mag = length(vec2(sh.subDx * 2.0, sh.subDy * 2.0));
+        atomicAdd(stats[3], uint(mag * 16.0 + 0.5));
+        atomicMax(stats[4], uint(mag * 1000.0 + 0.5));
+        atomicAdd(stats[7], 1u);
+    }
+
+    int fyPx = pc.ay0 + (by0 + j) * 2 + cy;
+    int fxPx = pc.ax0 + (bx0 + i) * 2 + cx;
+    int outIdx = fyPx * pc.fullW + fxPx;
+    float rv = refLinear[outIdx];
+    sRef[j][i] = rv;
+    barrier();
+
+    bool inBounds = (ix0 >= 0 && iy0 >= 0 && ix0 + 16 < pc.w0 && iy0 + 16 < pc.h0);
+    float wTile = win1D(j) * win1D(i);
+
+    if (!inBounds) {
+        if (lid == 0) atomicAdd(stats[1], 1u);
+        if (pc.isShortBracket == 0) {
+            mergedAcc[outIdx] += wTile * rv;
+            weightAcc[outIdx] += wTile;
+        }
+        return;
+    }
+
+    // Compute gradient energy & subpixel soft-clamped same-CFA 4x4 Catmull-Rom cubic alt sample
+    float grad = 0.0;
+    if (i > 0) { float dxv = rv - sRef[j][i - 1]; grad += dxv * dxv; }
+    if (j > 0) { float dyv = rv - sRef[j - 1][i]; grad += dyv * dyv; }
+
+    int byBase = iy0 + j;
+    int bxBase = ix0 + i;
+    int yRow0 = (pc.ay0 + clamp(byBase - 1, 0, pc.h0 - 1) * 2 + cy) * pc.fullW;
+    int yRow1 = (pc.ay0 + clamp(byBase,     0, pc.h0 - 1) * 2 + cy) * pc.fullW;
+    int yRow2 = (pc.ay0 + clamp(byBase + 1, 0, pc.h0 - 1) * 2 + cy) * pc.fullW;
+    int yRow3 = (pc.ay0 + clamp(byBase + 2, 0, pc.h0 - 1) * 2 + cy) * pc.fullW;
+    int xCol0 = pc.ax0 + clamp(bxBase - 1, 0, pc.w0 - 1) * 2 + cx;
+    int xCol1 = pc.ax0 + clamp(bxBase,     0, pc.w0 - 1) * 2 + cx;
+    int xCol2 = pc.ax0 + clamp(bxBase + 1, 0, pc.w0 - 1) * 2 + cx;
+    int xCol3 = pc.ax0 + clamp(bxBase + 2, 0, pc.w0 - 1) * 2 + cx;
+
+    float s00 = altLinear[yRow1 + xCol1];
+    float s10 = altLinear[yRow1 + xCol2];
+    float s01 = altLinear[yRow2 + xCol1];
+    float s11 = altLinear[yRow2 + xCol2];
+    float lo2 = min(min(s00, s10), min(s01, s11));
+    float hi2 = max(max(s00, s10), max(s01, s11));
+    float pad = 0.04 * (hi2 - lo2);
+
+    float r0 = wx.x * altLinear[yRow0 + xCol0] + wx.y * altLinear[yRow0 + xCol1]
+             + wx.z * altLinear[yRow0 + xCol2] + wx.w * altLinear[yRow0 + xCol3];
+    float r1 = wx.x * altLinear[yRow1 + xCol0] + wx.y * s00
+             + wx.z * s10                      + wx.w * altLinear[yRow1 + xCol3];
+    float r2 = wx.x * altLinear[yRow2 + xCol0] + wx.y * s01
+             + wx.z * s11                      + wx.w * altLinear[yRow2 + xCol3];
+    float r3 = wx.x * altLinear[yRow3 + xCol0] + wx.y * altLinear[yRow3 + xCol1]
+             + wx.z * altLinear[yRow3 + xCol2] + wx.w * altLinear[yRow3 + xCol3];
+    if (lid == 0) {
+        float gProd = 1.0;
+        if (pc.numGainMaps > 0) {
+            int gmY = min(pc.ah - 1, (by0 + 8) * 2 + cy);
+            int gmX = min(pc.aw - 1, (bx0 + 8) * 2 + cx);
+            for (int m = 0; m < pc.numGainMaps; m++) {
+                gProd *= evalGainMap(gmaps[m], gmY, gmX);
+            }
+            gProd = max(1.0, gProd);
+        }
+        sGTile = gProd;
+    }
+    barrier();
+    float gTile = sGTile;
+    float invGTile = 1.0 / gTile;
+
+    float rawAlt = clamp(wy.x * r0 + wy.y * r1 + wy.z * r2 + wy.w * r3, lo2 - pad, hi2 + pad);
+    float scaledAlt = rawAlt * pc.relGain;
+    float rvSens = rv * invGTile;
+    float altSens = rawAlt * invGTile;
+
+    float myMsd = 0.0;
+    uint myMsdCnt = 0u;
+    float myAlt = rv;
+    float myHlAlpha = 0.0;
+
+    if (pc.isShortBracket != 0) {
+        if (rvSens >= 0.85 && altSens < 0.96) {
+            myHlAlpha = smoothstepF(rvSens, 0.85, 0.96);
+            myAlt = scaledAlt;
+        }
+        if (rvSens < 0.94 && altSens < 0.95) {
+            float d = rv - scaledAlt;
+            myMsd = d * d;
+            myMsdCnt = 1u;
+        }
+    } else if (altSens >= 0.985 && rvSens < 0.95) {
+        myAlt = rv;
+    } else {
+        myAlt = scaledAlt;
+        float d = rv - scaledAlt;
+        myMsd = d * d;
+        myMsdCnt = 1u;
+    }
+    sAlt[j][i] = myAlt;
+
+    // Parallel reductions for meanRef, gradSq, msd, msdCount
+    sRedA[lid] = rv;
+    sRedB[lid] = grad;
+    sRedC[lid] = myMsd;
+    sRedU[lid] = myMsdCnt;
+    barrier();
+
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (lid < stride) {
+            sRedA[lid] += sRedA[lid + stride];
+            sRedB[lid] += sRedB[lid + stride];
+            sRedC[lid] += sRedC[lid + stride];
+            sRedU[lid] += sRedU[lid + stride];
+        }
+        barrier();
+    }
+
+    float meanRef = sRedA[0] * (1.0 / 256.0);
+    float tileGradSq = sRedB[0] * (1.0 / 480.0);
+    float meanSqDiff = (sRedU[0] > 0u) ? (sRedC[0] / float(sRedU[0])) : 0.0;
+
+    float varPx = max(1e-7, (gTile * pc.noiseS) * max(meanRef, 0.0) + (gTile * gTile * pc.noiseO));
+    float expectedMsd = varPx * (1.0 + pc.relGain * pc.relGain) + 0.045 * tileGradSq;
+
+    // Spatial outlier / local-motion rejection gate (> 4.5 sigma -> reject tile, zero ghosting)
+    if (meanSqDiff > 20.25 * expectedMsd) {
+        if (lid == 0) atomicAdd(stats[1], 1u);
+        if (pc.isShortBracket == 0) {
+            mergedAcc[outIdx] += wTile * rv;
+            weightAcc[outIdx] += wTile;
+        }
+        return;
+    }
+
+    if (lid == 0) atomicAdd(stats[0], 1u);
+
+    if (pc.isShortBracket != 0) {
+        uint hlFlag = (myHlAlpha > 1e-4) ? 1u : 0u;
+        if (hlFlag != 0u) {
+            hlAcc[outIdx] += wTile * myHlAlpha * myAlt;
+            hlWeight[outIdx] += wTile * myHlAlpha;
+            hlAlpha[outIdx] = max(hlAlpha[outIdx], myHlAlpha);
+        }
+        sRedU[lid] = hlFlag;
+        barrier();
+        for (int stride = 128; stride > 0; stride >>= 1) {
+            if (lid < stride) sRedU[lid] += sRedU[lid + stride];
+            barrier();
+        }
+        if (lid == 0 && sRedU[0] > 0u) atomicAdd(stats[2], sRedU[0]);
+        return;
+    }
+
+    // Base frame accepted: 2D raised-cosine window + 16x16 2D FFT + Wiener shrinkage + IFFT
+    sFRef[j][i] = vec2(rv * wTile, 0.0);
+    sFAlt[j][i] = vec2(sAlt[j][i] * wTile, 0.0);
+    barrier();
+
+    fft2d16PairForward(i, j);
+
+    float gainNoiseScale = 0.5 * (1.0 + pc.relGain * pc.relGain);
+    float cSigma2Base = 2.0 * 8.0 * varPx * gainNoiseScale * 36.0;
+    float lowIsoBias = 1.0 - smoothstepF(varPx, 2.0e-5, 1.5e-4);
+    int fu = (i <= 8) ? i : (16 - i);
+    int fv = (j <= 8) ? j : (16 - j);
+    float r2Norm = float(fu * fu + fv * fv) * (1.0 / 128.0);
+    float cSigma2 = cSigma2Base * (1.0 - 0.72 * lowIsoBias * r2Norm);
+    vec2 fR = sFRef[j][i];
+    vec2 fA = sFAlt[j][i];
+    vec2 diff = fR - fA;
+    float d2 = dot(diff, diff);
+    float A = d2 / (d2 + cSigma2 + 1e-12);
+    sFRef[j][i] = fA + A * diff;
+
+    // Reduce tile Wiener keep metric (1 - A)
+    sRedA[lid] = 1.0 - A;
+    barrier();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (lid < stride) sRedA[lid] += sRedA[lid + stride];
+        barrier();
+    }
+    if (lid == 0) {
+        float meanKeep = sRedA[0] * (1.0 / 256.0);
+        atomicAdd(stats[5], uint(meanKeep * 512.0 + 0.5));
+        atomicAdd(stats[6], 1u);
+        atomicAdd(tileKeep[ty * pc.cols + tx], uint(meanKeep * 256.0 + 0.5));
+    }
+
+    fft2d16Inverse(i, j);
+
+    // Overlap-add into lock-free checkerboard accumulators
+    mergedAcc[outIdx] += sFRef[j][i].x;
+    weightAcc[outIdx] += wTile;
+}

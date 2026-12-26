@@ -1,0 +1,290 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// PureRAW V0.12 GPU-Resident G7 Scene, Subject & Dual-Illuminant Analysis Shader
+// Exact numerical mirror of g7_render.h Stages 2A, 2B, and 3A operating directly on
+// GPU-resident planar Linear Rec.2020 (workR, workG, workB):
+//   - passMode 0: Global & center-weighted 512-bin log2(Y) histograms + sky/subject confidence priors
+//   - passMode 1: 1/4-res box-averaged log2(meanY + 0.002) zSub for Fast Guided Filter
+//   - passMode 2: Strided Gray-Pixel near-neutral (a, b) + 1st-order chromatic Grey-Edge sums
+layout(std430, binding = 0) readonly buffer WorkRBuf  { float workR[]; };
+layout(std430, binding = 1) readonly buffer WorkGBuf  { float workG[]; };
+layout(std430, binding = 2) readonly buffer WorkBBuf  { float workB[]; };
+layout(std430, binding = 3) buffer StatsBuf           { uint stats[]; };  // 1040 uints
+layout(std430, binding = 4) writeonly buffer ZSubBuf  { float zSub[]; };
+layout(std430, binding = 5) writeonly buffer NeutBuf  { vec2 neutAB[]; };
+
+layout(push_constant) uniform PC {
+    int w;
+    int h;
+    int sw;
+    int sh;
+    int stride;
+    int wbStride;
+    int maxNeut;
+    int passMode;
+    float scale;
+    int faceCount;
+    int pad0;
+    int pad1;
+    vec4 faceBoxes[4]; // normalized [x0, y0, x1, y1] in oriented output space
+} pc;
+
+vec3 readBox2x2(int bx, int by) {
+    int bx1 = min(pc.w - 1, bx + 1);
+    int by1 = min(pc.h - 1, by + 1);
+    int i00 = by * pc.w + bx;
+    int i10 = by * pc.w + bx1;
+    int i01 = by1 * pc.w + bx;
+    int i11 = by1 * pc.w + bx1;
+    vec3 sum = vec3(workR[i00], workG[i00], workB[i00])
+             + vec3(workR[i10], workG[i10], workB[i10])
+             + vec3(workR[i01], workG[i01], workB[i01])
+             + vec3(workR[i11], workG[i11], workB[i11]);
+    return sum * (0.25 * pc.scale);
+}
+
+const vec3 kRecY = vec3(0.26270021, 0.67799807, 0.05930172);
+
+float smoothstepF(float x, float a, float b) {
+    float t = clamp((x - a) / (b - a), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+vec3 softRolloffNegative(vec3 c) {
+    float minC = min(c.r, min(c.g, c.b));
+    if (minC >= 0.0) return c;
+    float y = dot(kRecY, c);
+    if (y <= 0.0) return vec3(0.0);
+    float deficit = -minC;
+    float targetMin = y * (deficit / (deficit + y)) * 0.18;
+    float s = (y - targetMin) / (y + deficit);
+    return max(vec3(0.0), vec3(y) + s * (c - vec3(y)));
+}
+
+vec3 rec2020ToOklab(vec3 rgbIn) {
+    vec3 c = softRolloffNegative(rgbIn);
+    float l = 0.616755787 * c.r + 0.360198399 * c.g + 0.023045813 * c.b;
+    float m = 0.265133064 * c.r + 0.635839364 * c.g + 0.099027572 * c.b;
+    float s = 0.100102634 * c.r + 0.203906519 * c.g + 0.695990846 * c.b;
+    float l_ = pow(max(0.0, l), 1.0 / 3.0);
+    float m_ = pow(max(0.0, m), 1.0 / 3.0);
+    float s_ = pow(max(0.0, s), 1.0 / 3.0);
+    return vec3(
+        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    );
+}
+
+float fastHueWeight(float ua, float ub, float ca, float cb, float cosThresh) {
+    float d = ua * ca + ub * cb;
+    if (d <= cosThresh) return 0.0;
+    float t = (d - cosThresh) / (1.0 - cosThresh);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+shared uint sHist[512];
+shared uint sCenterHist[512];
+shared uint sCnt[14]; // maps to stats[1024..1037]
+
+void main() {
+    uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+
+    if (pc.passMode == 0) {
+        sHist[tid] = 0u;
+        sHist[tid + 256u] = 0u;
+        sCenterHist[tid] = 0u;
+        sCenterHist[tid + 256u] = 0u;
+        if (tid < 14u) sCnt[tid] = 0u;
+        barrier();
+
+        int x = int(gl_GlobalInvocationID.x) * pc.stride;
+        int y = int(gl_GlobalInvocationID.y) * pc.stride;
+        if (x < pc.w && y < pc.h) {
+            int idx = y * pc.w + x;
+            vec3 rgb = vec3(workR[idx], workG[idx], workB[idx]) * pc.scale;
+            float yLin = dot(kRecY, rgb);
+            if (yLin > 1.0) atomicAdd(sCnt[1], 1u);
+            if (yLin > 0.52) atomicAdd(sCnt[2], 1u);
+            float z = log2(max(yLin, 1.5258789e-5));
+            int b = clamp(int((z - (-16.0)) * (511.0 / 20.0) + 0.5), 0, 511);
+            atomicAdd(sHist[b], 1u);
+            atomicAdd(sCnt[0], 1u);
+
+            float yFrac = (float(y) + 0.5) / float(pc.h);
+            float ny = (yFrac - 0.5) * 2.0;
+            float wy = max(0.0, 1.0 - ny * ny);
+            float nx = ((float(x) + 0.5) / float(pc.w) - 0.5) * 2.0;
+            float wC = wy * max(0.0, 1.0 - nx * nx);
+            if (wC > 0.05) {
+                uint wFix = uint(wC * 512.0 + 0.5);
+                atomicAdd(sCenterHist[b], wFix);
+                atomicAdd(sCnt[3], wFix);
+            }
+
+            float zShift = clamp(z + 16.0, 0.0, 22.0);
+            if (yFrac < 0.48) {
+                atomicAdd(sCnt[6], 1u); // upperSamples -> stats[1030]
+                if (yLin > 0.30) {
+                    vec3 lab = rec2020ToOklab(rgb);
+                    float C = length(vec2(lab.y, lab.z));
+                    bool skyLike = (C < 0.038) || (lab.z < 0.010 && lab.y < 0.025 && C < 0.16);
+                    if (skyLike) {
+                        float wSky = smoothstepF(yLin, 0.30, 0.55);
+                        atomicAdd(sCnt[7], uint(wSky * 256.0 + 0.5));          // stats[1031]
+                        atomicAdd(sCnt[8], uint(wSky * zShift * 32.0 + 0.5));  // stats[1032]
+                    }
+                }
+            }
+
+            if (pc.faceCount > 0) {
+                if (yLin > 0.010 && yLin < 1.20) {
+                    float xFrac = (float(x) + 0.5) / float(pc.w);
+                    float bestFw = 0.0;
+                    int nF = min(pc.faceCount, 4);
+                    for (int fi = 0; fi < nF; fi++) {
+                        vec4 fb = pc.faceBoxes[fi];
+                        if (xFrac >= fb.x && xFrac <= fb.z && yFrac >= fb.y && yFrac <= fb.w) {
+                            float cx = 0.5 * (fb.x + fb.z);
+                            float cy = 0.5 * (fb.y + fb.w);
+                            float rx = max(1e-4, 0.5 * (fb.z - fb.x));
+                            float ry = max(1e-4, 0.5 * (fb.w - fb.y));
+                            float dxn = (xFrac - cx) / rx;
+                            float dyn = (yFrac - cy) / ry;
+                            float fw = clamp(1.15 - 0.55 * (dxn * dxn + dyn * dyn), 0.25, 1.0);
+                            bestFw = max(bestFw, fw);
+                        }
+                    }
+                    if (bestFw > 0.05) {
+                        atomicAdd(sCnt[9],  uint(bestFw * 256.0 + 0.5));
+                        atomicAdd(sCnt[10], uint(bestFw * zShift * 32.0 + 0.5));
+                    }
+                }
+            } else if (wC > 0.24 && yLin > 0.015 && yLin < 0.85) {
+                vec3 lab = rec2020ToOklab(rgb);
+                float C = length(vec2(lab.y, lab.z));
+                if (C > 0.022 && C < 0.145) {
+                    float invC = 1.0 / C;
+                    float wSkin = fastHueWeight(lab.y * invC, lab.z * invC, 0.6691, 0.7431, 0.91)
+                                * smoothstepF(C, 0.022, 0.048)
+                                * (1.0 - smoothstepF(C, 0.105, 0.145));
+                    if (wSkin > 0.05) {
+                        float ws = wC * wSkin;
+                        atomicAdd(sCnt[9],  uint(ws * 256.0 + 0.5));          // stats[1033]
+                        atomicAdd(sCnt[10], uint(ws * zShift * 32.0 + 0.5));  // stats[1034]
+                    }
+                }
+            }
+        }
+        barrier();
+
+        uint h0 = sHist[tid];
+        if (h0 > 0u) atomicAdd(stats[tid], h0);
+        uint h1 = sHist[tid + 256u];
+        if (h1 > 0u) atomicAdd(stats[tid + 256u], h1);
+        uint ch0 = sCenterHist[tid];
+        if (ch0 > 0u) atomicAdd(stats[512u + tid], ch0);
+        uint ch1 = sCenterHist[tid + 256u];
+        if (ch1 > 0u) atomicAdd(stats[512u + tid + 256u], ch1);
+        if (tid < 11u && sCnt[tid] > 0u) atomicAdd(stats[1024u + tid], sCnt[tid]);
+        return;
+    }
+
+    if (pc.passMode == 1) {
+        int sx = int(gl_GlobalInvocationID.x);
+        int sy = int(gl_GlobalInvocationID.y);
+        if (sx >= pc.sw || sy >= pc.sh) return;
+
+        int yBase = min(pc.h - 1, sy * 4);
+        int yEnd = min(pc.h, yBase + 4);
+        int xBase = min(pc.w - 1, sx * 4);
+        int xEnd = min(pc.w, xBase + 4);
+        float sumY = 0.0;
+        int cnt = 0;
+        for (int yy = yBase; yy < yEnd; yy++) {
+            int rowOff = yy * pc.w;
+            for (int xx = xBase; xx < xEnd; xx++) {
+                int idx = rowOff + xx;
+                vec3 rgb = vec3(workR[idx], workG[idx], workB[idx]);
+                sumY += max(0.0, dot(kRecY, rgb)) * pc.scale;
+                cnt++;
+            }
+        }
+        float meanY = (cnt > 0) ? (sumY / float(cnt)) : 0.0;
+        zSub[sy * pc.sw + sx] = log2(meanY + 0.002);
+        return;
+    }
+
+    // passMode == 2: Dual-Estimator Gray-Pixel + Noise-Free Coherent-Sign Grey-Edge (2x2 box-smoothed)
+    if (tid < 4u) sCnt[tid] = 0u; // [0]=validY, [1]=edgeW*256, [2]=edgeA*1024, [3]=edgeB*1024
+    barrier();
+
+    int x = int(gl_GlobalInvocationID.x) * pc.wbStride;
+    int y = int(gl_GlobalInvocationID.y) * pc.wbStride;
+    if (x < pc.w && y < pc.h) {
+        vec3 rgb = readBox2x2(x, y);
+        float yLin = dot(kRecY, rgb);
+        if (yLin >= 0.07 && yLin <= 0.90) {
+            atomicAdd(sCnt[0], 1u);
+            vec3 lab = rec2020ToOklab(rgb);
+            if (lab.y * lab.y + lab.z * lab.z < 0.045 * 0.045) {
+                uint slot = atomicAdd(stats[1029], 1u);
+                if (slot < uint(pc.maxNeut)) {
+                    neutAB[slot] = vec2(lab.y, lab.z);
+                }
+            }
+        }
+        if (yLin >= 0.04 && yLin <= 0.92) {
+            if ((x + pc.wbStride) < pc.w) {
+                vec3 rgbR = readBox2x2(x + pc.wbStride, y);
+                float yR = dot(kRecY, rgbR);
+                if (yR >= 0.04 && yR <= 0.92) {
+                    vec3 d = rgbR - rgb;
+                    float dY = dot(kRecY, d);
+                    float adY = abs(dY);
+                    float relEdge = adY / max(0.05, 0.5 * (yLin + yR));
+                    if (adY >= 0.014 && adY <= 0.65 && relEdge >= 0.06) {
+                        vec3 ds = (dY >= 0.0) ? d : -d;
+                        if (ds.r > 0.004 && ds.g > 0.004 && ds.b > 0.004) {
+                            vec3 eLab = rec2020ToOklab(ds * (0.25 / adY));
+                            if (eLab.y * eLab.y + eLab.z * eLab.z < 0.075 * 0.075) {
+                                float ew = smoothstepF(relEdge, 0.06, 0.26);
+                                atomicAdd(sCnt[1], uint(ew * 256.0 + 0.5));
+                                atomicAdd(sCnt[2], uint(ew * (eLab.y + 0.5) * 1024.0 + 0.5));
+                                atomicAdd(sCnt[3], uint(ew * (eLab.z + 0.5) * 1024.0 + 0.5));
+                            }
+                        }
+                    }
+                }
+            }
+            if ((y + pc.wbStride) < pc.h) {
+                vec3 rgbD = readBox2x2(x, y + pc.wbStride);
+                float yD = dot(kRecY, rgbD);
+                if (yD >= 0.04 && yD <= 0.92) {
+                    vec3 d = rgbD - rgb;
+                    float dY = dot(kRecY, d);
+                    float adY = abs(dY);
+                    float relEdge = adY / max(0.05, 0.5 * (yLin + yD));
+                    if (adY >= 0.014 && adY <= 0.65 && relEdge >= 0.06) {
+                        vec3 ds = (dY >= 0.0) ? d : -d;
+                        if (ds.r > 0.004 && ds.g > 0.004 && ds.b > 0.004) {
+                            vec3 eLab = rec2020ToOklab(ds * (0.25 / adY));
+                            if (eLab.y * eLab.y + eLab.z * eLab.z < 0.075 * 0.075) {
+                                float ew = smoothstepF(relEdge, 0.06, 0.26);
+                                atomicAdd(sCnt[1], uint(ew * 256.0 + 0.5));
+                                atomicAdd(sCnt[2], uint(ew * (eLab.y + 0.5) * 1024.0 + 0.5));
+                                atomicAdd(sCnt[3], uint(ew * (eLab.z + 0.5) * 1024.0 + 0.5));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    barrier();
+    if (tid == 0u && sCnt[0] > 0u) atomicAdd(stats[1028], sCnt[0]);
+    if (tid == 1u && sCnt[1] > 0u) atomicAdd(stats[1035], sCnt[1]);
+    if (tid == 2u && sCnt[2] > 0u) atomicAdd(stats[1036], sCnt[2]);
+    if (tid == 3u && sCnt[3] > 0u) atomicAdd(stats[1037], sCnt[3]);
+}

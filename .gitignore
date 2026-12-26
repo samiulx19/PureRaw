@@ -5,6 +5,44 @@ DerivedData/
 .DS_Store
 *.ipa
 
+# Android build, toolchain, signing, and local machine configs
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+.env
+.env.*
+*.log
+*logcat*.txt
+*crash*.txt
+
+# Private captures, photographs, diagnostic archives, and personal datasets
+*.dng
+*.DNG
+*.jpg
+*.JPG
+*.jpeg
+*.JPEG
+*.heic
+*.HEIC
+*.webp
+*.WEBP
+!Android/app/src/test/resources/synthetic.jpg
+!Android/app/src/test/resources/fast_jpeg_dri.jpg
+PureRAW-*.zip
+*diagnostic*.zip
+capture.json
+render.json
+capabilities.json
+capture_diagnostics*.jsonl
+Android/samples/
+Android/out/
+Android/phase0/
+
 # PureRAW Lab Python environment, caches, and private photo datasets
 lab/.venv/
 **/__pycache__/
@@ -24,10 +62,6 @@ lab/workspace/recipes/*
 !lab/workspace/recipes/.gitkeep
 lab/workspace/notes/*
 !lab/workspace/notes/.gitkeep
-*.dng
-*.DNG
-*.heic
-*.HEIC
 
 # Private Phase 2A evidence, including JPEG-only observation copies
 /diagnostics/

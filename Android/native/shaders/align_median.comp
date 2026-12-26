@@ -1,0 +1,97 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct ShiftGPU {
+    int dx;
+    int dy;
+    float subDx;
+    float subDy;
+};
+
+layout(std430, binding = 0) buffer ShiftBuf { ShiftGPU shifts[]; };
+layout(std430, binding = 1) writeonly buffer MedianBuf { int medianXY[]; };
+
+layout(push_constant) uniform PC {
+    int count;
+    int doClamp;
+} pc;
+
+shared uint histX[256];
+shared uint histY[256];
+shared uint histDev[256];
+shared int sMedDx;
+shared int sMedDy;
+shared int sMaxDev;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    histX[tid] = 0u;
+    histY[tid] = 0u;
+    histDev[tid] = 0u;
+    barrier();
+
+    if (pc.count <= 0) {
+        if (tid == 0u) {
+            medianXY[0] = 0;
+            medianXY[1] = 0;
+        }
+        return;
+    }
+
+    for (int i = int(tid); i < pc.count; i += 256) {
+        int bx = clamp(shifts[i].dx + 128, 0, 255);
+        int by = clamp(shifts[i].dy + 128, 0, 255);
+        atomicAdd(histX[bx], 1u);
+        atomicAdd(histY[by], 1u);
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint mid = uint(pc.count / 2);
+        uint accX = 0u, accY = 0u;
+        int mx = 0, my = 0;
+        bool fx = false, fy = false;
+        for (int b = 0; b < 256; b++) {
+            accX += histX[b];
+            if (!fx && accX > mid) { mx = b - 128; fx = true; }
+            accY += histY[b];
+            if (!fy && accY > mid) { my = b - 128; fy = true; }
+        }
+        sMedDx = mx;
+        sMedDy = my;
+        medianXY[0] = mx;
+        medianXY[1] = my;
+    }
+    barrier();
+
+    if (pc.doClamp != 0 && pc.count >= 16) {
+        int medDx = sMedDx;
+        int medDy = sMedDy;
+        for (int i = int(tid); i < pc.count; i += 256) {
+            int dev = max(abs(shifts[i].dx - medDx), abs(shifts[i].dy - medDy));
+            atomicAdd(histDev[min(dev, 255)], 1u);
+        }
+        barrier();
+
+        if (tid == 0u) {
+            uint mid = uint(pc.count / 2);
+            uint acc = 0u;
+            int mad = 0;
+            for (int b = 0; b < 256; b++) {
+                acc += histDev[b];
+                if (acc > mid) { mad = b; break; }
+            }
+            sMaxDev = max(12, mad * 4 + 6);
+        }
+        barrier();
+
+        int maxDev = sMaxDev;
+        for (int i = int(tid); i < pc.count; i += 256) {
+            int dx = shifts[i].dx;
+            int dy = shifts[i].dy;
+            if (abs(dx - medDx) > maxDev || abs(dy - medDy) > maxDev) {
+                shifts[i] = ShiftGPU(medDx, medDy, float(medDx), float(medDy));
+            }
+        }
+    }
+}

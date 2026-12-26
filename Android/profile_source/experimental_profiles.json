@@ -1,0 +1,86 @@
+{
+  "schema": "PureRAW-engine-2.0-r1",
+  "calibration_status": "Uncalibrated experimental profiles. No measured camera or vendor-derived coefficients.",
+  "provenance": {
+    "constants": "Rec.2020, sRGB and Oklab use published definitions. Grey input 0.18 is a declared reference.",
+    "engineering": "Global luminance curve, neutral-ray gamut compression, no spatial adjustments by default. All profiles use scale 1 until an exposure anchor is supplied.",
+    "artistic": "Tone parameters, mono weights, lobes, fades and gamut knee are design hypotheses. Lobe centres are Oklab degrees [30,60,110,145,255]."
+  },
+  "profiles": {
+    "PureRAW Neutral": {
+      "mono": false,
+      "mono_weights": [
+        0.25,
+        0.68,
+        0.07
+      ],
+      "tone": {
+        "grey": 0.18,
+        "slope": 1.05,
+        "toe": 1.15,
+        "shoulder": 1.55
+      },
+      "sat": 1,
+      "lobes": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "shadow_fade": 0.1,
+      "highlight_fade": 0.2,
+      "knee": 0.9
+    },
+    "PureRAW Signature": {
+      "mono": false,
+      "mono_weights": [
+        0.25,
+        0.68,
+        0.07
+      ],
+      "tone": {
+        "grey": 0.175,
+        "slope": 1.2,
+        "toe": 1.38,
+        "shoulder": 1.35
+      },
+      "sat": 0.97,
+      "lobes": [
+        -0.04,
+        0.035,
+        -0.02,
+        -0.055,
+        -0.035
+      ],
+      "shadow_fade": 0.2,
+      "highlight_fade": 0.34,
+      "knee": 0.84
+    },
+    "PureRAW Monochrome": {
+      "mono": true,
+      "mono_weights": [
+        0.25,
+        0.68,
+        0.07
+      ],
+      "tone": {
+        "grey": 0.18,
+        "slope": 1.27,
+        "toe": 1.48,
+        "shoulder": 1.6
+      },
+      "sat": 0,
+      "lobes": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "shadow_fade": 0,
+      "highlight_fade": 0,
+      "knee": 0.9
+    }
+  }
+}

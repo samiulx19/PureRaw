@@ -1,0 +1,186 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct ShiftGPU {
+    int dx;
+    int dy;
+    float subDx;
+    float subDy;
+};
+
+layout(std430, binding = 0) readonly buffer RefLvlBuf { float refLvl[]; };
+layout(std430, binding = 1) readonly buffer AltLvlBuf { float altLvl[]; };
+layout(std430, binding = 2) readonly buffer PrevShiftBuf { ShiftGPU prevShifts[]; };
+layout(std430, binding = 3) writeonly buffer CurShiftBuf { ShiftGPU curShifts[]; };
+layout(std430, binding = 4) readonly buffer MedianBuf { int medianXY[]; };
+
+layout(push_constant) uniform PC {
+    int imgW;
+    int imgH;
+    int tSz;
+    int tStep;
+    int cols;
+    int rows;
+    int prevCols;
+    int prevRows;
+    int searchRad;
+    int level;     // 3=coarsest .. 0=finest
+    int useL1;
+    float altScale;
+} pc;
+
+shared float sRef[256];
+shared float sCost[64];
+shared int sDx[64];
+shared int sDy[64];
+shared float sSubCost[5];
+
+float evalCost(int ax, int ay, bool useL1Mode) {
+    if (ax < 0 || ay < 0 || ax + pc.tSz > pc.imgW || ay + pc.tSz > pc.imgH) return 1e30;
+    bool clampHi = (pc.altScale > 1.01);
+    float sum = 0.0;
+    for (int j = 0; j < pc.tSz; j++) {
+        int aRow = (ay + j) * pc.imgW + ax;
+        int rRow = j * pc.tSz;
+        for (int i = 0; i < pc.tSz; i++) {
+            float vr = sRef[rRow + i];
+            float va = altLvl[aRow + i] * pc.altScale;
+            if (clampHi) va = min(va, 1.0);
+            float d = vr - va;
+            sum += useL1Mode ? abs(d) : (d * d);
+        }
+    }
+    return sum;
+}
+
+void main() {
+    int tx = int(gl_WorkGroupID.x);
+    int ty = int(gl_WorkGroupID.y);
+    if (tx >= pc.cols || ty >= pc.rows) return;
+
+    int tid = int(gl_LocalInvocationID.x);
+    int rx = min(tx * pc.tStep, max(0, pc.imgW - pc.tSz));
+    int ry = min(ty * pc.tStep, max(0, pc.imgH - pc.tSz));
+    bool clampHi = (pc.altScale > 1.01);
+
+    // Collaboratively load reference tile into shared memory
+    int nPx = pc.tSz * pc.tSz;
+    for (int idx = tid; idx < nPx; idx += 64) {
+        int j = idx / pc.tSz;
+        int i = idx - j * pc.tSz;
+        float vr = refLvl[(ry + j) * pc.imgW + (rx + i)];
+        sRef[idx] = clampHi ? min(vr, 1.0) : vr;
+    }
+    barrier();
+
+    // Gather up to 4 unique candidate shifts matching burst.h
+    ivec2 cands[4];
+    int nCand = 0;
+    float anchorDx = 0.0;
+    float anchorDy = 0.0;
+    if (pc.level == 3 || pc.prevCols <= 0 || pc.prevRows <= 0) {
+        cands[0] = ivec2(0, 0);
+        nCand = 1;
+    } else {
+        int medDx = medianXY[0];
+        int medDy = medianXY[1];
+        anchorDx = float(medDx * 2);
+        anchorDy = float(medDy * 2);
+
+        // Candidate 0: global median * 2
+        cands[nCand++] = ivec2(medDx * 2, medDy * 2);
+
+        int px = clamp((tx * pc.prevCols) / max(1, pc.cols), 0, pc.prevCols - 1);
+        int py = clamp((ty * pc.prevRows) / max(1, pc.rows), 0, pc.prevRows - 1);
+        ivec2 coords[3] = ivec2[3](
+            ivec2(px, py),
+            ivec2(clamp(px + (((tx & 1) != 0) ? 1 : -1), 0, pc.prevCols - 1), py),
+            ivec2(px, clamp(py + (((ty & 1) != 0) ? 1 : -1), 0, pc.prevRows - 1))
+        );
+        for (int k = 0; k < 3; k++) {
+            ShiftGPU ps = prevShifts[coords[k].y * pc.prevCols + coords[k].x];
+            ivec2 c = ivec2(ps.dx * 2, ps.dy * 2);
+            bool dup = false;
+            for (int u = 0; u < nCand; u++) {
+                if (cands[u] == c) { dup = true; break; }
+            }
+            if (!dup && nCand < 4) cands[nCand++] = c;
+        }
+    }
+
+    int r = min(pc.searchRad, max(1, min(pc.imgW, pc.imgH) / 4));
+    int side = 2 * r + 1;
+    int perCand = side * side;
+    int totalPos = nCand * perCand;
+    float regWeight = (pc.useL1 != 0) ? 2e-4 : 5e-5;
+    bool l1Mode = (pc.useL1 != 0);
+
+    float myBestCost = 1e30;
+    int myBestDx = cands[0].x;
+    int myBestDy = cands[0].y;
+
+    for (int pos = tid; pos < totalPos; pos += 64) {
+        int ci = pos / perCand;
+        int rem = pos - ci * perCand;
+        int oy = (rem / side) - r;
+        int ox = (rem % side) - r;
+        int dx = cands[ci].x + ox;
+        int dy = cands[ci].y + oy;
+        float c = evalCost(rx + dx, ry + dy, l1Mode);
+        float rdx = float(dx) - anchorDx;
+        float rdy = float(dy) - anchorDy;
+        c += regWeight * (rdx * rdx + rdy * rdy);
+        if (c < myBestCost) {
+            myBestCost = c;
+            myBestDx = dx;
+            myBestDy = dy;
+        }
+    }
+
+    sCost[tid] = myBestCost;
+    sDx[tid] = myBestDx;
+    sDy[tid] = myBestDy;
+    barrier();
+
+    // Parallel reduction across 64 threads
+    for (int stride = 32; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            if (sCost[tid + stride] < sCost[tid]) {
+                sCost[tid] = sCost[tid + stride];
+                sDx[tid] = sDx[tid + stride];
+                sDy[tid] = sDy[tid + stride];
+            }
+        }
+        barrier();
+    }
+
+    int bestDx = sDx[0];
+    int bestDy = sDy[0];
+    float bestCost = sCost[0];
+
+    if (pc.level == 0 && bestCost < 1e20) {
+        if (tid < 5) {
+            int ox = (tid == 0) ? -1 : ((tid == 2) ? 1 : 0);
+            int oy = (tid == 3) ? -1 : ((tid == 4) ? 1 : 0);
+            sSubCost[tid] = evalCost(rx + bestDx + ox, ry + bestDy + oy, false);
+        }
+        barrier();
+        if (tid == 0) {
+            float subDx = float(bestDx);
+            float subDy = float(bestDy);
+            float cL = sSubCost[0], c0 = sSubCost[1], cR = sSubCost[2];
+            float cU = sSubCost[3], cD = sSubCost[4];
+            float denomX = cL - 2.0 * c0 + cR;
+            float denomY = cU - 2.0 * c0 + cD;
+            if (denomX > 1e-7 && cL < 1e20 && cR < 1e20) {
+                subDx = float(bestDx) + clamp(0.5 * (cL - cR) / denomX, -0.5, 0.5);
+            }
+            if (denomY > 1e-7 && cU < 1e20 && cD < 1e20) {
+                subDy = float(bestDy) + clamp(0.5 * (cU - cD) / denomY, -0.5, 0.5);
+            }
+            curShifts[ty * pc.cols + tx] = ShiftGPU(bestDx, bestDy, subDx, subDy);
+        }
+    } else if (tid == 0) {
+        curShifts[ty * pc.cols + tx] = ShiftGPU(bestDx, bestDy, float(bestDx), float(bestDy));
+    }
+}

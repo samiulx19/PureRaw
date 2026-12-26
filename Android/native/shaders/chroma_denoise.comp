@@ -1,0 +1,279 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// PureRAW V0.10.1 Vulkan GPU Chroma-Denoise & Deep-Shadow Recovery (Tiled Strip Pipeline)
+// Exact numerical mirror of look.h::applyDeepShadowRecovery + applyLinearTexture:
+//   - Pass 0: Signed-linear 3x3 deep-shadow recovery + Rec.2020 -> Oklab conversion into vec4(L,a,b,yLin)
+//   - Pass 1: Shared-memory 22x22 tiled 5x5/7x7 Oklab chroma bilateral + 3x3 shadow luma NR +
+//             luminance-preserving Oklab -> Rec.2020 + optional corner falloff / deterministic micro-grain.
+layout(std430, binding = 0) readonly buffer InStripBuf  { float inStrip[]; };  // (haloRows * w * 3) Rec.2020
+layout(std430, binding = 1) buffer LabStripBuf          { vec4 labStrip[]; };  // (haloRows * w) vec4(L,a,b,yLin)
+layout(std430, binding = 2) writeonly buffer OutStripBuf { float outStrip[]; }; // (coreRows * w * 3) Rec.2020
+layout(std430, binding = 3) readonly buffer SpNoiseBuf   { float spScale[]; };  // optional spW * spH spatial noise scale
+
+layout(push_constant) uniform PC {
+    int w;
+    int fullH;
+    int hy0;        // top global row of input strip
+    int haloRows;   // number of rows in inStrip / labStrip
+    int y0;         // top global row of output core strip
+    int coreRows;   // number of rows in outStrip
+    int passMode;   // 0 = shadow recovery + Oklab prep, 1 = bilateral chroma/luma denoise + grain
+    int doDeepShadow;
+    int doDenoise;
+    int maxRadius;
+    float chromaStrength;
+    float sigmaL;
+    float sigmaC;
+    float shadowLumaNR;
+    float cornerFalloffStops;
+    float microGrain;
+    int spW;
+    int spH;
+} pc;
+
+float sampleSpatialNoise(int px, int py) {
+    if (pc.spW <= 0 || pc.spH <= 0) return 1.0;
+    float fx = (float(px) + 0.5) * (float(pc.spW) / float(pc.w)) - 0.5;
+    float fy = (float(py) + 0.5) * (float(pc.spH) / float(pc.fullH)) - 0.5;
+    int x0 = clamp(int(floor(fx)), 0, pc.spW - 1);
+    int y0 = clamp(int(floor(fy)), 0, pc.spH - 1);
+    int x1 = min(pc.spW - 1, x0 + 1);
+    int y1 = min(pc.spH - 1, y0 + 1);
+    float wx = clamp(fx - float(x0), 0.0, 1.0);
+    float wy = clamp(fy - float(y0), 0.0, 1.0);
+    float v00 = spScale[y0 * pc.spW + x0];
+    float v10 = spScale[y0 * pc.spW + x1];
+    float v01 = spScale[y1 * pc.spW + x0];
+    float v11 = spScale[y1 * pc.spW + x1];
+    return mix(mix(v00, v10, wx), mix(v01, v11, wx), wy);
+}
+
+const vec3 kRecY = vec3(0.26270021, 0.67799807, 0.05930172);
+
+float smoothstepF(float x, float a, float b) {
+    float t = clamp((x - a) / (b - a), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+float fastExpNeg(float u) {
+    if (u > 10.0) return 0.0;
+    float d = 1.0 + u * (1.0 + u * (0.5 + u * (0.1666667 + u * 0.0416667)));
+    return 1.0 / d;
+}
+
+vec3 softRolloffNegative(vec3 c) {
+    float minC = min(c.r, min(c.g, c.b));
+    if (minC >= 0.0) return c;
+    float y = dot(kRecY, c);
+    if (y <= 0.0) return vec3(0.0);
+    float deficit = -minC;
+    float targetMin = y * (deficit / (deficit + y)) * 0.18;
+    float s = (y - targetMin) / (y + deficit);
+    return max(vec3(0.0), vec3(y) + s * (c - vec3(y)));
+}
+
+vec3 rec2020ToOklab(vec3 rgbIn) {
+    vec3 c = softRolloffNegative(rgbIn);
+    float l = 0.616755787 * c.r + 0.360198399 * c.g + 0.023045813 * c.b;
+    float m = 0.265133064 * c.r + 0.635839364 * c.g + 0.099027572 * c.b;
+    float s = 0.100102634 * c.r + 0.203906519 * c.g + 0.695990846 * c.b;
+    float l_ = pow(max(0.0, l), 1.0 / 3.0);
+    float m_ = pow(max(0.0, m), 1.0 / 3.0);
+    float s_ = pow(max(0.0, s), 1.0 / 3.0);
+    return vec3(
+        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    );
+}
+
+vec3 oklabToRec2020(vec3 lab) {
+    float l_ = 0.999999998 * lab.x + 0.396337792 * lab.y + 0.215803758 * lab.z;
+    float m_ = 1.000000009 * lab.x - 0.105561342 * lab.y - 0.063854175 * lab.z;
+    float s_ = 1.000000055 * lab.x - 0.089484182 * lab.y - 1.291485538 * lab.z;
+    float l = l_ * l_ * l_;
+    float m = m_ * m_ * m_;
+    float s = s_ * s_ * s_;
+    return vec3(
+         2.139906736 * l - 1.246389509 * m + 0.106482773 * s,
+        -0.884735862 * l + 2.163230982 * m - 0.278495119 * s,
+        -0.048573758 * l - 0.454503143 * m + 1.503076901 * s
+    );
+}
+
+float hash21(uint x, uint y, uint salt) {
+    uint h = x * 374761393u + y * 668265263u + salt * 2246822519u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h = h ^ (h >> 16u);
+    return float(h & 0x00FFFFFFu) / 16777216.0;
+}
+
+vec3 readInRgb(int row, int col) {
+    int idx = (row * pc.w + col) * 3;
+    return vec3(inStrip[idx], inStrip[idx + 1], inStrip[idx + 2]);
+}
+
+// Shared memory tile for Pass 1: 16x16 workgroup + 3px halo on each side = 22x22 vec4 (7.7 KiB)
+shared vec4 sLab[22][22];
+
+void main() {
+    if (pc.passMode == 0) {
+        int x = int(gl_GlobalInvocationID.x);
+        int r = int(gl_GlobalInvocationID.y);
+        if (x >= pc.w || r >= pc.haloRows) return;
+
+        vec3 c = readInRgb(r, x);
+        if (pc.doDeepShadow != 0) {
+            float minC = min(c.r, min(c.g, c.b));
+            float yS = dot(kRecY, c);
+            if (minC < 0.002 || yS < 0.012) {
+                const float inv2SigY2 = 0.5 / (0.008 * 0.008);
+                const float sw3[9] = float[9](0.45, 0.65, 0.45, 0.65, 1.0, 0.65, 0.45, 0.65, 0.45);
+                vec3 s = vec3(0.0);
+                float wSum = 0.0;
+                for (int dy = -1; dy <= 1; dy++) {
+                    int sy = clamp(r + dy, 0, pc.haloRows - 1);
+                    for (int dx = -1; dx <= 1; dx++) {
+                        int sx = clamp(x + dx, 0, pc.w - 1);
+                        vec3 n = readInRgb(sy, sx);
+                        float dY = dot(kRecY, n) - yS;
+                        float wgt = sw3[(dy + 1) * 3 + (dx + 1)] * fastExpNeg(dY * dY * inv2SigY2);
+                        s += wgt * n;
+                        wSum += wgt;
+                    }
+                }
+                if (wSum > 1e-7) {
+                    float blend = 1.0 - smoothstepF(min(minC, yS), -0.002, 0.004);
+                    c = mix(c, s / wSum, blend);
+                }
+                c = softRolloffNegative(c);
+            }
+        }
+
+        if (pc.doDenoise != 0) {
+            vec3 rgbPos = softRolloffNegative(c);
+            float yLin = dot(kRecY, rgbPos);
+            vec3 lab = rec2020ToOklab(rgbPos);
+            labStrip[r * pc.w + x] = vec4(lab, yLin);
+        } else {
+            // Deep shadow only (no bilateral denoise): write directly to outStrip if in core rows
+            int coreR = (pc.hy0 + r) - pc.y0;
+            if (coreR >= 0 && coreR < pc.coreRows) {
+                int oIdx = (coreR * pc.w + x) * 3;
+                outStrip[oIdx]     = c.r;
+                outStrip[oIdx + 1] = c.g;
+                outStrip[oIdx + 2] = c.b;
+            }
+        }
+        return;
+    }
+
+    // Pass 1: Shared-memory 22x22 Oklab bilateral chroma + 3x3 shadow luma NR
+    int baseX = int(gl_WorkGroupID.x) * 16 - 3;
+    int baseR = (pc.y0 - pc.hy0) + int(gl_WorkGroupID.y) * 16 - 3;
+    int tid = int(gl_LocalInvocationID.y) * 16 + int(gl_LocalInvocationID.x);
+    for (int k = tid; k < 22 * 22; k += 256) {
+        int sy = k / 22;
+        int sx = k - sy * 22;
+        int gx = clamp(baseX + sx, 0, pc.w - 1);
+        int gr = clamp(baseR + sy, 0, pc.haloRows - 1);
+        sLab[sy][sx] = labStrip[gr * pc.w + gx];
+    }
+    barrier();
+
+    int x = int(gl_GlobalInvocationID.x);
+    int coreR = int(gl_GlobalInvocationID.y);
+    if (x >= pc.w || coreR >= pc.coreRows) return;
+
+    int lx = int(gl_LocalInvocationID.x) + 3;
+    int ly = int(gl_LocalInvocationID.y) + 3;
+    vec4 center = sLab[ly][lx];
+    float yLin = center.w;
+    int oIdx = (coreR * pc.w + x) * 3;
+    if (yLin <= 1e-7) {
+        outStrip[oIdx] = 0.0;
+        outStrip[oIdx + 1] = 0.0;
+        outStrip[oIdx + 2] = 0.0;
+        return;
+    }
+
+    int yGlobal = pc.y0 + coreR;
+    float cL = center.x, cA = center.y, cB = center.z;
+    float spNoise = sampleSpatialNoise(x, yGlobal);
+    float shadowBoost = 1.0 + 0.75 * (1.0 - smoothstepF(yLin, 0.02, 0.14));
+    float effSigC = pc.sigmaC * shadowBoost * clamp(spNoise, 0.75, 2.0);
+    float inv2SigS2 = 0.5 / (2.4 * 2.4);
+    float inv2SigL2 = 0.5 / (pc.sigmaL * pc.sigmaL);
+    float inv2SigC2 = 0.5 / (effSigC * effSigC);
+    float inv2SigLShadow2 = 0.5 / (0.032 * 0.032);
+
+    float aSum = 0.0, bSum = 0.0, wSum = 0.0;
+    float lSum = 0.0, lWSum = 0.0;
+    float localShadowLuma = clamp(pc.shadowLumaNR * spNoise, 0.0, 0.55);
+    float localChromaStr = clamp(pc.chromaStrength * spNoise, 0.0, 1.0);
+    bool doShadowLuma = (localShadowLuma > 1e-4) && (yLin < 0.14);
+    int rad = (yLin <= 0.35) ? pc.maxRadius : min(pc.maxRadius, 2);
+
+    for (int dy = -rad; dy <= rad; dy++) {
+        int dy2 = dy * dy;
+        for (int dx = -rad; dx <= rad; dx++) {
+            vec4 nb = sLab[ly + dy][lx + dx];
+            float dL = nb.x - cL;
+            float dA = nb.y - cA;
+            float dB = nb.z - cB;
+            float dL2 = dL * dL;
+            float dAB2 = dA * dA + dB * dB;
+            float spW = exp(-float(dx * dx + dy2) * inv2SigS2);
+            float wgt = spW * fastExpNeg(dL2 * inv2SigL2 + dAB2 * inv2SigC2);
+            aSum += wgt * nb.y;
+            bSum += wgt * nb.z;
+            wSum += wgt;
+            if (doShadowLuma && abs(dy) <= 1 && abs(dx) <= 1) {
+                float lw = spW * fastExpNeg(dL2 * inv2SigLShadow2);
+                lSum += lw * nb.x;
+                lWSum += lw;
+            }
+        }
+    }
+
+    float newL = cL;
+    if (doShadowLuma && lWSum > 1e-7) {
+        float darkMask = 1.0 - smoothstepF(yLin, 0.03, 0.14);
+        newL = cL + (localShadowLuma * darkMask) * (lSum / lWSum - cL);
+    }
+    float newA = cA, newB = cB;
+    if (localChromaStr > 1e-4 && wSum > 1e-7) {
+        float shadowWeight = 1.0 - 0.65 * smoothstepF(yLin, 0.08, 0.40);
+        float blend = clamp(localChromaStr * shadowWeight, 0.0, 1.0);
+        newA = cA + blend * (aSum / wSum - cA);
+        newB = cB + blend * (bSum / wSum - cB);
+    }
+    vec3 recon = softRolloffNegative(oklabToRec2020(vec3(newL, newA, newB)));
+    float yRecon = dot(kRecY, recon);
+    if (yRecon > 1e-9) {
+        float targetY = (newL == cL) ? yLin : (yLin * clamp(pow(newL / max(cL, 1e-5), 3.0), 0.7, 1.3));
+        recon *= (targetY / yRecon);
+    }
+
+    // Optional corner falloff & deterministic micro-grain (for non-G6 legacy profiles when enabled)
+    int y = pc.y0 + coreR;
+    if (pc.cornerFalloffStops > 1e-4) {
+        float xn = ((float(x) + 0.5) / float(pc.w) - 0.5) * 2.0;
+        float yn = ((float(y) + 0.5) / float(pc.fullH) - 0.5) * 2.0;
+        float r2 = clamp((xn * xn + yn * yn) * 0.5, 0.0, 1.0);
+        float corner = smoothstepF(r2, 0.45, 1.0);
+        recon *= exp2(-pc.cornerFalloffStops * corner);
+    }
+    if (pc.microGrain > 1e-4 && yLin > 0.003) {
+        float u1 = hash21(uint(x), uint(y), 1u);
+        float u2 = hash21(uint(x), uint(y), 2u);
+        float noise = (u1 + u2) - 1.0;
+        float lumGate = smoothstepF(yLin, 0.004, 0.035) * (1.0 - smoothstepF(yLin, 0.65, 0.95));
+        recon *= max(0.0, 1.0 + noise * pc.microGrain * lumGate);
+    }
+
+    outStrip[oIdx]     = recon.r;
+    outStrip[oIdx + 1] = recon.g;
+    outStrip[oIdx + 2] = recon.b;
+}

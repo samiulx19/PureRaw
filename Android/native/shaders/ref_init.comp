@@ -1,0 +1,46 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer RefBuf { float refLinear[]; };
+layout(std430, binding = 1) buffer MergedAccBuf { float mergedAcc[]; };
+layout(std430, binding = 2) buffer WeightAccBuf { float weightAcc[]; };
+
+layout(push_constant) uniform PC {
+    int fullW;
+    int ax0;
+    int ay0;
+    int w0;
+    int h0;
+    int cols;
+    int rows;
+    int passX;
+    int passY;
+} pc;
+
+const float kPi = 3.14159265358979323846;
+
+float win1D(int i) {
+    return 0.5 - 0.5 * cos(2.0 * kPi * (float(i) + 0.5) / 16.0);
+}
+
+void main() {
+    int tx = int(gl_WorkGroupID.x) * 2 + pc.passX;
+    int ty = int(gl_WorkGroupID.y) * 2 + pc.passY;
+    if (tx >= pc.cols || ty >= pc.rows) return;
+
+    int i = int(gl_LocalInvocationID.x);
+    int j = int(gl_LocalInvocationID.y);
+    int bx0 = min(tx * 8, max(0, pc.w0 - 16));
+    int by0 = min(ty * 8, max(0, pc.h0 - 16));
+    float w = win1D(j) * win1D(i);
+
+    for (int ch = 0; ch < 4; ch++) {
+        int cy = ch >> 1;
+        int cx = ch & 1;
+        int fy = pc.ay0 + (by0 + j) * 2 + cy;
+        int fx = pc.ax0 + (bx0 + i) * 2 + cx;
+        int idx = fy * pc.fullW + fx;
+        mergedAcc[idx] += w * refLinear[idx];
+        weightAcc[idx] += w;
+    }
+}
