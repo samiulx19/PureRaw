@@ -1,58 +1,88 @@
-# PureRAW V0.5
+# PureRAW
 
-PureRAW is a local Bayer RAW still camera, professional viewfinder instrument, built-in capture library, and custom RAW-to-JPEG imaging engine for iPhone. The initial acceptance device is an iPhone 12 Pro running iOS 16 or later (tested on iOS 27.0.1). Every exposure captures genuine Bayer RAW DNG from the selected physical rear camera—never Apple ProRAW, Apple JPEG, or HEIC.
+PureRAW is an experimental, open-source computational photography camera application focused on natural photographic rendering, genuine Bayer RAW capture, manual camera controls, and 100% on-device processing.
 
-## Features (V0.5)
+All image capture, fusion, color processing, and storage happen locally on the device. PureRAW includes **no cloud uploads, no analytics, no automatic telemetry, no location/GPS tagging, and no generative AI upscaling or skin/texture synthesis**.
 
-- **Professional Viewfinder Tools (shared preview-analysis pipeline):**
-  - **Focus Peaking** (Off / Red / Yellow / White, adjustable sensitivity, low-light noise floor; estimated from preview luminance edges, never baked into saved photos).
-  - **Exposure Zebras** (Off / 70% / 90% / 95% / 100%) + optional **Shadow Warning** (preview-based warnings, distinct from exact Bayer RAW sensor headroom).
-  - **Histograms:** Live **Luminance** and **RGB** histograms handling both full-range and video-range YCbCr buffers.
-  - **Electronic Level:** Core Motion gravity-based horizon indicator (portrait & landscape) with optional level haptic.
-  - **Composition Guides:** Rule of Thirds, Centre Crosshair, and Golden Ratio (`0.382 / 0.618`), independent of the electronic level.
-- **Advanced Exposure & Manual Controls:**
-  - **Standard Auto** and experimental preview-guided **Highlight Priority** auto exposure (specular rejection, hysteresis, bounded EV, preserves user EV).
-  - Vertical viewfinder pan gesture for EV adjustment in Auto mode (disabled in Manual mode).
-  - Tactile horizontal adjustment dials (`AdjustmentWheel`) with vertical fine-adjustment damping, full actual hardware shutter-duration range (no arbitrary 1s cap), one-tap **AF** in Manual mode, long-press **AE/AF lock**, and persistent settings.
-- **Portrait & Landscape Operation + Physical Shutter:**
-  - Adaptive portrait and landscape camera layouts using current AVFoundation rotation APIs (`videoRotationAngle` on iOS 17+ / `videoOrientation` fallback) so DNG and JPEG orientations are accurate without double-rotation.
-  - Public **Volume / Hardware Shutter** support via `AVCaptureEventInteraction` (iOS 17.2+), with enable/disable toggle and optional hidden status bar.
-- **Intervalometer & Astrophotography:**
-  - Configurable interval, frame count (or continuous), initial delay, format (`RAW`/`JPEG`/`RAW+JPEG`), optional AE/AF lock, effective interval display, safe cancellation (thermal critical, low storage `< 200 MB`, backgrounding, interruption), session JSON report export, and discreet astrophotography guidance.
-- **Persistent Built-In Gallery & Advanced Capture Review:**
-  - Versioned `Captures/index.json` grouping `RAW+JPEG` pairs into single logical captures, automatic discovery/migration of existing V0.1–V0.4 folders, bounded lazy thumbnail cache, multi-select batch export & local deletion with confirmation.
-  - Full-screen review with **RAW / JPEG** variant toggle, clearly labeled `"RAW Preview (Embedded)"`, pinch-to-zoom, pan, full metadata, JSON diagnostics viewer, and unmodified DNG/JPEG export.
-- **PureRAW Imaging Engine 1.0 (frozen in V0.5):**
-  - `CIRAWFilter` with explicit pre-RAW-9 decoder policy, `kCGColorSpaceExtendedLinearSRGB` (`RGBAh`), experimental uncalibrated profiles (`Authentic`, `Neutral`, `Monochrome`), tunable versioned recipes, DNG import & render, and recovery DNG preservation on render failure.
-- **Performance Diagnostics:** Measured preview FPS, overlay analysis time, capture latency, last JPEG render time, queue depth, dropped analysis frames, thermal state, available storage, and failure count under **Settings → Diagnostics**.
+- **Android (Active Beta — V0.12.6):** Independent Camera2 + Kotlin/Compose + C++/Vulkan computational RAW camera inside [`Android/`](Android/). See [`BETA_TESTING.md`](BETA_TESTING.md) to test on Android devices.
+- **iOS (Frozen Reference — V0.9.0):** Native Swift/AVFoundation/Metal Bayer DNG camera (`App/`, `Core/`, `Tests/`), preserved untouched.
 
-## Desktop Imaging Laboratory (PureRAW Lab V0.7.1)
+---
 
-The `lab/` directory contains a local, offline Python 3.12 desktop RAW research laboratory and portable imaging architecture for inspecting Bayer DNGs from PureRAW iOS and Android Open Camera, comparing **Imaging Engine 2.0 (`PureRAW-engine-2.0-r1`)** against **Legacy V0.6**, running exposure brackets and synchronized 100% crops, exporting labelled comparison contact sheets, running randomized blind A/B evaluations, and preparing Rec.2020 residual calibration & paired reference fitting.
+## PureRAW Android (V0.12.6 — Experimental Beta)
 
-- **One-click Windows launcher:** Double-click `Launch-PureRAW-Lab.bat` in the repository root (binds to `127.0.0.1:8501` only, UTF-8 console, telemetry disabled).
-- **Beginner guide:** [lab/LAB_GUIDE.md](lab/LAB_GUIDE.md)
-- **Architecture & contracts:** [lab/docs/ARCHITECTURE.md](lab/docs/ARCHITECTURE.md) · [lab/docs/PIPELINE.md](lab/docs/PIPELINE.md) · [lab/docs/DATASET_GUIDE.md](lab/docs/DATASET_GUIDE.md)
-- **Engine 2.0 research & reference sources:** [research/engine-v2/ENGINE_SPEC.md](research/engine-v2/ENGINE_SPEC.md) · [research/engine-v2/REFERENCE_SOURCES.md](research/engine-v2/REFERENCE_SOURCES.md)
-- **Privacy:** Private RAW photographs, reference JPEGs, experimental outputs, calibration files, and `.venv` are excluded from Git via `.gitignore`.
+### Implemented Features
 
-## Roadmap
+- **Android Camera2 API Integration:** Public physical/logical rear camera discovery, native optical focal-length routing (no privileged vendor APIs), and real-time OpenGL ES 3.0 viewfinder with focus peaking, highlight zebras, shadow warning, live Luma/RGB histograms, composition guides, and electronic level.
+- **Manual Controls & Sensor-Calibrated White Balance:**
+  - Independent **Manual ISO, shutter speed, manual focus / tap-to-focus / AE-AF lock**, and **EV compensation** (including Auto ISO ceiling and minimum shutter constraints).
+  - **Sensor-calibrated Manual Kelvin white balance** (`2000 K–10000 K`) derived directly from each physical sensor's Camera2 calibration matrices (`ColorTransform1/2`, `CalibrationTransform1/2`, `ReferenceIlluminant1/2`) with compatible `COLOR_CORRECTION_GAINS`, `COLOR_CORRECTION_TRANSFORM`, explicit DNG `AsShotNeutral` serialization, and native Camera2 AWB scene presets.
+- **RAW Capture & Multi-Frame Computational Fusion:**
+  - Single-frame Bayer **RAW/DNG** capture via `DngCreator` and multi-frame **RAW burst fusion** (coarse-to-fine alignment, local motion rejection, 16×16 FFT Wiener merge) with **adaptive capture planning** (Auto Adaptive burst, Forced HDR, Single Frame, and optional manual burst frame count).
+  - **Mixed-exposure HDR** capture with `-2 EV` short highlight-rescue brackets and scene-linear **16-bit Computational Linear DNG (`fused.dng`)** export alongside original sensor DNG and JPEG.
+  - **Zero Shutter Lag (ZSL)** bounded pre-shutter RAW ring buffering where supported by the device's Camera2 HAL, with automatic fallback to fast post-shutter bursts.
+- **Photographic Rendering (`G7 Natural` & `G6`):**
+  - Experimental **G7 Natural** scene-adaptive photographic pipeline (per-sensor DNG calibration self-consistency audit, noise-aware scene/subject exposure placement, grounded black-floor local tone mapping, dual-estimator illuminant adaptation bypassed during manual WB, OpenDRT-inspired display transform) plus preserved **G6 Natural/Classic** and legacy 33³ tetrahedral LUT profiles.
+  - **Native C++17 & Vulkan Compute Engine:** Hardware-accelerated Vulkan compute backend for burst alignment, FFT fusion, chroma denoising, and G7/G6 rendering with automatic CPU fallback and verified CPU/Vulkan numerical parity.
+- **Built-In Library & Voluntary Export:**
+  - Asynchronous, crash-recoverable processing queue with provisional thumbnails, full-screen review, offline re-development from fused or single-frame DNGs, privacy-verified JPEG/DNG/Flat-DNG export, and strictly **voluntary** diagnostic ZIP export (no automatic uploads).
 
-- **V0.1 – V0.2:** Genuine physical-lens Bayer DNG capture, capability reporting, PhotoKit integration, manual exposure/focus/WB, basic histogram & grid. *(Completed)*
-- **V0.3:** Auto/Manual camera modes, RAW / JPEG / RAW+JPEG formats, PureRAW Imaging Engine 1.0 (pre-RAW-9 decoder policy), experimental Authentic / Neutral / Monochrome profiles, DNG import & render. *(Completed)*
-- **V0.4:** Minimalist camera UX, tactile horizontal adjustment wheels, self-timer, AE/AF lock, persistent settings, last-capture review, 5-section Settings. *(Completed)*
-- **V0.5:** Shared preview-analysis engine (focus peaking, zebras, Luma/RGB histograms), electronic level, composition guides, Highlight Priority auto exposure, landscape layout, public hardware shutter, intervalometer, persistent gallery & capture index, performance diagnostics. *(Completed)*
-- **V0.6:** Desktop Imaging Laboratory (`lab/`) with rawpy/LibRaw reference pipeline, modular portable stage contracts, interactive Colour/Tone/Texture/Comparison/Calibration/Export workspace, versioned JSON recipes & portable test vectors, one-click Windows launcher, and independent Python CI. *(Completed)*
-- **V0.7:** Imaging Engine 2.0 (`PureRAW-engine-2.0-r1`) implemented inside PureRAW Lab alongside selectable Legacy V0.6: Rec.2020/D65 reference decoder, `C¹` global luminance tone curve, Oklab 5-lobe chroma selection + neutral-ray gamut compression, 256-row float32 tiled rendering, strict production-boundary validation & anchor-quality policy, separated train/held-out Rec.2020 residual calibration & `fit_pairs` infrastructure, and 200k-pixel stress verification. *(Completed)*
-- **V0.7.1:** Real-RAW qualification & photographic research preparation: EXIF orientation root-cause investigation & non-destructive manual rotation override, LibRaw `BaselineExposure` & exposure-headroom forensic analysis, opt-in bounded experimental global EV recommendation, exposure-bracket & profile contact-sheet export, synchronized 100% crop comparison, UTF-8 launcher fix, and `REFERENCE_SOURCES.md` research manifest. *(Current milestone)*
-- **Future milestones:** Daylight matched RAW+JPEG sample collection, real-camera calibration cohort acquisition (iPhone 12 Pro & OPPO Find X8 Pro), portable C++ / Metal / Vulkan mobile engine port, RAW video research.
+### Known Limitations & Device Compatibility
 
-## Build & Sideload from Windows
+- **Experimental Android Beta:** PureRAW Android is an early, debug-signed beta intended for technical evaluation, not a finished consumer replacement or universal camera.
+- **Primary Qualification Device:** Active development and hardware testing have focused primarily on the **OPPO Find X8 Pro Global** (MediaTek Dimensity 9400 / Immortalis-G925, public `15 mm`, `23 mm`, and `73 mm` Camera2 routes).
+- **Other OEMs Unverified:** **Xiaomi, Samsung, Google Pixel, OnePlus, Sony, and other Android devices are currently unverified.** Behavior depends heavily on each OEM's public Camera2 `RAW_SENSOR`, `MANUAL_SENSOR`, `SYNC_MAX_LATENCY`, lens shading map, and `TRANSFORM_MATRIX` implementation.
+- **Restricted Physical Lenses:** Some smartphones restrict auxiliary telephoto or ultrawide cameras from third-party Camera2 applications; PureRAW only accesses publicly advertised Camera2 camera IDs.
+- **Active Development Areas:** High-ISO noise/detail balance, indoor Auto-WB under mixed non-Planckian LED/fluorescent lighting, adaptive HDR triggering across diverse lighting conditions, and cross-OEM Camera2 compatibility remain under active development. Do not expect universal Android compatibility or parity with dedicated cameras across all scenes.
 
-GitHub Actions compiles all Swift tests and unsigned `arm64` IPAs on `macos-15`.
+---
 
-1. Download **PureRAW-V0.5-unsigned-arm64** from the successful Actions run and extract `PureRAW-V0.5-unsigned.ipa`.
-2. Verify SHA-256: `Get-FileHash .\PureRAW-V0.5-unsigned.ipa -Algorithm SHA256`
-3. Sideload onto your iPhone using [Sideloadly](https://sideloadly.io/) keeping bundle ID `org.pureraw.camera` unchanged.
+## Building PureRAW Android
 
-See [AGENTS.md](AGENTS.md) and [HANDOFF.md](HANDOFF.md) for architecture invariants and current build status.
+### Requirements
+
+- **JDK 21 / 25** (e.g., Android Studio JBR)
+- **Android SDK 36**, **Build-Tools 36.0.0**, **NDK 28.2.13676358**, **CMake 3.22.1** (with Ninja)
+- **Gradle 9.3.1** (via included `./gradlew` / `gradlew.bat` wrapper; AGP 9.1.1)
+- Target ABI: `arm64-v8a` (`minSdk 29`, `targetSdk 36`, 16 KiB native ELF/APK page alignment)
+
+### Build & Test Commands
+
+```bash
+cd Android
+# Linux / macOS
+./gradlew assembleDebug testDebugUnitTest
+
+# Windows PowerShell
+.\gradlew.bat assembleDebug testDebugUnitTest
+```
+
+The debug-signed APK is written to:
+`Android/app/build/outputs/apk/debug/app-debug.apk`
+
+For optional host C++ native checks (using LLVM-MinGW `clang++` and Python 3.12 with `Android/requirements.txt`), see [`Android/README.md`](Android/README.md).
+
+---
+
+## Beta Testing
+
+See **[`BETA_TESTING.md`](BETA_TESTING.md)** for debug APK installation steps, suggested test cases, and mandatory privacy guidance before sharing any voluntary diagnostic reports on GitHub.
+
+---
+
+## PureRAW iOS (Frozen V0.9.0 Reference)
+
+The top-level `App/`, `Core/`, `Tests/`, `Config/`, `project.yml`, and `.github/workflows/ios.yml` directories contain the frozen PureRAW iOS V0.9.0 Swift/AVFoundation/Metal Bayer RAW camera (`org.pureraw.camera`, iOS 16+, GitHub Actions macOS build). Historical iOS release tags (`v0.1` through `v0.9.0`) remain untouched.
+
+---
+
+## License & Third-Party Attributions
+
+PureRAW is licensed under the **Apache License 2.0** — see [`LICENSE`](LICENSE).
+
+Key dependencies and vendored components in `Android/`:
+
+- **AndroidX / Jetpack Compose / Material 3 / ExifInterface** — Apache License 2.0
+- **Khronos Vulkan Headers (`Android/native/vendor/vulkan/`, `vk_video/`)** — Apache License 2.0 / MIT
+- **`stb_image_write.h` (`Android/native/vendor/stb_image_write.h`)** — Public Domain / MIT (Sean Barrett)
+- **Algorithmic References:** Public computational photography literature including HDR+ burst alignment/merging, Handheld Multi-Frame Super-Resolution, Kang et al. (2002) Planckian locus approximation, Bradford chromatic adaptation, Oklab perceptual color space (Björn Ottosson), and OpenDRT-inspired display rendering principles. All implementations inside `Android/native/` and `Android/app/` are original clean-room code.
