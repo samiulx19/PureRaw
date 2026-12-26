@@ -4,12 +4,12 @@ PureRAW is an experimental, open-source computational photography camera applica
 
 All image capture, fusion, color processing, and storage happen locally on the device. PureRAW includes **no cloud uploads, no analytics, no automatic telemetry, no location/GPS tagging, and no generative AI upscaling or skin/texture synthesis**.
 
-- **Android (Active Beta — V0.12.6):** Independent Camera2 + Kotlin/Compose + C++/Vulkan computational RAW camera inside [`Android/`](Android/). See [`BETA_TESTING.md`](BETA_TESTING.md) to test on Android devices.
+- **Android (Active Beta — V0.12.7):** Independent Camera2 + Kotlin/Compose + C++/Vulkan computational RAW camera inside [`Android/`](Android/). See [`BETA_TESTING.md`](BETA_TESTING.md) to test on Android devices.
 - **iOS (Frozen Reference — V0.9.0):** Native Swift/AVFoundation/Metal Bayer DNG camera (`App/`, `Core/`, `Tests/`), preserved untouched.
 
 ---
 
-## PureRAW Android (V0.12.6 — Experimental Beta)
+## PureRAW Android (V0.12.7 — Experimental Beta)
 
 ### Implemented Features
 
@@ -51,14 +51,15 @@ All image capture, fusion, color processing, and storage happen locally on the d
 ```bash
 cd Android
 # Linux / macOS
-./gradlew assembleDebug testDebugUnitTest
+./gradlew assembleBeta assembleDebug testDebugUnitTest
 
 # Windows PowerShell
-.\gradlew.bat assembleDebug testDebugUnitTest
+.\gradlew.bat assembleBeta assembleDebug testDebugUnitTest
 ```
 
-The debug-signed APK is written to:
-`Android/app/build/outputs/apk/debug/app-debug.apk`
+The standalone ARM64 APKs (signed with v1 + v2 + v3 schemes) are written to:
+- Non-debuggable beta APK: `Android/app/build/outputs/apk/beta/app-beta.apk`
+- Debug APK: `Android/app/build/outputs/apk/debug/app-debug.apk`
 
 For optional host C++ native checks (using LLVM-MinGW `clang++` and Python 3.12 with `Android/requirements.txt`), see [`Android/README.md`](Android/README.md).
 
