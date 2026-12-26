@@ -30,7 +30,7 @@ import cv2
 import numpy as np
 import rawpy
 
-REPO_ROOT = Path(r"C:\Users\Samiul\Documents\Codex\2026-12-10\act-as-a-senior-ios-camera-2\outputs\PureRAW")
+REPO_ROOT = Path(r"samples/PureRAW")
 LAB_ROOT = REPO_ROOT / "lab"
 GEN3_DIR = REPO_ROOT / "research" / "signature-gen3"
 sys.path.insert(0, str(LAB_ROOT))

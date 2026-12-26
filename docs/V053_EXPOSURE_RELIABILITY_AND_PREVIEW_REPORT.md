@@ -108,4 +108,4 @@ Each capture's JSON sidecar (`CaptureMetadata` v4) now records:
 - `deviceAtRequest.iso`, `seconds`, `bias`, `exposureTargetOffset`
 - `renderDiagnostics.extendedDynamicRangeAmount`, `baselineExposureEV`
 
-After capturing test pairs, export the capture folder(s) via Files/Share Sheet to `C:\Users\Samiul\Documents\PureRAW-Device-Tests\` so we can measure aligned preview `p50Luma` vs developed JPEG/DNG `p50` luminance, highlight clipping, and shadow visibility across all 7 lighting conditions before advancing to native G3.1 Metal integration.
+After capturing test pairs, export the capture folder(s) via Files/Share Sheet to `samples/PureRAW-Device-Tests` so we can measure aligned preview `p50Luma` vs developed JPEG/DNG `p50` luminance, highlight clipping, and shadow visibility across all 7 lighting conditions before advancing to native G3.1 Metal integration.

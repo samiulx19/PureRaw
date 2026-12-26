@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
-REPO_ROOT = Path(r"C:\Users\Samiul\Documents\Codex\2026-12-10\act-as-a-senior-ios-camera-2\outputs\PureRAW")
+REPO_ROOT = Path(r"samples/PureRAW")
 LAB_ROOT = REPO_ROOT / "lab"
 sys.path.insert(0, str(LAB_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "research" / "signature-gen3"))

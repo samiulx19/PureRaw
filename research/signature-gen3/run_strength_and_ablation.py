@@ -16,9 +16,9 @@ from typing import Any
 
 import numpy as np
 
-REPO_ROOT = Path(r"C:\Users\Samiul\Documents\Codex\2026-12-10\act-as-a-senior-ios-camera-2\outputs\PureRAW")
+REPO_ROOT = Path(r"samples/PureRAW")
 LAB_ROOT = REPO_ROOT / "lab"
-GEN2_DIR = Path(r"C:\Users\Samiul\.codex\worktrees\pureraw-signature-gen2\PureRAW\research\signature-gen2")
+GEN2_DIR = Path(r"research/signature-gen2")
 sys.path.insert(0, str(LAB_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "research" / "signature-gen3"))
 
