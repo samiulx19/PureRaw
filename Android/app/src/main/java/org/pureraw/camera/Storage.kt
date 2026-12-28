@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.DngCreator
 import android.media.Image
@@ -63,7 +64,8 @@ internal data class BurstFrameData(
     val noiseS: Float,
     val timestampNs: Long,
     var relGain: Float = 1f,
-    var isShortBracket: Boolean = false
+    var isShortBracket: Boolean = false,
+    val activePhysicalId: String? = null
 )
 
 internal data class ExifMeta(
@@ -263,7 +265,9 @@ internal class Storage(private val context: Context, val tables: Tables) {
         report: String,
         onImageClosed: (() -> Unit)? = null,
         manualAsShotNeutral: DoubleArray? = null,
-        onAsShotNeutralPatched: ((Boolean) -> Unit)? = null
+        onAsShotNeutralPatched: ((Boolean) -> Unit)? = null,
+        sensorCharacteristics: CameraCharacteristics = route.c,
+        expectedRawSize: Size? = route.effectiveRaw
     ): File {
         val id = "${System.currentTimeMillis()}-${UUID.randomUUID()}"
         val stage = File(base, ".$id")
@@ -274,10 +278,10 @@ internal class Storage(private val context: Context, val tables: Tables) {
                 image.use {
                     check(stage.mkdirs()) { "Cannot create capture directory" }
                     require(
-                        it.width == route.raw?.width && it.height == route.raw.height &&
+                        (expectedRawSize == null || (it.width == expectedRawSize.width && it.height == expectedRawSize.height)) &&
                             it.timestamp == result[CaptureResult.SENSOR_TIMESTAMP]
                     ) { "RAW geometry/timestamp mismatch" }
-                    DngCreator(route.c, result).use { creator ->
+                    DngCreator(sensorCharacteristics, result).use { creator ->
                         creator.setOrientation(orientation)
                         FileOutputStream(dngFile).use { stream ->
                             creator.writeImage(stream, it)
@@ -329,19 +333,21 @@ internal class Storage(private val context: Context, val tables: Tables) {
         started: Long,
         report: String,
         manualAsShotNeutral: DoubleArray? = null,
-        onAsShotNeutralPatched: ((Boolean) -> Unit)? = null
+        onAsShotNeutralPatched: ((Boolean) -> Unit)? = null,
+        sensorCharacteristics: CameraCharacteristics = route.c,
+        expectedRawSize: Size? = route.effectiveRaw
     ): File {
         val id = "${System.currentTimeMillis()}-${UUID.randomUUID()}"
         val stage = File(base, ".$id")
         val folder = File(base, id)
         try {
             check(stage.mkdirs()) { "Cannot create capture directory" }
-            require(width == route.raw?.width && height == route.raw.height) { "ZSL RAW geometry mismatch" }
+            require(expectedRawSize == null || (width == expectedRawSize.width && height == expectedRawSize.height)) { "ZSL RAW geometry mismatch" }
             val dup = buffer.duplicate().order(java.nio.ByteOrder.nativeOrder())
             dup.rewind()
             require(dup.isDirect && dup.remaining() >= width * height * 2) { "Invalid ZSL RAW buffer" }
             val dngFile = File(stage, "original.dng")
-            DngCreator(route.c, result).use { creator ->
+            DngCreator(sensorCharacteristics, result).use { creator ->
                 creator.setOrientation(orientation)
                 FileOutputStream(dngFile).use { stream ->
                     creator.writeByteBuffer(stream, Size(width, height), dup, 0L)
@@ -748,16 +754,27 @@ internal class Storage(private val context: Context, val tables: Tables) {
         }
     }
 
+    fun exportCompatibilityReportJson(reportJson: String, model: String = android.os.Build.MODEL): File {
+        val dir = File(cache, "exports").apply { mkdirs() }
+        dir.listFiles()?.filter { it.lastModified() < System.currentTimeMillis() - 86400000 }?.forEach { it.delete() }
+        val safeModel = model.replace(Regex("[^a-zA-Z0-9._-]+"), "_").trim('_').ifBlank { "device" }
+        val file = File(dir, "PureRAW-camera-compatibility-$safeModel.json")
+        file.writeText(reportJson, Charsets.UTF_8)
+        return file
+    }
+
     fun export(
         folders: List<File>,
         diagnostics: String,
-        diagnosticsLog: CaptureDiagnosticsLog? = null
-    ): File = exportWithReport(folders, diagnostics, diagnosticsLog).zip
+        diagnosticsLog: CaptureDiagnosticsLog? = null,
+        compatibilityReportJson: String? = null
+    ): File = exportWithReport(folders, diagnostics, diagnosticsLog, compatibilityReportJson).zip
 
     fun exportWithReport(
         folders: List<File>,
         diagnostics: String,
-        diagnosticsLog: CaptureDiagnosticsLog? = null
+        diagnosticsLog: CaptureDiagnosticsLog? = null,
+        compatibilityReportJson: String? = null
     ): DiagnosticZipResult {
         val dir = File(cache, "exports").apply { mkdirs() }
         dir.listFiles()?.filter { it.lastModified() < System.currentTimeMillis() - 86400000 }?.forEach { it.delete() }
@@ -770,6 +787,7 @@ internal class Storage(private val context: Context, val tables: Tables) {
             tempDir = cache,
             intervalFile = interval,
             diagnosticsLog = diagnosticsLog,
+            compatibilityReportJson = compatibilityReportJson,
             verifyDng = { path -> Native.process(path, "", true) },
             failuresOut = failures
         )
@@ -940,6 +958,7 @@ internal fun exportDiagnosticZip(
     tempDir: File,
     intervalFile: File? = null,
     diagnosticsLog: CaptureDiagnosticsLog? = null,
+    compatibilityReportJson: String? = null,
     verifyDng: (String) -> Unit,
     failuresOut: MutableList<ExportItemFailure>? = null
 ): File {
@@ -955,6 +974,11 @@ internal fun exportDiagnosticZip(
             z.putNextEntry(ZipEntry("session.json"))
             z.write(diagnostics.toByteArray())
             z.closeEntry()
+            if (!compatibilityReportJson.isNullOrBlank()) {
+                z.putNextEntry(ZipEntry("camera_compatibility.json"))
+                z.write(compatibilityReportJson.toByteArray(Charsets.UTF_8))
+                z.closeEntry()
+            }
             diagnosticsLog?.writeToZip(z)
             if (intervalFile != null && intervalFile.isFile) entry("last-interval.json", intervalFile)
             val capturesManifest = JSONArray()

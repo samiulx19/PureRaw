@@ -4,16 +4,16 @@ PureRAW is an experimental, open-source computational photography camera applica
 
 All image capture, fusion, color processing, and storage happen locally on the device. PureRAW includes **no cloud uploads, no analytics, no automatic telemetry, no location/GPS tagging, and no generative AI upscaling or skin/texture synthesis**.
 
-- **Android (Active Beta — V0.12.7):** Independent Camera2 + Kotlin/Compose + C++/Vulkan computational RAW camera inside [`Android/`](Android/). See [`BETA_TESTING.md`](BETA_TESTING.md) to test on Android devices.
+- **Android (Active Beta — V0.12.8):** Independent Camera2 + Kotlin/Compose + C++/Vulkan computational RAW camera inside [`Android/`](Android/). See [`BETA_TESTING.md`](BETA_TESTING.md) to test on Android devices.
 - **iOS (Frozen Reference — V0.9.0):** Native Swift/AVFoundation/Metal Bayer DNG camera (`App/`, `Core/`, `Tests/`), preserved untouched.
 
 ---
 
-## PureRAW Android (V0.12.7 — Experimental Beta)
+## PureRAW Android (V0.12.8 — Experimental Beta)
 
 ### Implemented Features
 
-- **Android Camera2 API Integration:** Public physical/logical rear camera discovery, native optical focal-length routing (no privileged vendor APIs), and real-time OpenGL ES 3.0 viewfinder with focus peaking, highlight zebras, shadow warning, live Luma/RGB histograms, composition guides, and electronic level.
+- **Universal Android Camera2 Multi-Camera Discovery & 3-Tier Routing:** Public `cameraIdList` and logical `physicalCameraIds` enumeration (no hardcoded camera IDs, no privileged vendor APIs), 3-tier routing (**Direct Physical**, **Logical-Physical** with hybrid/compact fallbacks, and runtime-verified **Logical-Zoom**), per-sensor calibration isolation (`SensorCalibrationResolver`), and real-time OpenGL ES 3.0 viewfinder with focus peaking, highlight zebras, shadow warning, live Luma/RGB histograms, composition guides, and electronic level.
 - **Manual Controls & Sensor-Calibrated White Balance:**
   - Independent **Manual ISO, shutter speed, manual focus / tap-to-focus / AE-AF lock**, and **EV compensation** (including Auto ISO ceiling and minimum shutter constraints).
   - **Sensor-calibrated Manual Kelvin white balance** (`2000 K–10000 K`) derived directly from each physical sensor's Camera2 calibration matrices (`ColorTransform1/2`, `CalibrationTransform1/2`, `ReferenceIlluminant1/2`) with compatible `COLOR_CORRECTION_GAINS`, `COLOR_CORRECTION_TRANSFORM`, explicit DNG `AsShotNeutral` serialization, and native Camera2 AWB scene presets.
@@ -25,7 +25,7 @@ All image capture, fusion, color processing, and storage happen locally on the d
   - Experimental **G7 Natural** scene-adaptive photographic pipeline (per-sensor DNG calibration self-consistency audit, noise-aware scene/subject exposure placement, grounded black-floor local tone mapping, dual-estimator illuminant adaptation bypassed during manual WB, OpenDRT-inspired display transform) plus preserved **G6 Natural/Classic** and legacy 33³ tetrahedral LUT profiles.
   - **Native C++17 & Vulkan Compute Engine:** Hardware-accelerated Vulkan compute backend for burst alignment, FFT fusion, chroma denoising, and G7/G6 rendering with automatic CPU fallback and verified CPU/Vulkan numerical parity.
 - **Built-In Library & Voluntary Export:**
-  - Asynchronous, crash-recoverable processing queue with provisional thumbnails, full-screen review, offline re-development from fused or single-frame DNGs, privacy-verified JPEG/DNG/Flat-DNG export, and strictly **voluntary** diagnostic ZIP export (no automatic uploads).
+  - Asynchronous, crash-recoverable processing queue with provisional thumbnails, full-screen review, offline re-development from fused or single-frame DNGs, privacy-verified JPEG/DNG/Flat-DNG export, and strictly **voluntary** standalone Camera Compatibility Report JSON (works with zero photos) and diagnostic ZIP exports (no automatic uploads).
 
 ### Known Limitations & Device Compatibility
 

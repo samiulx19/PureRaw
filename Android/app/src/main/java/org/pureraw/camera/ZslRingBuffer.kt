@@ -29,7 +29,9 @@ internal data class ZslFrameSnapshot(
     val black: FloatArray,
     val white: Float,
     val noiseS: Float,
-    val hasDngMetadata: Boolean
+    val hasDngMetadata: Boolean,
+    val activePhysicalId: String? = null,
+    val sensorCharacteristics: C? = null
 ) {
     fun toBurstFrameData(isShortBracket: Boolean = false): BurstFrameData = BurstFrameData(
         buffer = buffer,
@@ -42,7 +44,8 @@ internal data class ZslFrameSnapshot(
         white = white,
         noiseS = noiseS,
         timestampNs = timestampNs,
-        isShortBracket = isShortBracket
+        isShortBracket = isShortBracket,
+        activePhysicalId = activePhysicalId
     )
 }
 
@@ -53,7 +56,8 @@ internal data class ZslFrameCriteria(
     val maxExposureNs: Long? = null,
     val aeOverrideActive: Boolean = false,
     val exposureOffsetEv: Double = 0.0,
-    val isManualMode: Boolean = false
+    val isManualMode: Boolean = false,
+    val expectedActivePhysicalId: String? = null
 )
 
 internal data class ZslTakeResult(
@@ -74,10 +78,19 @@ internal object ZslExposurePolicy {
     const val SHORT_REQUESTED_MIN_GAIN = 1.35f
     const val BASE_UNEXPECTED_SHORT_GAIN = 1.50f
 
-    fun isFrameCompatible(frameIso: Int, frameNs: Long, criteria: ZslFrameCriteria): Boolean {
+    fun isFrameCompatible(
+        frameIso: Int,
+        frameNs: Long,
+        criteria: ZslFrameCriteria,
+        frameActivePhysicalId: String? = null
+    ): Boolean {
         if (criteria.isManualMode) return false
         if (abs(criteria.exposureOffsetEv) >= 0.12) return false
         if (frameIso <= 0 || frameNs <= 0L) return false
+        val expPhys = criteria.expectedActivePhysicalId
+        if (expPhys != null && frameActivePhysicalId != null && expPhys != frameActivePhysicalId) {
+            return false
+        }
 
         // Strictly enforce configured Auto ISO ceiling and minimum shutter limit (with 5% sensor quantization margin)
         val maxIso = criteria.maxIsoLimit
@@ -308,11 +321,22 @@ internal class ZslRoutePausePolicy(
     private val daylightResumeMinWaitMs: Long = 3_000L
 ) {
     private val permanentlyDisabled = mutableSetOf<String>()
+    private val healthyRoutes = mutableSetOf<String>()
     private val pausedUntilMs = mutableMapOf<String, Long>()
     private val pausedAtMs = mutableMapOf<String, Long>()
     private val pausedInLowLight = mutableMapOf<String, Boolean>()
     private val transientStreak = mutableMapOf<String, Int>()
     private val stalledDeliveryCount = mutableMapOf<String, Int>()
+
+    fun statusSnapshot(nowMs: Long): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        for (k in healthyRoutes) out[k] = "healthy"
+        for ((k, until) in pausedUntilMs) {
+            if (nowMs < until) out[k] = "transiently_paused"
+        }
+        for (k in permanentlyDisabled) out[k] = "permanently_disabled"
+        return out
+    }
 
     fun isPermanentlyDisabled(routeKey: String): Boolean = routeKey in permanentlyDisabled
 
@@ -360,6 +384,7 @@ internal class ZslRoutePausePolicy(
     }
 
     fun recordHealthy(routeKey: String) {
+        healthyRoutes.add(routeKey)
         transientStreak.remove(routeKey)
         stalledDeliveryCount.remove(routeKey)
         pausedUntilMs.remove(routeKey)
@@ -428,6 +453,8 @@ internal class ZslRingBuffer(
         var white: Float = 1023f
         var noiseS: Float = 0f
         var hasDngMetadata: Boolean = false
+        var activePhysicalId: String? = null
+        var sensorCharacteristics: C? = null
     }
 
     private var allocWidth: Int = 0
@@ -435,7 +462,7 @@ internal class ZslRingBuffer(
     private var slots: Array<Slot> = emptyArray()
     private var writeCursor: Int = 0
     private val pendingImages = LinkedHashMap<Long, Image>()
-    private val pendingResults = LinkedHashMap<Long, Pair<TotalCaptureResult, R>>()
+    private val pendingResults = LinkedHashMap<Long, Triple<TotalCaptureResult, R, Pair<String?, C>>>()
     var matchedCount: Int = 0
         private set
     var headroomPaused: Boolean = false
@@ -480,6 +507,8 @@ internal class ZslRingBuffer(
             s.buffer = null
             s.result = null
             s.logical = null
+            s.activePhysicalId = null
+            s.sensorCharacteristics = null
         }
         slots = emptyArray()
         allocWidth = 0
@@ -496,17 +525,17 @@ internal class ZslRingBuffer(
         pendingResults.clear()
     }
 
-    fun onRepeatingImage(img: Image, route: Route) {
-        val rawSize = route.raw
-        if (rawSize == null || img.width != rawSize.width || img.height != rawSize.height ||
-            oomEncountered || headroomPaused) {
+    fun onRepeatingImage(img: Image, route: Route, expectedRawSize: android.util.Size? = route.effectiveRaw) {
+        if (expectedRawSize == null || img.width != expectedRawSize.width || img.height != expectedRawSize.height ||
+            oomEncountered || headroomPaused
+        ) {
             onImageClose(img)
             return
         }
         val ts = img.timestamp
-        val resPair = pendingResults.remove(ts)
-        if (resPair != null) {
-            ingestMatched(img, route, resPair.first, resPair.second)
+        val resTriple = pendingResults.remove(ts)
+        if (resTriple != null) {
+            ingestMatched(img, resTriple.third.second, resTriple.third.first, resTriple.first, resTriple.second)
         } else {
             while (pendingImages.size >= 2) {
                 val oldest = pendingImages.keys.first()
@@ -516,21 +545,33 @@ internal class ZslRingBuffer(
         }
     }
 
-    fun onRepeatingResult(logical: TotalCaptureResult, res: R, route: Route) {
+    fun onRepeatingResult(
+        logical: TotalCaptureResult,
+        res: R,
+        route: Route,
+        activePhysicalId: String? = null,
+        sensorCharacteristics: C = route.c
+    ) {
         if (oomEncountered || headroomPaused) return
         val ts = res[R.SENSOR_TIMESTAMP] ?: return
         val img = pendingImages.remove(ts)
         if (img != null) {
-            ingestMatched(img, route, logical, res)
+            ingestMatched(img, sensorCharacteristics, activePhysicalId, logical, res)
         } else {
             while (pendingResults.size >= 6) {
                 pendingResults.remove(pendingResults.keys.first())
             }
-            pendingResults[ts] = logical to res
+            pendingResults[ts] = Triple(logical, res, activePhysicalId to sensorCharacteristics)
         }
     }
 
-    private fun ingestMatched(img: Image, route: Route, logical: TotalCaptureResult, res: R) {
+    private fun ingestMatched(
+        img: Image,
+        sensorCharacteristics: C,
+        activePhysicalId: String?,
+        logical: TotalCaptureResult,
+        res: R
+    ) {
         try {
             val w = img.width
             val h = img.height
@@ -583,10 +624,10 @@ internal class ZslRingBuffer(
             if (dynBlack != null && dynBlack.size >= 4) {
                 for (i in 0..3) slot.black[i] = dynBlack[i]
             } else {
-                val staticBl = route.c[C.SENSOR_BLACK_LEVEL_PATTERN]
+                val staticBl = sensorCharacteristics[C.SENSOR_BLACK_LEVEL_PATTERN]
                 for (i in 0..3) slot.black[i] = staticBl?.getOffsetForIndex(i % 2, i / 2)?.toFloat() ?: 64f
             }
-            slot.white = (res[R.SENSOR_DYNAMIC_WHITE_LEVEL] ?: route.c[C.SENSOR_INFO_WHITE_LEVEL] ?: 1023).toFloat()
+            slot.white = (res[R.SENSOR_DYNAMIC_WHITE_LEVEL] ?: sensorCharacteristics[C.SENSOR_INFO_WHITE_LEVEL] ?: 1023).toFloat()
             val noiseArr = res[R.SENSOR_NOISE_PROFILE]
             slot.noiseS = if (noiseArr != null && noiseArr.isNotEmpty() && noiseArr[0].first.isFinite()) {
                 noiseArr[0].first.toFloat()
@@ -594,6 +635,8 @@ internal class ZslRingBuffer(
             // DngCreator.writeByteBuffer requires valid neutral color point and color correction metadata
             slot.hasDngMetadata = (res[R.SENSOR_NEUTRAL_COLOR_POINT] != null) &&
                 (res[R.COLOR_CORRECTION_GAINS] != null)
+            slot.activePhysicalId = activePhysicalId
+            slot.sensorCharacteristics = sensorCharacteristics
             slot.valid = true
             matchedCount++
         } catch (_: Throwable) {
@@ -634,18 +677,22 @@ internal class ZslRingBuffer(
         var rejected = 0
         for (s in candidates) {
             if (taken.size >= maxFrames) break
-            if (!ZslExposurePolicy.isFrameCompatible(s.effectiveIso, s.exposureNs, resolvedCriteria)) {
+            if (!ZslExposurePolicy.isFrameCompatible(s.effectiveIso, s.exposureNs, resolvedCriteria, s.activePhysicalId)) {
                 rejected++
                 continue
             }
             val buf = s.buffer ?: continue
             val res = s.result ?: continue
             val log = s.logical ?: continue
+            val physId = s.activePhysicalId
+            val sChars = s.sensorCharacteristics
             // Detach buffer ownership cleanly so the ring cannot overwrite it while capture uses it
             s.buffer = null
             s.valid = false
             s.result = null
             s.logical = null
+            s.activePhysicalId = null
+            s.sensorCharacteristics = null
             buf.rewind()
             taken.add(
                 ZslFrameSnapshot(
@@ -663,7 +710,9 @@ internal class ZslRingBuffer(
                     black = s.black.clone(),
                     white = s.white,
                     noiseS = s.noiseS,
-                    hasDngMetadata = s.hasDngMetadata
+                    hasDngMetadata = s.hasDngMetadata,
+                    activePhysicalId = physId,
+                    sensorCharacteristics = sChars
                 )
             )
         }

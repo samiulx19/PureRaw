@@ -48,6 +48,7 @@ internal fun SettingsScreen(
     onSetLogJson: (Boolean) -> Unit,
     onSelectRoute: (Route) -> Unit,
     onExportCapabilities: () -> Unit,
+    onExportCompatibilityJson: () -> Unit,
     onViewIntervalReport: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -76,6 +77,10 @@ internal fun SettingsScreen(
                 },
                 onExportCapabilities = {
                     onExportCapabilities()
+                    onDismiss()
+                },
+                onExportCompatibilityJson = {
+                    onExportCompatibilityJson()
                     onDismiss()
                 },
                 onViewIntervalReport = onViewIntervalReport,
@@ -332,7 +337,17 @@ internal fun SettingsScreen(
                         value = "Routes & Telemetry",
                         onClick = { showDiagnostics = true }
                     )
+                    SectionDivider()
+                    SettingActionRow(
+                        title = "Export Camera Compatibility Report",
+                        trailing = "JSON",
+                        onClick = {
+                            onExportCompatibilityJson()
+                            onDismiss()
+                        }
+                    )
                 }
+                SectionFooter("Camera Compatibility Report exports device model, Android version, camera IDs, RAW/ZSL support, and rejected lenses with zero photos taken (no images, GPS, or serial numbers).")
 
                 // 5. ABOUT
                 SectionHeader("About")
@@ -374,6 +389,7 @@ private fun DeveloperDiagnosticsPane(
     onSetSuperResZoom: (SuperResZoom) -> Unit,
     onSelectRoute: (Route) -> Unit,
     onExportCapabilities: () -> Unit,
+    onExportCompatibilityJson: () -> Unit,
     onViewIntervalReport: () -> Unit,
     onBack: () -> Unit,
     onDone: () -> Unit
@@ -494,9 +510,20 @@ private fun DeveloperDiagnosticsPane(
                     expanded = capsExpanded,
                     onToggle = { capsExpanded = !capsExpanded }
                 ) {
-                    SettingValueRow("Route ID", listOfNotNull(r.openId, r.physical).joinToString(" → "), showChevron = false)
+                    SettingValueRow("Route ID", listOfNotNull(r.openId, r.targetPhysicalId ?: r.physical).joinToString(" → "), showChevron = false)
                     SectionDivider()
-                    SettingValueRow("RAW stream", r.raw?.let { "${it.width} × ${it.height}" } ?: "Unavailable", showChevron = false)
+                    SettingValueRow(
+                        "Routing strategy",
+                        r.zoomRatio?.let { "${r.strategy.displayLabel} (%.2fx)".format(it) } ?: r.strategy.displayLabel,
+                        showChevron = false
+                    )
+                    SectionDivider()
+                    SettingValueRow(
+                        "RAW stream",
+                        r.effectiveRaw?.let { "${it.width} × ${it.height}" }
+                            ?: "Unavailable (${r.rawSupportReason ?: "unsupported"})",
+                        showChevron = false
+                    )
                     SectionDivider()
                     SettingValueRow("Preview stream", "${r.preview.width} × ${r.preview.height}", showChevron = false)
                     SectionDivider()
@@ -543,9 +570,10 @@ private fun DeveloperDiagnosticsPane(
                 ) {
                     state.allRoutes.forEachIndexed { i, candidate ->
                         val active = state.activeRoute?.key == candidate.key
+                        val rawTag = if (candidate.effectiveRaw != null) "RAW" else "Preview"
                         SettingValueRow(
-                            title = "${candidate.name()} · ${if (candidate.raw != null) "RAW" else "Preview"}",
-                            value = listOfNotNull(candidate.openId, candidate.physical).joinToString(" → "),
+                            title = "${candidate.name()} · $rawTag · ${candidate.strategy.displayLabel}",
+                            value = candidate.key,
                             accentValue = active,
                             onClick = { onSelectRoute(candidate) }
                         )
@@ -559,6 +587,12 @@ private fun DeveloperDiagnosticsPane(
         SectionHeader("Exports & Reports")
         SectionCard {
             SettingActionRow(
+                title = "Export Camera Compatibility Report",
+                trailing = "JSON",
+                onClick = onExportCompatibilityJson
+            )
+            SectionDivider()
+            SettingActionRow(
                 title = "Export diagnostic logs & capabilities",
                 trailing = if (state.diagnosticLogCount > 0) "ZIP · ${state.diagnosticLogCount}" else "ZIP",
                 onClick = onExportCapabilities
@@ -568,7 +602,7 @@ private fun DeveloperDiagnosticsPane(
                 SettingActionRow("View last interval report", onClick = onViewIntervalReport)
             }
         }
-        SectionFooter("Exports camera capabilities plus persistent capture/session logs (survives failures and restarts; works even when zero photos were saved; excludes private image data).")
+        SectionFooter("Standalone JSON reports camera hierarchy, routes, RAW/ZSL support, and rejected lenses with zero photos. ZIP adds persistent capture/session logs (excludes private image data).")
     }
 }
 

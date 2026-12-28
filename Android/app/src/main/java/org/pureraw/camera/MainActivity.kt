@@ -581,6 +581,7 @@ internal class MainActivity : ComponentActivity() {
                             onSetLogJson = { prefs.logCaptureJson = it; syncPrefsToState() },
                             onSelectRoute = { selectRoute(it) },
                             onExportCapabilities = { confirmAndExportZip(emptyList()) },
+                            onExportCompatibilityJson = { confirmAndExportCompatibilityJson() },
                             onViewIntervalReport = {
                                 val f = File(filesDir, "interval.json")
                                 if (f.isFile) intervalReportDialogText = f.readText()
@@ -849,9 +850,9 @@ internal class MainActivity : ComponentActivity() {
         }
         val savedKey = prefs.prefs.getString("lens", null)
         val candidate = all.find { it.key == savedKey }
-            ?: optical.firstOrNull { it.raw != null && it.manual() }
-            ?: all.firstOrNull { it.raw != null && it.physical == null }
-            ?: all.firstOrNull { it.raw != null }
+            ?: optical.firstOrNull { it.effectiveRaw != null && it.manual() }
+            ?: all.firstOrNull { it.effectiveRaw != null && it.strategy == RoutingStrategy.DIRECT_PHYSICAL }
+            ?: all.firstOrNull { it.effectiveRaw != null }
             ?: all.firstOrNull()
         uiState = uiState.copy(allRoutes = all)
         if (candidate != null) selectRoute(candidate)
@@ -907,7 +908,7 @@ internal class MainActivity : ComponentActivity() {
             metered = effIso * v.ns.toDouble()
         }
         var vis = uiState.visibleLenses
-        if (r.physical == null && v.active != null && activePhysicalByOpen[r.openId] != v.active) {
+        if (r.strategy == RoutingStrategy.DIRECT_PHYSICAL && v.active != null && activePhysicalByOpen[r.openId] != v.active) {
             val prevActive = activePhysicalByOpen[r.openId]
             activePhysicalByOpen[r.openId] = v.active
             vis = rebuildVisibleLenses(r, uiState.allRoutes)
@@ -1173,7 +1174,7 @@ internal class MainActivity : ComponentActivity() {
                 uiState.capturing -> "ui_capture_in_flight" to "Capture in progress…"
                 uiState.phase != CameraPhase.RUNNING -> "ui_phase_${uiState.phase.name.lowercase()}" to "Camera still configuring · try again"
                 r == null -> "ui_no_route" to "No lens ready"
-                r.raw == null -> "ui_no_raw_stream" to "RAW unavailable on this lens"
+                r.effectiveRaw == null -> "ui_no_raw_stream" to "RAW unavailable on this lens"
                 uiState.processingCount >= processingQueue.maxDepth() -> "ui_queue_full" to "Processing queue full · wait a moment"
                 else -> "ui_not_ready" to "Camera not ready · try again"
             }
@@ -1455,9 +1456,12 @@ internal class MainActivity : ComponentActivity() {
             confirmLabel = "Create ZIP"
         ) {
             val progressTitle = if (count == 0) "Creating diagnostic report ZIP…" else "Creating diagnostics ZIP ($count)…"
+            val displayedSnapshot = uiState.visibleLenses
+            val activeKeySnapshot = uiState.activeRoute?.key
             runOfflineWork(progressTitle, {
                 val snapshot = camera.surveySnapshotBlocking()
-                storage.exportWithReport(folders, snapshot, diagnosticsLog)
+                val compatJson = camera.compatibilityReportBlocking(displayedSnapshot, activeKeySnapshot)
+                storage.exportWithReport(folders, snapshot, diagnosticsLog, compatJson)
             }) { result ->
                 if (result.failures.isNotEmpty()) {
                     val summary = formatExportFailureSummary(result.failures)
@@ -1472,6 +1476,23 @@ internal class MainActivity : ComponentActivity() {
                     ).show()
                 }
                 shareFiles(listOf(result.zip), "application/zip")
+            }
+        }
+    }
+
+    private fun confirmAndExportCompatibilityJson() {
+        pendingShareConfirm = ShareRequest(
+            title = "Export Camera Compatibility Report?",
+            message = "Exports a small standalone JSON containing device model, Android version, public/logical/physical camera IDs, RAW & ZSL capabilities, discovered/rejected lenses, and Camera2 session results. Works with zero photos and excludes all images, GPS, and serial numbers.",
+            confirmLabel = "Export JSON"
+        ) {
+            val displayedSnapshot = uiState.visibleLenses
+            val activeKeySnapshot = uiState.activeRoute?.key
+            runOfflineWork("Generating Camera Compatibility Report…", {
+                val reportJson = camera.compatibilityReportBlocking(displayedSnapshot, activeKeySnapshot)
+                storage.exportCompatibilityReportJson(reportJson, Build.MODEL)
+            }) { file ->
+                shareFiles(listOf(file), "application/json")
             }
         }
     }

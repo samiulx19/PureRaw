@@ -417,7 +417,7 @@ internal fun CameraScreen(
                 .then(
                     if (active) Modifier.border(1.2.dp, CameraStyle.Accent, CircleShape) else Modifier
                 )
-                .alpha(if (lens.raw == null) 0.55f else 1f)
+                .alpha(if (lens.effectiveRaw == null) 0.55f else 1f)
                 .clickable(enabled = canSelectLens) {
                     if (!active) {
                         hapticTick()

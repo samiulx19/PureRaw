@@ -101,6 +101,13 @@ internal class Camera(
     private val zslWatchdog = ZslWatchdog()
     private val wbFallbackCache = ManualWbFallbackCache()
     private var lastActivePhysicalId: String? = null
+    private var activeStreamMode: SessionStreamMode = SessionStreamMode.DIRECT_PREVIEW_ONLY
+    private var activeRawSize: android.util.Size? = null
+    private var activeReaderMaxImages: Int = READER_MAX_IMAGES
+    private var logicalZoomOpticalVerified: Boolean = false
+    private var logicalZoomVerifyWarned: Boolean = false
+    private var logicalZoomPreviewStartMs: Long = 0L
+    private val camera2Errors = mutableListOf<String>()
     private var zslStreamingNow = false
     @Volatile private var latestTelemetry: PreviewTelemetry? = null
     @Volatile private var latestGyroRadPerSec: Double = 0.0
@@ -150,6 +157,11 @@ internal class Camera(
         runCatching { Log.i(TAG, msg) }
     }
 
+    private fun recordCamera2Error(msg: String) {
+        if (camera2Errors.size >= 64) camera2Errors.removeAt(0)
+        camera2Errors.add("${CaptureLifecycleRecord.utcIso8601(System.currentTimeMillis())} $msg")
+    }
+
     private fun trackImageAcquired(): Int {
         val cur = readerOutstanding.incrementAndGet()
         var prevPeak = readerPeakOutstanding.get()
@@ -194,22 +206,29 @@ internal class Camera(
         val zslPreFrames: List<ZslFrameSnapshot> = emptyList(),
         val zslRejectedCount: Int = 0,
         val postExpectedCount: Int = burstPlan.frameCount,
+        // Unified timestamp-indexed state for BOTH single-frame and multi-frame captures
+        val expectedRawSize: android.util.Size? = null,
+        val streamMode: SessionStreamMode = SessionStreamMode.DIRECT_PREVIEW_RAW,
         var gateHeld: Boolean = true
     ) {
         // Unified timestamp-indexed state for BOTH single-frame and multi-frame captures
         val expectedTimestamps = LinkedHashSet<Long>()
         val pendingImages = LinkedHashMap<Long, Image>()
-        val pendingResults = LinkedHashMap<Long, Triple<TotalCaptureResult, R, Boolean>>()
+        val pendingResults = LinkedHashMap<Long, Triple<TotalCaptureResult, ResolvedSensorFrame, Boolean>>()
 
         // Single-frame matched result holder + timestamp-indexed matcher
         var singleMatcher: SingleFrameRawMatcher<Image>? = null
         var result: R? = null
         var logical: TotalCaptureResult? = null
+        var sensorCharacteristics: C? = null
+        var activePhysicalId: String? = null
 
         // Multi-frame burst state (bounded: at most 1 open bestImage + small pending map)
         var bestImage: Image? = null
         var bestResult: R? = null
         var bestLogical: TotalCaptureResult? = null
+        var bestSensorCharacteristics: C? = null
+        var bestActivePhysicalId: String? = null
         var bestIsShort: Boolean = false
         var bestSharpness: Double = -1.0
         var bestIndex: Int = 0
@@ -243,7 +262,9 @@ internal class Camera(
         if (text.isNotEmpty()) survey.log(text)
         val capturingNow = shot != null || pendingPrecapture != null
         val pendingTotal = totalPendingCount()
-        val canShoot = active && ready && reader != null && session != null && device != null &&
+        val opticalRawReady = reader != null &&
+            (!activeStreamMode.requiresRuntimeOpticalVerification || logicalZoomOpticalVerified)
+        val canShoot = active && ready && opticalRawReady && session != null && device != null &&
             !capturingNow && pendingTotal < processingQueue.maxDepth()
         onStatus(
             CameraStatusSnapshot(
@@ -272,6 +293,7 @@ internal class Camera(
             }
             failureCount++
             val errDetail = t.message ?: t.javaClass.simpleName
+            recordCamera2Error("protect(${route?.key ?: "none"}): $errDetail")
             diagnosticsLog.recordEvent(
                 category = "camera_error",
                 message = errDetail,
@@ -514,7 +536,6 @@ internal class Camera(
                         r = r,
                         camera = dev,
                         token = token,
-                        raw = r.raw != null,
                         trace = SwitchTrace(mode = "rebindSurface", startMs = startMs, teardownMs = teardownMs, openMs = 0L)
                     )
                 }
@@ -588,7 +609,7 @@ internal class Camera(
         lastAeState = null
         diagnosticsLog.recordEvent(
             category = "route",
-            message = "Opening ${r.key} (${r.name()}, manual=${r.manual()}, raw=${r.raw})",
+            message = "Opening ${r.key} (${r.name()}, strategy=${r.strategy.wireName}, manual=${r.manual()}, raw=${r.effectiveRaw})",
             fields = JSONObject()
                 .put("generation", token)
                 .put("openId", r.openId)
@@ -618,7 +639,6 @@ internal class Camera(
                     r = r,
                     camera = prevDevice,
                     token = token,
-                    raw = r.raw != null,
                     trace = SwitchTrace(mode = "sameDevice", startMs = startMs, teardownMs = teardownMs, openMs = 0L)
                 )
             }
@@ -659,7 +679,6 @@ internal class Camera(
                             r = r,
                             camera = camera,
                             token = token,
-                            raw = r.raw != null,
                             trace = SwitchTrace(mode = mode, startMs = startMs, teardownMs = teardownMs, openMs = openMs)
                         )
                     }
@@ -693,12 +712,44 @@ internal class Camera(
         }
     }
 
-    private fun configure(r: Route, camera: CameraDevice, token: Int, raw: Boolean, trace: SwitchTrace) {
+    private fun configure(r: Route, camera: CameraDevice, token: Int, trace: SwitchTrace) {
+        val plan = buildSessionPlan(r, preferredMaxImages = READER_MAX_IMAGES, compactMaxImages = 3)
+        configurePlanStep(r, camera, token, plan, stepIndex = 0, trace = trace)
+    }
+
+    private fun configurePlanStep(
+        r: Route,
+        camera: CameraDevice,
+        token: Int,
+        plan: List<SessionPlanStep>,
+        stepIndex: Int,
+        trace: SwitchTrace
+    ) {
         retireReaderAsync()
+        val step = plan.getOrNull(stepIndex) ?: run {
+            publish("Preview unavailable · all stream combinations rejected", CameraPhase.FAILED)
+            return
+        }
         val configStartMs = SystemClock.elapsedRealtime()
         fun failed(reason: String) {
             if (token != generation) return
-            if (trace.mode == "rebindSurface") {
+            val attempt = SessionConfigAttempt(
+                timestampUtc = CaptureLifecycleRecord.utcIso8601(System.currentTimeMillis()),
+                routeKey = r.key,
+                strategy = r.strategy.wireName,
+                streamMode = step.mode.wireName,
+                rawSize = step.rawSize?.toString(),
+                previewSize = r.preview.toString(),
+                maxImages = step.maxImages,
+                zslRequested = false,
+                succeeded = false,
+                error = reason
+            )
+            survey.recordSessionAttempt(attempt)
+            recordCamera2Error("configure(${r.key}/${step.mode.wireName}): $reason")
+            diagnosticsLog.recordEvent("session_config", "Rejected ${r.key} ${step.mode.wireName}: $reason", attempt.toJson())
+
+            if (trace.mode == "rebindSurface" && stepIndex == 0) {
                 // Kept-open CameraDevice may have been evicted silently while in Gallery/Review;
                 // close it and reopen cleanly once instead of stranding preview on a black screen.
                 logInfo("Surface rebind failed on ${r.label} ($reason); reopening device")
@@ -710,19 +761,19 @@ internal class Camera(
                     return
                 }
             }
-            if (raw) {
-                logInfo("${r.label} RAW session failed · $reason")
-                protect { configure(r, camera, token, false, trace) }
+            if (stepIndex + 1 < plan.size) {
+                logInfo("${r.label} [${step.mode.wireName}] rejected ($reason); trying ${plan[stepIndex + 1].mode.wireName}")
+                protect { configurePlanStep(r, camera, token, plan, stepIndex + 1, trace) }
             } else {
                 publish("Preview unavailable · $reason", CameraPhase.FAILED)
             }
         }
         try {
-            if (raw) {
-                val size = requireNotNull(r.raw)
-                // maxImages=8 gives safe headroom for continuous ZSL + burst streaming while
-                // fast dngIo closes reference images immediately after writing original.dng.
-                reader = ImageReader.newInstance(size.width, size.height, ImageFormat.RAW_SENSOR, READER_MAX_IMAGES).apply {
+            val wantRaw = step.mode.includesRaw && step.rawSize != null
+            if (wantRaw) {
+                val size = requireNotNull(step.rawSize)
+                val maxImgs = step.maxImages.coerceAtLeast(2)
+                reader = ImageReader.newInstance(size.width, size.height, ImageFormat.RAW_SENSOR, maxImgs).apply {
                     setOnImageAvailableListener({ source ->
                         if (token != generation || source !== reader) {
                             runCatching { source.acquireNextImage()?.close() }
@@ -741,7 +792,7 @@ internal class Camera(
                                         .put("generation", generation)
                                         .put("routeKey", r.key)
                                         .put("readerOutstanding", outCount)
-                                        .put("readerMaxImages", READER_MAX_IMAGES)
+                                        .put("readerMaxImages", maxImgs)
                                         .put("zslStreaming", zslStreamingNow)
                                 )
                                 if (zslStreamingNow) {
@@ -762,7 +813,7 @@ internal class Camera(
                                 closeTrackedImage(img)
                             } else if (pending == null || pending.finalized) {
                                 if (zslStreamingNow) {
-                                    zslRing.onRepeatingImage(img, r)
+                                    zslRing.onRepeatingImage(img, r, activeRawSize)
                                 } else {
                                     closeTrackedImage(img)
                                 }
@@ -775,8 +826,20 @@ internal class Camera(
                     }, queue)
                 }
             }
-            val outputs = listOfNotNull(surface, reader?.surface).map { s ->
-                OutputConfiguration(s).apply { r.physical?.let { setPhysicalCameraId(it) } }
+            val outputs = mutableListOf<OutputConfiguration>()
+            surface?.let { s ->
+                outputs.add(OutputConfiguration(s).apply {
+                    if (step.mode.pinsPreviewToPhysical && r.physical != null) {
+                        setPhysicalCameraId(r.physical)
+                    }
+                })
+            }
+            reader?.surface?.let { rs ->
+                outputs.add(OutputConfiguration(rs).apply {
+                    if (step.mode.pinsRawToPhysical && r.physical != null) {
+                        setPhysicalCameraId(r.physical)
+                    }
+                })
             }
             val callback = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
@@ -787,7 +850,26 @@ internal class Camera(
                     val now = SystemClock.elapsedRealtime()
                     val configMs = now - configStartMs
                     session = s
-                    logInfo("Configured ${r.label} (RAW=$raw) in ${configMs}ms")
+                    activeStreamMode = step.mode
+                    activeRawSize = if (wantRaw) step.rawSize else null
+                    activeReaderMaxImages = if (wantRaw) step.maxImages else 0
+                    logicalZoomOpticalVerified = wantRaw && !step.mode.requiresRuntimeOpticalVerification
+                    logicalZoomVerifyWarned = false
+                    logicalZoomPreviewStartMs = now
+                    val attempt = SessionConfigAttempt(
+                        timestampUtc = CaptureLifecycleRecord.utcIso8601(System.currentTimeMillis()),
+                        routeKey = r.key,
+                        strategy = r.strategy.wireName,
+                        streamMode = step.mode.wireName,
+                        rawSize = activeRawSize?.toString(),
+                        previewSize = r.preview.toString(),
+                        maxImages = activeReaderMaxImages,
+                        zslRequested = false,
+                        succeeded = true
+                    )
+                    survey.recordSessionAttempt(attempt)
+                    survey.recordRouteRuntimeStatus(r.key, step.mode, logicalZoomOpticalVerified)
+                    logInfo("Configured ${r.label} [${step.mode.wireName}] (RAW=$wantRaw, maxImg=$activeReaderMaxImages) in ${configMs}ms")
                     protect {
                         repeatPreview(trace.copy(configMs = configMs, repeatStartMs = now))
                     }
@@ -807,10 +889,11 @@ internal class Camera(
     }
 
     private fun <T> setRouteKey(b: Q.Builder, r: Route, key: Q.Key<T>, value: T) {
-        if (r.physical == null) {
+        val usePhysKey = r.physical != null && (activeStreamMode.pinsPreviewToPhysical || activeStreamMode.pinsRawToPhysical)
+        if (!usePhysKey) {
             b.set(key, value)
         } else {
-            runCatching { b.setPhysicalCameraKey(key, value, r.physical) }
+            runCatching { b.setPhysicalCameraKey(key, value, r.physical!!) }
                 .onFailure { b.set(key, value) }
         }
     }
@@ -923,17 +1006,18 @@ internal class Camera(
         val r = requireNotNull(route)
         val c = r.parent
         val dev = requireNotNull(device)
-        val b = if (r.physical != null) {
+        val template = if (still) CameraDevice.TEMPLATE_STILL_CAPTURE else CameraDevice.TEMPLATE_PREVIEW
+        val pinRequestToPhysical = r.physical != null && (
+            if (still) activeStreamMode.pinsRawToPhysical else activeStreamMode.pinsPreviewToPhysical
+        )
+        val b = if (pinRequestToPhysical && r.physical != null) {
             runCatching {
-                dev.createCaptureRequest(
-                    if (still) CameraDevice.TEMPLATE_STILL_CAPTURE else CameraDevice.TEMPLATE_PREVIEW,
-                    setOf(r.physical)
-                )
+                dev.createCaptureRequest(template, setOf(r.physical))
             }.getOrElse {
-                dev.createCaptureRequest(if (still) CameraDevice.TEMPLATE_STILL_CAPTURE else CameraDevice.TEMPLATE_PREVIEW)
+                dev.createCaptureRequest(template)
             }
         } else {
-            dev.createCaptureRequest(if (still) CameraDevice.TEMPLATE_STILL_CAPTURE else CameraDevice.TEMPLATE_PREVIEW)
+            dev.createCaptureRequest(template)
         }
         if (tag != null) b.setTag(tag)
         b.addTarget(if (still) requireNotNull(reader).surface else requireNotNull(surface))
@@ -941,6 +1025,13 @@ internal class Camera(
             reader?.surface?.let { b.addTarget(it) }
         }
         b.set(Q.CONTROL_MODE, Q.CONTROL_MODE_AUTO)
+        if (activeStreamMode.usesZoomRatio && Build.VERSION.SDK_INT >= 30 && r.zoomRatio != null) {
+            val zRange = r.zoomRatioRange
+            val targetZoom = if (zRange != null) r.zoomRatio.coerceIn(zRange.lower, zRange.upper) else r.zoomRatio
+            if (targetZoom.isFinite() && targetZoom > 0f) {
+                runCatching { b.set(Q.CONTROL_ZOOM_RATIO, targetZoom) }
+            }
+        }
 
         val control = controls
         val manualSolution: ManualWbSolution? = if (wbOverride != null) {
@@ -1053,10 +1144,11 @@ internal class Camera(
             b.set(Q.CONTROL_AF_MODE, Q.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         }
 
-        if ((still || includeZslRaw) && r.c[C.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES]?.contains(
+        val shadingChars = if (activeStreamMode.usesZoomRatio) r.parent else r.c
+        if ((still || includeZslRaw) && shadingChars[C.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES]?.contains(
                 Q.STATISTICS_LENS_SHADING_MAP_MODE_ON
             ) == true &&
-            Q.STATISTICS_LENS_SHADING_MAP_MODE in r.c.availableCaptureRequestKeys
+            Q.STATISTICS_LENS_SHADING_MAP_MODE in shadingChars.availableCaptureRequestKeys
         ) {
             b.set(Q.STATISTICS_LENS_SHADING_MAP_MODE, Q.STATISTICS_LENS_SHADING_MAP_MODE_ON)
         }
@@ -1069,7 +1161,10 @@ internal class Camera(
     private fun shouldStreamZsl(r: Route, nowMs: Long = SystemClock.elapsedRealtime()): Boolean =
         zslEnabledPref &&
             reader != null &&
-            r.raw != null &&
+            activeRawSize != null &&
+            activeReaderMaxImages >= 6 &&
+            (activeStreamMode == SessionStreamMode.DIRECT_PREVIEW_RAW ||
+                activeStreamMode == SessionStreamMode.PHYSICAL_BOTH_PREVIEW_RAW) &&
             r.syncMaxLatency == C.SYNC_MAX_LATENCY_PER_FRAME_CONTROL &&
             zslPolicy.canStream(r.key, nowMs) &&
             computationalMode != ComputationalMode.SINGLE_FRAME &&
@@ -1115,7 +1210,39 @@ internal class Camera(
                 val now = SystemClock.elapsedRealtime()
                 consecutivePreviewFailures = 0
                 liveFrames++
-                val v = r.physical?.let { physicalResults(result)[it] } ?: result
+                val resolved = SensorCalibrationResolver.resolve(
+                    route = r,
+                    streamMode = activeStreamMode,
+                    logicalResult = result,
+                    physicalResults = physicalResults(result),
+                    characteristicsById = survey.characteristicsById
+                )
+                val v = resolved.result
+                resolved.activePhysicalId?.let { survey.recordObservedActivePhysical(r.key, it) }
+
+                // Strategy C (LOGICAL_ZOOM): verify actual active physical camera & sensor calibration
+                // before enabling RAW shutter — never misrepresent digital crop as an optical lens.
+                if (activeStreamMode.requiresRuntimeOpticalVerification) {
+                    if (resolved.verifiedOpticalMatch && !logicalZoomOpticalVerified) {
+                        logicalZoomOpticalVerified = true
+                        survey.recordRouteRuntimeStatus(r.key, activeStreamMode, true)
+                        logInfo("Verified optical physical sensor ${resolved.activePhysicalId ?: "?"} via ${activeStreamMode.wireName} on ${r.label}")
+                        if (ready && shot == null) {
+                            val sz = activeRawSize
+                            publish("${sz?.width ?: 0} × ${sz?.height ?: 0} RAW · optical verified", CameraPhase.RUNNING)
+                        }
+                    } else if (!resolved.verifiedOpticalMatch && !logicalZoomOpticalVerified &&
+                        !logicalZoomVerifyWarned && (now - logicalZoomPreviewStartMs) >= 1_500L
+                    ) {
+                        logicalZoomVerifyWarned = true
+                        survey.recordRouteRuntimeStatus(r.key, activeStreamMode, false)
+                        logInfo("Logical zoom optical RAW unverified on ${r.label}: ${resolved.mismatchReason}")
+                        if (ready && shot == null) {
+                            publish("Preview only · optical RAW unavailable on this lens", CameraPhase.RUNNING)
+                        }
+                    }
+                }
+
                 val exposureNsPreview = v[R.SENSOR_EXPOSURE_TIME]
                 val frameDurationNsPreview = v[R.SENSOR_FRAME_DURATION]
                 val sensorIsoPreview = v[R.SENSOR_SENSITIVITY]
@@ -1138,7 +1265,9 @@ internal class Camera(
                         protect { repeatPreview() }
                         return
                     }
-                    zslRing.onRepeatingResult(result, v, r)
+                    if (resolved.verifiedOpticalMatch) {
+                        zslRing.onRepeatingResult(result, v, r, resolved.activePhysicalId, resolved.characteristics)
+                    }
                     val wd = zslWatchdog.onFrame(now, zslRing.matchedCount, exposureNsPreview, frameDurationNsPreview)
                     when (wd.decision) {
                         ZslWatchdogDecision.HEALTHY -> {
@@ -1169,7 +1298,9 @@ internal class Camera(
                     }
                 } else if (!zslStreamingNow && zslEnabledPref && shot == null && pendingPrecapture == null &&
                     controls.iso == null && computationalMode != ComputationalMode.SINGLE_FRAME &&
-                    !thermalConstrained() && r.raw != null &&
+                    !thermalConstrained() && activeRawSize != null && activeReaderMaxImages >= 6 &&
+                    (activeStreamMode == SessionStreamMode.DIRECT_PREVIEW_RAW ||
+                        activeStreamMode == SessionStreamMode.PHYSICAL_BOTH_PREVIEW_RAW) &&
                     r.syncMaxLatency == C.SYNC_MAX_LATENCY_PER_FRAME_CONTROL &&
                     zslPolicy.consumeReadyToResume(r.key, now, exposureNsPreview, effIsoPreview)
                 ) {
@@ -1224,7 +1355,7 @@ internal class Camera(
                 }
 
                 if (now - lastRead >= 200 || !seen) {
-                    val activeId = result[R.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID]
+                    val activeId = resolved.activePhysicalId
                     lastActivePhysicalId = activeId
                     val resAwbMode = v[R.CONTROL_AWB_MODE]
                     val resAwbState = v[R.CONTROL_AWB_STATE]
@@ -1238,13 +1369,18 @@ internal class Camera(
                             neutral = v[R.SENSOR_NEUTRAL_COLOR_POINT]
                         )
                     }
+                    val activeCal = if (resolved.characteristics === r.c) {
+                        r.colorCalibration
+                    } else {
+                        SensorColorCalibration.fromCharacteristics(r.key, resolved.characteristics) ?: r.colorCalibration
+                    }
                     val manualSolvedOk = controls.kelvin != null &&
-                        ManualWhiteBalance.solveKelvin(r.colorCalibration, controls.kelvin!!) != null
+                        ManualWhiteBalance.solveKelvin(activeCal, controls.kelvin!!) != null
                     val kelvinRead = if (manualSolvedOk) {
                         controls.kelvin
                     } else {
                         ManualWhiteBalance.estimateCctKelvin(
-                            cal = r.colorCalibration,
+                            cal = activeCal,
                             neutralColorPoint = v[R.SENSOR_NEUTRAL_COLOR_POINT],
                             gains = v[R.COLOR_CORRECTION_GAINS]
                         )
@@ -1286,7 +1422,12 @@ internal class Camera(
                 } else {
                     logInfo("Preview frame ${result.frameNumber} on ${route?.label}")
                 }
-                val size = reader?.let { "${it.width} × ${it.height} RAW" } ?: "Preview only · RAW unavailable"
+                val size = when {
+                    reader == null -> "Preview only · RAW unavailable"
+                    activeStreamMode.requiresRuntimeOpticalVerification && !logicalZoomOpticalVerified ->
+                        "Verifying optical lens…"
+                    else -> "${reader!!.width} × ${reader!!.height} RAW"
+                }
                 publish("$size · ISP preview", CameraPhase.RUNNING)
             }
 
@@ -1444,6 +1585,8 @@ internal class Camera(
                 shot != null -> "capture_in_flight" to "Capture already in progress"
                 pendingPrecapture != null -> "precapture_active" to "Metering in progress"
                 reader == null -> "no_raw_reader" to "RAW unavailable on this lens"
+                activeStreamMode.requiresRuntimeOpticalVerification && !logicalZoomOpticalVerified ->
+                    "optical_lens_unverified" to "Optical RAW unavailable on this lens"
                 session == null -> "no_session" to "Camera session unavailable · recovering"
                 device == null -> "no_device" to "Camera device closed · recovering"
                 totalPendingCount() >= processingQueue.maxDepth() -> {
@@ -1556,7 +1699,8 @@ internal class Camera(
                 maxExposureNs = if (isAuto) autoLimits.minShutter.maxExposureNs else null,
                 aeOverrideActive = autoOverride != null,
                 exposureOffsetEv = burstPlan.exposureOffsetEv,
-                isManualMode = !isAuto
+                isManualMode = !isAuto,
+                expectedActivePhysicalId = r.targetPhysicalId ?: lastActivePhysicalId
             )
             val canUseZsl = zslStreamingNow && !zslRing.oomEncountered && !zslRing.headroomPaused &&
                 burstPlan.isBurst && isAuto && kotlin.math.abs(burstPlan.exposureOffsetEv) < 0.12
@@ -1610,6 +1754,8 @@ internal class Camera(
                 zslPreFrames = preFrames,
                 zslRejectedCount = zslTake.rejectedIncompatibleCount,
                 postExpectedCount = postExpected,
+                expectedRawSize = activeRawSize ?: r.effectiveRaw,
+                streamMode = activeStreamMode,
                 gateHeld = true
             )
             shot = pending
@@ -1680,9 +1826,31 @@ internal class Camera(
                         if (tag.captureId != pending.captureId || tag.generation != token) return
                         pending.lifecycle.resultsReceived++
                         protect {
-                            val res = if (r.physical == null) result else
-                                requireNotNull(physicalResults(result)[r.physical]) { "Physical result unavailable" }
-                            onBurstResult(pending, r, result, res, tag.isShortBracket)
+                            val resolved = SensorCalibrationResolver.resolve(
+                                route = r,
+                                streamMode = pending.streamMode,
+                                logicalResult = result,
+                                physicalResults = physicalResults(result),
+                                characteristicsById = survey.characteristicsById
+                            )
+                            resolved.activePhysicalId?.let { survey.recordObservedActivePhysical(r.key, it) }
+                            if (!resolved.verifiedOpticalMatch) {
+                                val reason = resolved.mismatchReason ?: "physical_sensor_mismatch"
+                                logInfo("Rejected burst frame ($captureId) due to sensor mismatch: $reason")
+                                recordCamera2Error("burst(${r.key}): $reason")
+                                pending.failedFrames++
+                                if (pending.completedFrames + pending.failedFrames >= pending.postExpectedCount) {
+                                    if (pending.bestImage != null || pending.zslPreFrames.isNotEmpty()) {
+                                        finalizeBurst(pending, r)
+                                    } else {
+                                        failureCount++
+                                        discard(reason = reason, terminalState = CaptureState.FAILED)
+                                        publish("Capture failed · optical sensor mismatch", CameraPhase.RUNNING)
+                                    }
+                                }
+                                return@protect
+                            }
+                            onBurstResult(pending, r, result, resolved, tag.isShortBracket)
                         }
                     }
 
@@ -1803,9 +1971,26 @@ internal class Camera(
                     if (!tagMatches(q, pending, token)) return
                     pending.lifecycle.resultsReceived++
                     protect {
+                        val resolved = SensorCalibrationResolver.resolve(
+                            route = r,
+                            streamMode = pending.streamMode,
+                            logicalResult = result,
+                            physicalResults = physicalResults(result),
+                            characteristicsById = survey.characteristicsById
+                        )
+                        resolved.activePhysicalId?.let { survey.recordObservedActivePhysical(r.key, it) }
+                        if (!resolved.verifiedOpticalMatch) {
+                            val reason = resolved.mismatchReason ?: "physical_sensor_mismatch"
+                            recordCamera2Error("single(${r.key}): $reason")
+                            failureCount++
+                            discard(reason = reason, terminalState = CaptureState.FAILED)
+                            publish("Capture failed · optical sensor mismatch", CameraPhase.RUNNING)
+                            return@protect
+                        }
                         pending.logical = result
-                        pending.result = if (r.physical == null) result else
-                            requireNotNull(physicalResults(result)[r.physical]) { "Physical result unavailable" }
+                        pending.result = resolved.result
+                        pending.sensorCharacteristics = resolved.characteristics
+                        pending.activePhysicalId = resolved.activePhysicalId
                         match(pending, r)
                     }
                 }
@@ -1892,7 +2077,13 @@ internal class Camera(
         }
     }
 
-    private fun extractRawBuffer(img: Image, r: Route, result: R, isShortBracket: Boolean = false): BurstFrameData {
+    private fun extractRawBuffer(
+        img: Image,
+        sensorChars: C,
+        result: R,
+        isShortBracket: Boolean = false,
+        activePhysicalId: String? = null
+    ): BurstFrameData {
         val w = img.width
         val h = img.height
         val plane = img.planes[0]
@@ -1920,10 +2111,10 @@ internal class Camera(
         if (dynBlack != null && dynBlack.size >= 4) {
             for (i in 0..3) black[i] = dynBlack[i]
         } else {
-            val staticBl = r.c[C.SENSOR_BLACK_LEVEL_PATTERN]
+            val staticBl = sensorChars[C.SENSOR_BLACK_LEVEL_PATTERN]
             for (i in 0..3) black[i] = staticBl?.getOffsetForIndex(i % 2, i / 2)?.toFloat() ?: 64f
         }
-        val white = (result[R.SENSOR_DYNAMIC_WHITE_LEVEL] ?: r.c[C.SENSOR_INFO_WHITE_LEVEL] ?: 1023).toFloat()
+        val white = (result[R.SENSOR_DYNAMIC_WHITE_LEVEL] ?: sensorChars[C.SENSOR_INFO_WHITE_LEVEL] ?: 1023).toFloat()
         val expNs = result[R.SENSOR_EXPOSURE_TIME] ?: 1L
         val sensorIso = result[R.SENSOR_SENSITIVITY] ?: 100
         val boost = (result[R.CONTROL_POST_RAW_SENSITIVITY_BOOST] ?: 100).coerceAtLeast(100)
@@ -1944,7 +2135,8 @@ internal class Camera(
             white = white,
             noiseS = noiseS,
             timestampNs = img.timestamp,
-            isShortBracket = isShortBracket
+            isShortBracket = isShortBracket,
+            activePhysicalId = activePhysicalId
         )
     }
 
@@ -1971,7 +2163,21 @@ internal class Camera(
             p.completedFrames = 1
             p.lifecycle.matchedFrames = 1
             p.singleMatcher = null
-            dispatchMatchedCapture(p, r, matched, null, matched.width, matched.height, result, logical, p.options, emptyList(), null)
+            dispatchMatchedCapture(
+                p = p,
+                r = r,
+                image = matched,
+                zslBuffer = null,
+                zslWidth = matched.width,
+                zslHeight = matched.height,
+                result = result,
+                logical = logical,
+                sensorChars = p.sensorCharacteristics ?: r.c,
+                resolvedActivePhysicalId = p.activePhysicalId,
+                renderOptions = p.options,
+                altFrames = emptyList(),
+                burstCaptureMeta = null
+            )
         }
     }
 
@@ -1984,7 +2190,7 @@ internal class Camera(
         } else {
             // If all expected timestamps are known and this is clearly a stray repeating frame, don't fill pendingImages.
             if (p.expectedTimestamps.size >= p.postExpectedCount && ts !in p.expectedTimestamps) {
-                if (zslStreamingNow) zslRing.onRepeatingImage(img, r) else closeTrackedImage(img)
+                if (zslStreamingNow) zslRing.onRepeatingImage(img, r, activeRawSize) else closeTrackedImage(img)
                 return
             }
             // Keep pending unmatched map bounded to prevent ImageReader exhaustion, preferring to evict non-expected frames.
@@ -2007,8 +2213,8 @@ internal class Camera(
         }
     }
 
-    private fun onBurstResult(p: Shot, r: Route, logical: TotalCaptureResult, res: R, isShortBracket: Boolean) {
-        val ts = res[R.SENSOR_TIMESTAMP] ?: run {
+    private fun onBurstResult(p: Shot, r: Route, logical: TotalCaptureResult, resolved: ResolvedSensorFrame, isShortBracket: Boolean) {
+        val ts = resolved.result[R.SENSOR_TIMESTAMP] ?: run {
             p.lifecycle.timestampPairingFailures++
             p.failedFrames++
             if (p.completedFrames + p.failedFrames >= p.postExpectedCount) {
@@ -2018,9 +2224,9 @@ internal class Camera(
         }
         val img = p.pendingImages.remove(ts)
         if (img != null) {
-            ingestMatchedBurstFrame(p, r, img, logical, res, isShortBracket)
+            ingestMatchedBurstFrame(p, r, img, logical, resolved, isShortBracket)
         } else {
-            p.pendingResults[ts] = Triple(logical, res, isShortBracket)
+            p.pendingResults[ts] = Triple(logical, resolved, isShortBracket)
         }
     }
 
@@ -2029,10 +2235,14 @@ internal class Camera(
         r: Route,
         img: Image,
         logical: TotalCaptureResult,
-        res: R,
+        resolved: ResolvedSensorFrame,
         isShortBracket: Boolean
     ) {
-        if (img.width != r.raw?.width || img.height != r.raw.height) {
+        val res = resolved.result
+        val sensorChars = resolved.characteristics
+        val framePhysId = resolved.activePhysicalId
+        val expectedSize = p.expectedRawSize ?: r.effectiveRaw
+        if (expectedSize != null && (img.width != expectedSize.width || img.height != expectedSize.height)) {
             closeTrackedImage(img)
             p.failedFrames++
             if (p.completedFrames + p.failedFrames >= p.postExpectedCount) {
@@ -2043,6 +2253,18 @@ internal class Camera(
                     discard(reason = "burst_geometry_mismatch", terminalState = CaptureState.FAILED)
                     publish("Capture failed · RAW geometry mismatch", CameraPhase.RUNNING)
                 }
+            }
+            return
+        }
+        // Prevent cross-lens burst fusion: reject any frame whose physical sensor ID differs from reference!
+        if (p.bestImage != null && p.bestActivePhysicalId != null && framePhysId != null &&
+            framePhysId != p.bestActivePhysicalId
+        ) {
+            logInfo("Rejected cross-lens burst frame on ${r.label}: expected physical=${p.bestActivePhysicalId}, got=$framePhysId")
+            closeTrackedImage(img)
+            p.failedFrames++
+            if (p.completedFrames + p.failedFrames >= p.postExpectedCount) {
+                finalizeBurst(p, r)
             }
             return
         }
@@ -2071,24 +2293,29 @@ internal class Camera(
             p.bestImage = img
             p.bestResult = res
             p.bestLogical = logical
+            p.bestSensorCharacteristics = sensorChars
+            p.bestActivePhysicalId = framePhysId
             p.bestIsShort = isShortBracket
             p.bestSharpness = sharp
             p.bestIndex = frameIdx
         } else if (promote) {
             // Demote previous bestImage to compact direct ByteBuffer and close its Image immediately!
             val prevRes = requireNotNull(p.bestResult)
-            val altData = extractRawBuffer(currentBest, r, prevRes, isShortBracket = p.bestIsShort)
+            val prevChars = p.bestSensorCharacteristics ?: sensorChars
+            val altData = extractRawBuffer(currentBest, prevChars, prevRes, isShortBracket = p.bestIsShort, activePhysicalId = p.bestActivePhysicalId)
             closeTrackedImage(currentBest)
             p.altFrames.add(altData)
             p.bestImage = img
             p.bestResult = res
             p.bestLogical = logical
+            p.bestSensorCharacteristics = sensorChars
+            p.bestActivePhysicalId = framePhysId
             p.bestIsShort = isShortBracket
             p.bestSharpness = sharp
             p.bestIndex = frameIdx
         } else {
             // Copy alt frame bytes out and close Image immediately so ImageReader stays free!
-            val altData = extractRawBuffer(img, r, res, isShortBracket = isShortBracket)
+            val altData = extractRawBuffer(img, sensorChars, res, isShortBracket = isShortBracket, activePhysicalId = framePhysId)
             closeTrackedImage(img)
             p.altFrames.add(altData)
         }
@@ -2148,6 +2375,8 @@ internal class Camera(
 
         val refResult: R
         val refLogical: TotalCaptureResult
+        val refSensorChars: C
+        val refActivePhysicalId: String?
         val refImage: Image?
         val refZslBuffer: ByteBuffer?
         val refWidth: Int
@@ -2159,7 +2388,8 @@ internal class Camera(
         if (useZslAsRef && bestZsl != null) {
             // Demote postBestImg (if any) into allAlts and close its Image immediately!
             if (postBestImg != null && postBestRes != null) {
-                allAlts.add(extractRawBuffer(postBestImg, r, postBestRes, isShortBracket = p.bestIsShort))
+                val postChars = p.bestSensorCharacteristics ?: r.c
+                allAlts.add(extractRawBuffer(postBestImg, postChars, postBestRes, isShortBracket = p.bestIsShort, activePhysicalId = p.bestActivePhysicalId))
                 closeTrackedImage(postBestImg)
             }
             for (zf in p.zslPreFrames) {
@@ -2167,6 +2397,8 @@ internal class Camera(
             }
             refResult = bestZsl.result
             refLogical = bestZsl.logical
+            refSensorChars = bestZsl.sensorCharacteristics ?: r.c
+            refActivePhysicalId = bestZsl.activePhysicalId
             refImage = null
             refZslBuffer = bestZsl.buffer
             refWidth = bestZsl.width
@@ -2181,10 +2413,11 @@ internal class Camera(
                 maxExposureNs = if (p.controls.iso == null) p.autoLimits.minShutter.maxExposureNs else null,
                 aeOverrideActive = p.autoDecision?.overrideActive == true,
                 exposureOffsetEv = 0.0,
-                isManualMode = p.controls.iso != null
+                isManualMode = p.controls.iso != null,
+                expectedActivePhysicalId = p.bestActivePhysicalId
             )
             for (zf in p.zslPreFrames) {
-                if (ZslExposurePolicy.isFrameCompatible(zf.effectiveIso, zf.exposureNs, postRefCriteria)) {
+                if (ZslExposurePolicy.isFrameCompatible(zf.effectiveIso, zf.exposureNs, postRefCriteria, zf.activePhysicalId)) {
                     allAlts.add(zf.toBurstFrameData(isShortBracket = false))
                 } else {
                     droppedZslAtFinalize++
@@ -2192,6 +2425,8 @@ internal class Camera(
             }
             refResult = postBestRes
             refLogical = postBestLog
+            refSensorChars = p.bestSensorCharacteristics ?: r.c
+            refActivePhysicalId = p.bestActivePhysicalId
             refImage = postBestImg
             refZslBuffer = null
             refWidth = postBestImg.width
@@ -2204,6 +2439,13 @@ internal class Camera(
             discard(reason = "burst_no_reference_raw", terminalState = CaptureState.FAILED)
             publish("Capture failed · no reference RAW", CameraPhase.RUNNING)
             return
+        }
+
+        // Guard against any cross-lens or geometry-mismatched alt frame entering native fusion!
+        allAlts.removeAll { alt ->
+            val dimMismatch = alt.width != refWidth || alt.height != refHeight
+            val physMismatch = refActivePhysicalId != null && alt.activePhysicalId != null && alt.activePhysicalId != refActivePhysicalId
+            dimMismatch || physMismatch
         }
 
         // Compute exact relative gain & verified base-vs-short role for every alternate frame using actual per-frame metadata
@@ -2279,6 +2521,8 @@ internal class Camera(
             zslHeight = refHeight,
             result = refResult,
             logical = refLogical,
+            sensorChars = refSensorChars,
+            resolvedActivePhysicalId = refActivePhysicalId,
             renderOptions = finalOptions,
             altFrames = allAlts,
             burstCaptureMeta = burstMeta
@@ -2302,7 +2546,21 @@ internal class Camera(
         p.lifecycle.matchedFrames = 1
         p.singleMatcher = null
         val logical = requireNotNull(p.logical)
-        dispatchMatchedCapture(p, r, image, null, image.width, image.height, result, logical, p.options, emptyList(), null)
+        dispatchMatchedCapture(
+            p = p,
+            r = r,
+            image = image,
+            zslBuffer = null,
+            zslWidth = image.width,
+            zslHeight = image.height,
+            result = result,
+            logical = logical,
+            sensorChars = p.sensorCharacteristics ?: r.c,
+            resolvedActivePhysicalId = p.activePhysicalId,
+            renderOptions = p.options,
+            altFrames = emptyList(),
+            burstCaptureMeta = null
+        )
     }
 
     private fun dispatchMatchedCapture(
@@ -2314,16 +2572,18 @@ internal class Camera(
         zslHeight: Int,
         result: R,
         logical: TotalCaptureResult,
+        sensorChars: C,
+        resolvedActivePhysicalId: String?,
         renderOptions: Options,
         altFrames: List<BurstFrameData>,
         burstCaptureMeta: JSONObject?
     ) {
         val ts = requireNotNull(result[R.SENSOR_TIMESTAMP]) { "Missing sensor timestamp" }
         val focalMm = result[R.LENS_FOCAL_LENGTH] ?: r.focal
-        val equivMm = r.equiv(focalMm)?.roundToInt()
+        val equivMm = computeEquivalentFocalMm(sensorChars, focalMm)?.roundToInt() ?: r.equiv(focalMm)?.roundToInt()
         val detectedFaces = runCatching {
             val faces = result[R.STATISTICS_FACES] ?: logical[R.STATISTICS_FACES]
-            extractNormalizedFaceBoxes(faces, r.c[C.SENSOR_INFO_ACTIVE_ARRAY_SIZE])
+            extractNormalizedFaceBoxes(faces, sensorChars[C.SENSOR_INFO_ACTIVE_ARRAY_SIZE])
         }.getOrElse { FloatArray(0) }
         val baseEffectiveOptions = if (detectedFaces.isNotEmpty()) {
             renderOptions.copy(faceBoxes = detectedFaces, manualWb = p.wbSnapshot.bypassG7AutoIlluminant)
@@ -2331,13 +2591,15 @@ internal class Camera(
             renderOptions.copy(manualWb = p.wbSnapshot.bypassG7AutoIlluminant)
         }
         val manualAsShotNeutral = p.wbSnapshot.takeIf { it.isManualKelvin }?.solution?.asShotNeutral
+        val captureCal = if (sensorChars === r.c) r.colorCalibration
+        else SensorColorCalibration.fromCharacteristics(r.key, sensorChars) ?: r.colorCalibration
         val kelvinEst = p.wbSnapshot.requestedKelvin
             ?: ManualWhiteBalance.estimateCctKelvin(
-                cal = r.colorCalibration,
+                cal = captureCal,
                 neutralColorPoint = result[R.SENSOR_NEUTRAL_COLOR_POINT],
                 gains = result[R.COLOR_CORRECTION_GAINS]
             )
-        val activePhysStr = logical[R.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID]
+        val activePhysStr = resolvedActivePhysicalId ?: logical[R.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID]
         val wbJson = p.wbSnapshot.toJson()
             .put("resultAwbMode", pack(result[R.CONTROL_AWB_MODE]))
             .put("resultColorCorrectionMode", pack(result[R.COLOR_CORRECTION_MODE]))
@@ -2348,6 +2610,8 @@ internal class Camera(
             .put("captureId", p.captureId)
             .put("sessionGeneration", p.sessionGeneration)
             .put("route", r.label)
+            .put("routingStrategy", r.strategy.wireName)
+            .put("streamMode", p.streamMode.wireName)
             .put("lensDisplay", "${r.lensTitle} (${r.name(focalMm)})")
             .put("requested", p.controls.toString())
             .put("orientation", p.orientation)
@@ -2441,14 +2705,18 @@ internal class Camera(
                                 p.lifecycle.noteReaderOutstanding(rem, READER_MAX_IMAGES)
                             },
                             manualAsShotNeutral = manualAsShotNeutral,
-                            onAsShotNeutralPatched = { dngNeutralPatched = it }
+                            onAsShotNeutralPatched = { dngNeutralPatched = it },
+                            sensorCharacteristics = sensorChars,
+                            expectedRawSize = p.expectedRawSize
                         )
                     } else {
                         storage.saveFromBuffer(
                             r, result, requireNotNull(zslBuffer), zslWidth, zslHeight,
                             p.orientation, info, p.start, reportSnapshot,
                             manualAsShotNeutral = manualAsShotNeutral,
-                            onAsShotNeutralPatched = { dngNeutralPatched = it }
+                            onAsShotNeutralPatched = { dngNeutralPatched = it },
+                            sensorCharacteristics = sensorChars,
+                            expectedRawSize = p.expectedRawSize
                         )
                     }
                     val effectiveOptions = if (manualAsShotNeutral != null && !dngNeutralPatched) {
@@ -2572,9 +2840,19 @@ internal class Camera(
     fun export(folders: List<File>) {
         queue.post {
             val snapshot = survey.report.toString(2)
+            val nowMs = SystemClock.elapsedRealtime()
+            val compatReport = runCatching {
+                survey.buildCompatibilityReportJson(
+                    displayedRoutes = opticalRoutes(survey.routes),
+                    activeRouteKey = route?.key,
+                    zslStatusByRoute = zslPolicy.statusSnapshot(nowMs),
+                    camera2Errors = camera2Errors.toList(),
+                    diagnosticsSummary = runCatching { diagnosticsLog.buildSummaryJson() }.getOrNull()
+                ).toString(2)
+            }.getOrNull()
             exportPool.execute {
                 try {
-                    val zip = storage.export(folders, snapshot, diagnosticsLog)
+                    val zip = storage.export(folders, snapshot, diagnosticsLog, compatReport)
                     queue.post {
                         onShared(zip)
                         publish("Export ready", phase)
@@ -2592,6 +2870,38 @@ internal class Camera(
         val latch = CountDownLatch(1)
         val posted = queue.post {
             result = runCatching { survey.report.toString(2) }.getOrDefault("{}")
+            latch.countDown()
+        }
+        if (posted) {
+            runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }
+        }
+        return result
+    }
+
+    /**
+     * Generates the standalone Camera Compatibility Report JSON safely on the Camera2 handler thread.
+     * Works even when zero photographs have been taken and contains no images, GPS, or serial numbers.
+     */
+    fun compatibilityReportBlocking(
+        displayedRoutes: List<Route>,
+        activeRouteKey: String?,
+        timeoutMs: Long = 2500L
+    ): String {
+        var result = "{}"
+        val latch = CountDownLatch(1)
+        val posted = queue.post {
+            result = runCatching {
+                val nowMs = SystemClock.elapsedRealtime()
+                val zslStatus = zslPolicy.statusSnapshot(nowMs)
+                val diagSummary = runCatching { diagnosticsLog.buildSummaryJson() }.getOrNull()
+                survey.buildCompatibilityReportJson(
+                    displayedRoutes = displayedRoutes,
+                    activeRouteKey = activeRouteKey,
+                    zslStatusByRoute = zslStatus,
+                    camera2Errors = camera2Errors.toList(),
+                    diagnosticsSummary = diagSummary
+                ).toString(2)
+            }.getOrDefault("{}")
             latch.countDown()
         }
         if (posted) {
